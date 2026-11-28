@@ -54,6 +54,7 @@ mod path_ui;
 mod packs;
 mod game_setlists;
 mod ch_sprites;
+mod ch_font;
 mod unity_assets;
 mod color_editor;
 mod color_profile;
@@ -523,6 +524,10 @@ enum Message {
     ToggleChecked(usize),
     CheckUpdates,
     UpdateChecked(Result<Option<updater::Release>, String>),
+    /// Clone Hero's font faces, read from the install (to show player names in).
+    ChFont(Vec<Vec<u8>>),
+    /// One of them was handed to iced.
+    ChFontLoaded(Result<(), iced::font::Error>),
     InstallUpdate,
     UpdateEvent(updater::InstallEvent),
     RestartForUpdate,
@@ -986,7 +991,8 @@ impl App {
         // much slower website) when it's already been copied.
         #[cfg(feature = "rhythmverse")]
         let rv_sync = app.rv_auto_sync();
-        let task = Task::batch([app.search(false), icon_list, app.scan_library(), update_check]);
+        let ch_font = Task::perform(ch_font::read(), Message::ChFont);
+        let task = Task::batch([app.search(false), icon_list, app.scan_library(), update_check, ch_font]);
         #[cfg(feature = "rhythmverse")]
         let task = Task::batch([task, rv_sync, pin_icon_task(&app.theme), app.backdrop_task()]);
         (app, Task::batch([task, iced::widget::operation::focus(SEARCH_ID)]))
@@ -2369,6 +2375,13 @@ impl App {
             Message::CheckUpdates => {
                 self.update = UpdateState::Checking { manual: true };
                 Task::perform(updater::check(), Message::UpdateChecked)
+            }
+            Message::ChFont(faces) => Task::batch(faces.into_iter().map(|f| iced::font::load(f).map(Message::ChFontLoaded))),
+            Message::ChFontLoaded(r) => {
+                if r.is_ok() {
+                    ch_font::loaded();
+                }
+                Task::none()
             }
             Message::UpdateChecked(r) => {
                 let manual = matches!(self.update, UpdateState::Checking { manual: true });
