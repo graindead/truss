@@ -152,7 +152,7 @@ impl Card {
 }
 
 /// Draws a player's card: RGBA pixels, `(width, height, data)`.
-pub fn draw(l: &Loaded) -> Option<(u32, u32, Vec<u8>)> {
+pub fn draw(l: &Loaded, other_fc: bool) -> Option<(u32, u32, Vec<u8>)> {
     use super::view::{big, hours, instrument, num, pct, thousands, word};
     let s = &l.stats;
     let mut c = Card { pix: Pixmap::new((W * SCALE) as u32, (H * SCALE) as u32)? };
@@ -203,8 +203,9 @@ pub fn draw(l: &Loaded) -> Option<(u32, u32, Vec<u8>)> {
     // Hardest FC and top artists.
     let (half, y) = (547.0, 428.0);
     c.rounded(44.0, y, half, 142.0, 10.0, RAISED, Some(LINE));
-    c.text("HARDEST FC", 62.0, y + 32.0, 16.0, true, MUTED, 300.0, Align::Left);
-    match s.pointer("/hardestFcs/0") {
+    let (fc, title) = super::view::hardest_fc(s, other_fc);
+    c.text(title, 62.0, y + 32.0, 16.0, true, MUTED, half - 40.0, Align::Left);
+    match fc {
         Some(f) => {
             let tier = num(f, "/tier").unwrap_or(0.0);
             c.rounded(62.0, y + 52.0, 64.0, 64.0, 10.0, TIERS[(tier as usize).min(6)], None);
@@ -216,7 +217,7 @@ pub fn draw(l: &Loaded) -> Option<(u32, u32, Vec<u8>)> {
             c.text(name, 144.0, y + 80.0, 25.0, true, TEXT, half - 120.0, Align::Left);
             let mut about = vec![word(f, "/artist").to_string(), instrument(word(f, "/instrument")).to_string()];
             if let Some(sp) = num(f, "/speed").filter(|s| *s != 100.0) {
-                about.push(format!("{sp:.0}% speed"));
+                about.push(super::view::speed_note(sp, num(f, "/chartTier")));
             }
             about.extend(f.pointer("/modifiers").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from));
             about.retain(|t| !t.is_empty());
@@ -247,8 +248,8 @@ pub fn draw(l: &Loaded) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 /// Saves a player's card as a PNG.
-pub fn save(l: &Loaded, path: &std::path::Path) -> Result<(), String> {
-    let (w, h, px) = draw(l).ok_or("Couldn't draw the card.")?;
+pub fn save(l: &Loaded, other_fc: bool, path: &std::path::Path) -> Result<(), String> {
+    let (w, h, px) = draw(l, other_fc).ok_or("Couldn't draw the card.")?;
     let img = image::RgbaImage::from_raw(w, h, px).ok_or("Couldn't draw the card.")?;
     img.save_with_format(path, image::ImageFormat::Png).map_err(|e| e.to_string())
 }
@@ -267,7 +268,7 @@ mod tests {
         let px: Vec<u8> = (0..300u32 * 200).flat_map(|i| [(i % 300) as u8, (i / 300) as u8, 200, 255]).collect();
         let l = Loaded { name: p.profile.username.clone(), stats, picture: None, picture_rgba: Some((300, 200, px)), runs: Default::default() };
         let out = std::path::Path::new(&file).with_extension("png");
-        save(&l, &out).unwrap();
+        save(&l, false, &out).unwrap();
         println!("SAVED {}", out.display());
     }
 }
