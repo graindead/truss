@@ -3,6 +3,19 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.33
+
+- **My level:** no longer needs five full combos. Every Expert guitar run on a rated chart in
+  your library counts (an FC or 95%+ as the chart's tier, 85–95% one tier lower, below that two
+  lower), so one run is enough to get suggestions.
+- **Profile Editor:** colour each letter of your name on its own ("Per letter"), and give
+  gradients up to 8 colours with the + and − buttons. The name preview is now drawn in Clone
+  Hero's own font (read from your Clone Hero install), and ticking Bold shows in it.
+- **Player Stats:** sped-up FCs now count as harder. Their difficulty is estimated at the speed
+  played, so a 125% FC can be your hardest; its tier shows at that speed, with the chart's
+  normal tier beside it. Click the hardest FC box to switch between your hardest sped-up FC and
+  your hardest at 100%; a saved card shows whichever is chosen.
+
 ## v0.1.32
 
 - **Under the hood:** a large tidy-up that shares code which had been copied between parts of
