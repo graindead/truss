@@ -1205,7 +1205,7 @@ impl App {
         self.level_wanted = false;
         self.advanced_open = true;
         let why = self.scores_error.clone().filter(|_| self.my_scores.is_none());
-        self.advanced.error = Some(why.unwrap_or_else(|| "Full-combo five Expert guitar charts in your library and Truss can find your level".into()));
+        self.advanced.error = Some(why.unwrap_or_else(|| "Play an Expert guitar chart in your library and Truss can find your level".into()));
         Task::none()
     }
 

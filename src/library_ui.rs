@@ -22,19 +22,32 @@ pub enum Filter {
     FullCombo,
     /// Played, not full-combo'd, but with few misses (fewest first).
     AlmostFc,
-    /// Not played, at the difficulty most of your full combos are at (or a step up).
+    /// Not played, at your level (from your Expert guitar runs) or a step up.
     YourLevel,
     /// The same chart file more than once.
     ExactCopies,
 }
 
-/// Your level: the Fretwork tier three quarters of your Expert guitar full combos are at or below, so a handful of easy ones don't pull it down.
-fn your_level(fc_diffs: &mut [u32]) -> Option<u32> {
-    if fc_diffs.len() < 5 {
+/// The tier a run shows you can play: a full combo or 95% counts as the chart's tier, 85% as a
+/// tier below, anything less as two below.
+fn run_level(tier: u32, fc: bool, accuracy: f32) -> u32 {
+    if fc || accuracy >= 95.0 {
+        tier
+    } else if accuracy >= 85.0 {
+        tier.saturating_sub(1)
+    } else {
+        tier.saturating_sub(2)
+    }
+}
+
+/// Your level from what your Expert guitar runs show (see `run_level`): the tier three quarters
+/// of them are at or below, so a handful of easy ones don't pull it down. Any one run is enough.
+fn your_level(shown: &mut [u32]) -> Option<u32> {
+    if shown.is_empty() {
         return None;
     }
-    fc_diffs.sort_unstable();
-    Some(fc_diffs[(fc_diffs.len() * 3) / 4])
+    shown.sort_unstable();
+    Some(shown[(shown.len() * 3) / 4])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -248,14 +261,16 @@ impl Page {
         self.full_combos = self.best.iter().flatten().filter(|b| b.is_fc).count();
         self.almost_fc = self.best.iter().flatten().filter(|b| b.near_fc(cx.near_fc_misses)).count();
         self.tiers = cx.catalog.iter().map(|c| cx.tiers?.get(c.chart_hash.as_deref()?).copied().flatten()).collect();
-        let mut fc_diffs: Vec<u32> = self
+        let mut shown: Vec<u32> = self
             .tiers
             .iter()
             .zip(&self.best)
-            .filter(|(_, b)| b.as_ref().is_some_and(|b| b.is_fc && b.instrument == "guitar" && b.difficulty == "expert"))
-            .filter_map(|(t, _)| *t)
+            .filter_map(|(t, b)| {
+                let b = b.as_ref().filter(|b| b.instrument == "guitar" && b.difficulty == "expert")?;
+                Some(run_level((*t)?, b.is_fc, b.accuracy()))
+            })
             .collect();
-        self.level = your_level(&mut fc_diffs);
+        self.level = your_level(&mut shown);
         (self.copies, self.spares) = crate::library_tools::exact_copies(cx.catalog, &cx.roots, cx.lyrics);
         self.at_level = (0..cx.catalog.len()).filter(|&i| self.at_your_level(i)).count();
         let existing: HashSet<&PathBuf> = cx.catalog.iter().map(|c| &c.path).collect();
@@ -528,7 +543,7 @@ impl Page {
         } else if let (Some(Filter::YourLevel), Some(l)) = (self.filter, self.level) {
             format!("{} unplayed, Fretwork {l}–{}", self.shown.len(), l + 1)
         } else if self.filter == Some(Filter::YourLevel) {
-            "FC five Expert guitar charts to find your level".to_string()
+            "Play an Expert guitar chart in your library to find your level".to_string()
         } else {
             format!("{} of {} charts", self.shown.len(), cat.len())
         };
@@ -796,6 +811,17 @@ fn score_cell<'a>(best: Option<&crate::scores::Best>, misses: bool, width: f32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level_without_full_combos() {
+        // FC or 95% shows the chart's tier; 85% a tier below; less, two below (never under 0).
+        assert_eq!((run_level(5, true, 80.0), run_level(5, false, 96.0), run_level(5, false, 90.0), run_level(5, false, 70.0)), (5, 5, 4, 3));
+        assert_eq!(run_level(1, false, 50.0), 0);
+        // One run is enough; with more, three quarters are at or below the level.
+        assert_eq!(your_level(&mut []), None);
+        assert_eq!(your_level(&mut [4]), Some(4));
+        assert_eq!(your_level(&mut [6, 2, 3, 3, 4, 5, 3, 2]), Some(5));
+    }
 
     #[test]
     fn sorts_by_date_added_and_remembers_it() {
