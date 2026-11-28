@@ -65,6 +65,8 @@ pub enum Style {
     Plain,
     One,
     Gradient,
+    /// A colour picked for each letter.
+    Letters,
     /// The name with tags written by hand (or kept from a style Truss can't make itself).
     Tags,
 }
@@ -75,17 +77,14 @@ impl std::fmt::Display for Style {
             Style::Plain => "No colour",
             Style::One => "One colour",
             Style::Gradient => "Gradient",
+            Style::Letters => "Per letter",
             Style::Tags => "Tags by hand",
         })
     }
 }
 
-/// The colour being picked: the name's, or a gradient's start or end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Which {
-    From,
-    To,
-}
+/// Most colours a gradient can blend through.
+const MAX_STOPS: usize = 8;
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -95,7 +94,12 @@ pub enum Msg {
     Tags(String),
     Bold(bool),
     Italic(bool),
-    Which(Which),
+    /// The colour to pick: the gradient stop or letter at this place (0 for one colour).
+    Which(usize),
+    /// Another colour in the gradient, after the one picked.
+    AddStop,
+    /// The picked gradient colour taken out.
+    RemoveStop,
     Colour(PickerInput),
     ColorProfile(String),
     Highway(String),
@@ -109,27 +113,54 @@ pub enum Msg {
     Reload,
 }
 
-/// The name as Clone Hero stores it: rich-text tags around the letters.
-pub fn styled_name(name: &str, style: Style, from: Color, to: Color, bold: bool, italic: bool) -> String {
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    let v = |x: f32, y: f32| (x + (y - x) * t).clamp(0.0, 1.0);
+    Color::from_rgb(v(a.r, b.r), v(a.g, b.g), v(a.b, b.b))
+}
+
+/// The colour `t` (0 to 1) of the way along a gradient through `stops`, spaced evenly.
+fn along(stops: &[Color], t: f32) -> Color {
+    match stops {
+        [] => Color::WHITE,
+        [c] => *c,
+        _ => {
+            let seg = t.clamp(0.0, 1.0) * (stops.len() - 1) as f32;
+            let i = (seg.floor() as usize).min(stops.len() - 2);
+            mix(stops[i], stops[i + 1], seg - i as f32)
+        }
+    }
+}
+
+/// How many letters get a colour (spaces don't need one).
+fn letter_count(name: &str) -> usize {
+    name.chars().filter(|c| !c.is_whitespace()).count()
+}
+
+/// Each letter's colour (spaces left out): blended along a gradient's stops, one each, or the
+/// one colour throughout.
+fn letter_colours(name: &str, style: Style, colours: &[Color]) -> Vec<Color> {
+    let n = letter_count(name);
+    match style {
+        Style::Gradient => {
+            let steps = n.saturating_sub(1).max(1) as f32;
+            (0..n).map(|i| along(colours, i as f32 / steps)).collect()
+        }
+        Style::Letters => (0..n).map(|i| colours.get(i).or(colours.last()).copied().unwrap_or(Color::WHITE)).collect(),
+        Style::One => vec![colours.first().copied().unwrap_or(Color::WHITE); n],
+        Style::Plain | Style::Tags => vec![Color::WHITE; n],
+    }
+}
+
+/// The name as Clone Hero stores it: rich-text tags around the letters. `colours` are the one
+/// colour, a gradient's stops, or each letter's.
+pub fn styled_name(name: &str, style: Style, colours: &[Color], bold: bool, italic: bool) -> String {
     let coloured = match style {
         Style::Plain | Style::Tags => name.to_string(),
-        Style::One => format!("<color={}>{name}</color>", ch_hex(from)),
-        Style::Gradient => {
-            // A colour per letter, from the first to the last (spaces don't need one).
-            let letters: Vec<char> = name.chars().collect();
-            let steps = letters.iter().filter(|c| !c.is_whitespace()).count().saturating_sub(1).max(1) as f32;
-            let mut n = 0.0;
-            letters
-                .iter()
-                .map(|c| {
-                    if c.is_whitespace() {
-                        return c.to_string();
-                    }
-                    let t = n / steps;
-                    n += 1.0;
-                    let mix = Color::from_rgb(from.r + (to.r - from.r) * t, from.g + (to.g - from.g) * t, from.b + (to.b - from.b) * t);
-                    format!("<color={}>{c}</color>", ch_hex(mix))
-                })
+        Style::One => format!("<color={}>{name}</color>", ch_hex(colours.first().copied().unwrap_or(Color::WHITE))),
+        Style::Gradient | Style::Letters => {
+            let mut each = letter_colours(name, style, colours).into_iter();
+            name.chars()
+                .map(|c| if c.is_whitespace() { c.to_string() } else { format!("<color={}>{c}</color>", ch_hex(each.next().unwrap_or(Color::WHITE))) })
                 .collect()
         }
     };
@@ -137,29 +168,54 @@ pub fn styled_name(name: &str, style: Style, from: Color, to: Color, bold: bool,
     if italic { format!("<i>{coloured}</i>") } else { coloured }
 }
 
+/// The `k` stops a gradient would have been made from, worked out from its letters' colours:
+/// a stop that falls on a letter is that letter's colour, one between letters is carried on
+/// from the two letters beside it on one side. (Only a guess: it's checked by making the name
+/// again.)
+fn guess_stops(found: &[Color], k: usize) -> Option<Vec<Color>> {
+    let n = found.len();
+    if n < 2 {
+        return found.first().map(|c| vec![*c; k]);
+    }
+    let span = (n - 1) as f32 / (k - 1) as f32;
+    (0..k)
+        .map(|j| {
+            let p = j as f32 * span;
+            if (p - p.round()).abs() < 1e-3 {
+                return found.get(p.round() as usize).copied();
+            }
+            let a = p.floor() as usize;
+            let (before, after) = ((j as f32 - 1.0) * span, (j as f32 + 1.0) * span);
+            if a >= 1 && (a - 1) as f32 >= before - 1e-3 {
+                Some(mix(found[a - 1], found[a], 1.0 + (p - a as f32)))
+            } else if a + 2 < n && (a + 2) as f32 <= after + 1e-3 {
+                Some(mix(found[a + 1], found[a + 2], p - (a + 1) as f32))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// What a stored name was made with, if Truss could have made it: (name, style, colours, bold,
 /// italic). Anything else is shown as tags.
-fn read_name(stored: &str) -> (String, Style, Color, Color, bool, bool) {
-    let white = Color::WHITE;
+fn read_name(stored: &str) -> (String, Style, Vec<Color>, bool, bool) {
     let plain = crate::api::strip_tags(stored);
     let pieces = crate::rich::parse(stored);
     let bold = !pieces.is_empty() && pieces.iter().all(|p| p.bold);
     let italic = !pieces.is_empty() && pieces.iter().all(|p| p.italic);
     // Remade from what was read, it must come out the same (each colour within a shade, as
     // picked colours are rounded when written), or it's kept as it is.
-    let try_style = |style: Style, from: Color, to: Color| same_but_shades(&styled_name(&plain, style, from, to, bold, italic), stored).then_some((style, from, to));
-    let hex_of = |s: &str| -> Vec<Color> {
-        s.match_indices("<color=").filter_map(|(i, _)| parse_hex(s[i + 7..].get(..7)?)).collect()
-    };
-    let found = hex_of(stored);
-    let guess = [
-        try_style(Style::Plain, white, white),
-        found.first().and_then(|c| try_style(Style::One, *c, *c)),
-        found.first().zip(found.last()).and_then(|(a, b)| try_style(Style::Gradient, *a, *b)),
-    ];
-    match guess.into_iter().flatten().next() {
-        Some((style, from, to)) => (plain, style, from, to, bold, italic),
-        None => (plain, Style::Tags, white, white, false, false),
+    let try_style = |style: Style, colours: Vec<Color>| same_but_shades(&styled_name(&plain, style, &colours, bold, italic), stored).then_some((style, colours));
+    let found: Vec<Color> = stored.match_indices("<color=").filter_map(|(i, _)| parse_hex(stored[i + 7..].get(..7)?)).collect();
+    // Gradients with fewer stops than letters (a stop for every letter is just per letter).
+    let pick = try_style(Style::Plain, Vec::new())
+        .or_else(|| try_style(Style::One, vec![*found.first()?]))
+        .or_else(|| (2..=MAX_STOPS).filter(|&k| k == 2 || k < found.len()).find_map(|k| try_style(Style::Gradient, guess_stops(&found, k)?)))
+        .or_else(|| if found.is_empty() { None } else { try_style(Style::Letters, found.clone()) });
+    match pick {
+        Some((style, colours)) => (plain, style, colours, bold, italic),
+        None => (plain, Style::Tags, Vec::new(), false, false),
     }
 }
 
@@ -239,11 +295,14 @@ pub struct ProfileEditor {
     name: String,
     style: Option<Style>,
     tags: String,
-    from: Color,
-    to: Color,
+    /// The one colour (the first), or a gradient's stops (always two or more).
+    stops: Vec<Color>,
+    /// Each letter's colour, for Per letter.
+    letters: Vec<Color>,
     bold: bool,
     italic: bool,
-    which: Option<Which>,
+    /// The stop or letter being picked.
+    which: Option<usize>,
     hex: String,
     hsv: (f32, f32, f32),
     /// What happened last (good, message).
@@ -300,17 +359,31 @@ impl ProfileEditor {
     /// The name controls, from the open profile's name.
     fn load_name(&mut self) {
         let stored = self.get("player_name");
-        let (name, style, from, to, bold, italic) = read_name(&stored);
+        let (name, style, colours, bold, italic) = read_name(&stored);
+        self.letters = letter_colours(&name, style, &colours);
+        let first = colours.first().copied().unwrap_or(Color::WHITE);
+        self.stops = if style == Style::Gradient { colours } else { vec![first; 2] };
         self.name = name;
         self.style = Some(style);
         self.tags = stored;
-        (self.from, self.to, self.bold, self.italic) = (from, to, bold, italic);
-        self.which = matches!(style, Style::One | Style::Gradient).then_some(Which::From);
+        (self.bold, self.italic) = (bold, italic);
+        self.which = Self::coloured(style).then_some(0);
         self.load_colour();
     }
 
+    /// The style has colours to pick.
+    fn coloured(style: Style) -> bool {
+        matches!(style, Style::One | Style::Gradient | Style::Letters)
+    }
+
+    /// The colours the style uses: each letter's, or the stops (the first alone for one colour).
+    fn colours_mut(&mut self) -> &mut Vec<Color> {
+        if self.style == Some(Style::Letters) { &mut self.letters } else { &mut self.stops }
+    }
+
     fn load_colour(&mut self) {
-        let c = if self.which == Some(Which::To) { self.to } else { self.from };
+        let i = self.which.unwrap_or(0);
+        let c = self.colours_mut().get(i).copied().unwrap_or(Color::WHITE);
         self.hex = ch_hex(c);
         self.hsv = to_hsv(c);
     }
@@ -318,7 +391,8 @@ impl ProfileEditor {
     /// Writes the name controls back into the profile.
     fn store_name(&mut self) {
         let style = self.style.unwrap_or(Style::Plain);
-        let stored = if style == Style::Tags { self.tags.clone() } else { styled_name(&self.name, style, self.from, self.to, self.bold, self.italic) };
+        let colours = if style == Style::Letters { &self.letters } else { &self.stops };
+        let stored = if style == Style::Tags { self.tags.clone() } else { styled_name(&self.name, style, colours, self.bold, self.italic) };
         if style != Style::Tags {
             self.tags = stored.clone();
         }
@@ -328,9 +402,9 @@ impl ProfileEditor {
     fn set_colour(&mut self, c: Color) {
         // As it will be written, so a gradient's colours read back the same.
         let c = parse_hex(&ch_hex(c)).unwrap_or(c);
-        match self.which {
-            Some(Which::To) => self.to = c,
-            _ => self.from = c,
+        let i = self.which.unwrap_or(0);
+        if let Some(slot) = self.colours_mut().get_mut(i) {
+            *slot = c;
         }
         self.store_name();
     }
@@ -347,16 +421,28 @@ impl ProfileEditor {
             }
             Msg::Name(n) => {
                 self.name = n;
+                // A letter added takes the last one's colour; one taken away, its colour goes.
+                let fill = self.letters.last().or(self.stops.first()).copied().unwrap_or(Color::WHITE);
+                self.letters.resize(letter_count(&self.name), fill);
+                if self.style == Some(Style::Letters) && self.which.is_some_and(|i| i >= self.letters.len()) {
+                    self.which = Some(self.letters.len().saturating_sub(1));
+                    self.load_colour();
+                }
                 self.store_name();
             }
             Msg::Style(s) => {
+                let before = self.style.unwrap_or(Style::Plain);
                 // Starting a colour off white would look like nothing happened.
-                if s != Style::Plain && s != Style::Tags && self.from == Color::WHITE && self.to == Color::WHITE {
-                    self.from = Color::from_rgb8(0x3b, 0x8e, 0xf0);
-                    self.to = Color::from_rgb8(0xb6, 0x7c, 0xf2);
+                if Self::coloured(s) && self.stops.iter().all(|c| *c == Color::WHITE) {
+                    self.stops = vec![Color::from_rgb8(0x3b, 0x8e, 0xf0), Color::from_rgb8(0xb6, 0x7c, 0xf2)];
+                }
+                // Per letter starts from the colours the name had.
+                if s == Style::Letters && before != Style::Letters {
+                    let from = if matches!(before, Style::One | Style::Gradient) { before } else { Style::Gradient };
+                    self.letters = letter_colours(&self.name, from, &self.stops);
                 }
                 self.style = Some(s);
-                self.which = matches!(s, Style::One | Style::Gradient).then_some(Which::From);
+                self.which = Self::coloured(s).then_some(0);
                 self.load_colour();
                 self.store_name();
             }
@@ -376,6 +462,26 @@ impl ProfileEditor {
             Msg::Which(w) => {
                 self.which = Some(w);
                 self.load_colour();
+            }
+            Msg::AddStop => {
+                let n = self.stops.len();
+                if n >= 2 && n < MAX_STOPS {
+                    // Halfway between the picked stop and the next (or the one before, for the end).
+                    let i = self.which.unwrap_or(0).min(n - 2);
+                    let c = mix(self.stops[i], self.stops[i + 1], 0.5);
+                    self.stops.insert(i + 1, parse_hex(&ch_hex(c)).unwrap_or(c));
+                    self.which = Some(i + 1);
+                    self.load_colour();
+                    self.store_name();
+                }
+            }
+            Msg::RemoveStop => {
+                if let Some(i) = self.which.filter(|&i| self.stops.len() > 2 && i < self.stops.len()) {
+                    self.stops.remove(i);
+                    self.which = Some(i.min(self.stops.len() - 1));
+                    self.load_colour();
+                    self.store_name();
+                }
             }
             Msg::Colour(input) => {
                 if let Some(c) = crate::theme_maker::pick(&mut self.hsv, &mut self.hex, input) {
@@ -480,7 +586,7 @@ impl ProfileEditor {
         for (i, s) in self.sections.iter().enumerate() {
             let name = self.saved.as_ref().and_then(|p| p.get(s, "player_name")).filter(|n| !n.is_empty()).unwrap_or(s);
             picks = picks.push(
-                button(crate::rich::view(name, 13, iced::Font::DEFAULT, None))
+                button(crate::rich::view(name, 13, crate::ch_font::names(), None))
                     .padding([5, 12])
                     .style(crate::style::quiet_button(i == self.open))
                     .on_press(Msg::Pick(i)),
@@ -489,7 +595,8 @@ impl ProfileEditor {
 
         // The name.
         let style = self.style.unwrap_or(Style::Plain);
-        let preview = container(crate::rich::view(&self.tags, 30, crate::BOLD, None))
+        // In Clone Hero's own font (regular weight), so it looks as it will in the game.
+        let preview = container(crate::rich::view(&self.tags, 30, crate::ch_font::names(), None))
             .padding([14, 18])
             .width(Length::Fill)
             .clip(true)
@@ -499,7 +606,7 @@ impl ProfileEditor {
             preview,
             row![
                 text_input("Name", &self.name).on_input(Msg::Name).size(14).padding([7, 10]).width(Length::Fill),
-                pick_list([Style::Plain, Style::One, Style::Gradient, Style::Tags], Some(style), Msg::Style).text_size(13).padding([6, 10]),
+                pick_list([Style::Plain, Style::One, Style::Gradient, Style::Letters, Style::Tags], Some(style), Msg::Style).text_size(13).padding([6, 10]),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -518,31 +625,60 @@ impl ProfileEditor {
                 .spacing(16),
             );
         }
-        if let Some(which) = self.which.filter(|_| matches!(style, Style::One | Style::Gradient)) {
-            let swatch = |w: Which, label: &'static str, c: Color| {
-                button(
-                    row![
-                        container(space()).width(16).height(16).style(move |_: &Theme| iced::widget::container::Style {
-                            background: Some(c.into()),
-                            border: iced::Border::default().rounded(3),
-                            ..Default::default()
-                        }),
-                        text(label).size(13),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([5, 10])
-                .style(crate::style::quiet_button(which == w))
-                .on_press(Msg::Which(w))
+        if let Some(sel) = self.which.filter(|_| Self::coloured(style)) {
+            let block = |c: Color, w: f32, h: f32| {
+                container(space()).width(w).height(h).style(move |_: &Theme| iced::widget::container::Style {
+                    background: Some(c.into()),
+                    border: iced::Border::default().rounded(3),
+                    ..Default::default()
+                })
             };
-            let mut swatches = row![].spacing(6);
+            let mut swatches = row![].spacing(6).align_y(Alignment::Center);
             if style == Style::Gradient {
-                swatches = swatches.push(swatch(Which::From, "Start", self.from)).push(swatch(Which::To, "End", self.to));
+                let last = self.stops.len().saturating_sub(1);
+                for (i, c) in self.stops.iter().enumerate() {
+                    let label = match i {
+                        0 => "Start".to_string(),
+                        _ if i == last => "End".into(),
+                        _ => (i + 1).to_string(),
+                    };
+                    swatches = swatches.push(
+                        button(row![block(*c, 16.0, 16.0), text(label).size(13)].spacing(6).align_y(Alignment::Center))
+                            .padding([5, 10])
+                            .style(crate::style::quiet_button(sel == i))
+                            .on_press(Msg::Which(i)),
+                    );
+                }
+                let add = (self.stops.len() < MAX_STOPS).then_some(Msg::AddStop);
+                let remove = (self.stops.len() > 2).then_some(Msg::RemoveStop);
+                swatches = swatches
+                    .push(iced::widget::tooltip(
+                        button(text("+").size(14)).padding([3, 10]).style(crate::style::secondary).on_press_maybe(add),
+                        container(text("Add a colour after the picked one").size(12)).padding([3, 6]).style(crate::style::panel_solid),
+                        iced::widget::tooltip::Position::Top,
+                    ))
+                    .push(iced::widget::tooltip(
+                        button(text("−").size(14)).padding([3, 10]).style(crate::style::secondary).on_press_maybe(remove),
+                        container(text("Take out the picked colour").size(12)).padding([3, 6]).style(crate::style::panel_solid),
+                        iced::widget::tooltip::Position::Top,
+                    ));
+            }
+            if style == Style::Letters {
+                let mut chips = row![].spacing(4);
+                for (i, (ch, c)) in self.name.chars().filter(|c| !c.is_whitespace()).zip(&self.letters).enumerate() {
+                    let c = *c;
+                    chips = chips.push(
+                        button(column![text(ch.to_string()).size(18).font(crate::BOLD).color(c), block(c, 14.0, 4.0)].spacing(2).align_x(Alignment::Center))
+                            .padding([4, 8])
+                            .style(crate::style::quiet_button(sel == i))
+                            .on_press(Msg::Which(i)),
+                    );
+                }
+                name = name.push(chips.wrap().vertical_spacing(4)).push(note("Pick a letter, then its colour.".into()));
             }
             let (h, s, v) = self.hsv;
             name = name.push(
-                row![swatches, space().width(Length::Fill), text_input("#RRGGBB", &self.hex).on_input(|v| Msg::Colour(PickerInput::Hex(v))).size(13).width(100)]
+                row![swatches.wrap().vertical_spacing(6), space().width(Length::Fill), text_input("#RRGGBB", &self.hex).on_input(|v| Msg::Colour(PickerInput::Hex(v))).size(13).width(100)]
                     .spacing(8)
                     .align_y(Alignment::Center),
             );
@@ -658,18 +794,63 @@ mod tests {
     #[test]
     fn names_with_colour() {
         let red = Color::from_rgb8(255, 0, 0);
+        let green = Color::from_rgb8(0, 255, 0);
         let blue = Color::from_rgb8(0, 0, 255);
-        assert_eq!(styled_name("nick", Style::Plain, red, red, false, false), "nick");
-        assert_eq!(styled_name("nick", Style::One, red, red, true, false), "<b><color=#FF0000>nick</color></b>");
-        let g = styled_name("a b", Style::Gradient, red, blue, false, false);
+        assert_eq!(styled_name("nick", Style::Plain, &[red], false, false), "nick");
+        assert_eq!(styled_name("nick", Style::One, &[red], true, false), "<b><color=#FF0000>nick</color></b>");
+        let g = styled_name("a b", Style::Gradient, &[red, blue], false, false);
         assert_eq!(g, "<color=#FF0000>a</color> <color=#0000FF>b</color>");
+        // Through three colours: red, green at the middle letter, then blue.
+        let three = styled_name("abcde", Style::Gradient, &[red, green, blue], false, false);
+        assert_eq!(three, "<color=#FF0000>a</color><color=#808000>b</color><color=#00FF00>c</color><color=#008080>d</color><color=#0000FF>e</color>");
+        let each = styled_name("ni ck", Style::Letters, &[red, green, blue, red], false, true);
+        assert_eq!(each, "<i><color=#FF0000>n</color><color=#00FF00>i</color> <color=#0000FF>c</color><color=#FF0000>k</color></i>");
         // A gradient a shade off from Truss's own maths (colours rounded) still reads as one.
         assert_eq!(read_name("<color=#9B36EB>a</color><color=#A859EF>b</color><color=#B67CF2>c</color>").1, Style::Gradient);
         // Read back as what made it.
-        for (s, style) in [("nick", Style::Plain), ("<b><color=#FF0000>nick</color></b>", Style::One), (g.as_str(), Style::Gradient), ("<color=red>ni</color>ck", Style::Tags)] {
+        for (s, style) in [("nick", Style::Plain), ("<b><color=#FF0000>nick</color></b>", Style::One), (g.as_str(), Style::Gradient), (three.as_str(), Style::Gradient), (each.as_str(), Style::Letters), ("<color=red>ni</color>ck", Style::Tags)] {
             let (_, got, ..) = read_name(s);
             assert_eq!(got, style, "{s}");
         }
+        assert_eq!(read_name(&three).2.len(), 3);
+    }
+
+    #[test]
+    fn gradients_read_back() {
+        // Stops that fall between letters are worked out again from the letters beside them.
+        let stops = [Color::from_rgb8(0x3b, 0x8e, 0xf0), Color::from_rgb8(0xf2, 0x7c, 0x3b), Color::from_rgb8(0x20, 0xd0, 0x60), Color::from_rgb8(0xb6, 0x7c, 0xf2)];
+        for name in ["graindead", "Clone Hero player", "abcdef", "nicknick"] {
+            for k in 2..=4 {
+                let stored = styled_name(name, Style::Gradient, &stops[..k], true, false);
+                let (plain, style, colours, bold, _) = read_name(&stored);
+                assert_eq!((plain.as_str(), bold), (name, true));
+                assert_eq!((style, colours.len()), (Style::Gradient, k), "{name}");
+                assert!(same_but_shades(&styled_name(name, style, &colours, true, false), &stored), "{name} {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn gradient_stops_added_and_removed() {
+        let mut e = ProfileEditor { name: "graindead".into(), style: Some(Style::Gradient), stops: vec![Color::from_rgb8(255, 0, 0), Color::from_rgb8(0, 0, 255)], which: Some(1), ..Default::default() };
+        let _ = e.update(Msg::AddStop);
+        assert_eq!((e.stops.len(), e.which), (3, Some(1)));
+        assert_eq!(ch_hex(e.stops[1]), "#800080");
+        for _ in 0..10 {
+            let _ = e.update(Msg::AddStop);
+        }
+        assert_eq!(e.stops.len(), MAX_STOPS);
+        for _ in 0..10 {
+            let _ = e.update(Msg::RemoveStop);
+        }
+        assert_eq!(e.stops.len(), 2);
+        // Per letter starts from the gradient's colours, and follows the name's length.
+        let _ = e.update(Msg::Style(Style::Letters));
+        assert_eq!(e.letters.len(), 9);
+        assert_eq!(e.letters[0], e.stops[0]);
+        let _ = e.update(Msg::Which(8));
+        let _ = e.update(Msg::Name("grain".into()));
+        assert_eq!((e.letters.len(), e.which), (5, Some(4)));
     }
 
     #[test]
