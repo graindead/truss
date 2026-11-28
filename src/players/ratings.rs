@@ -203,8 +203,13 @@ impl Ratings {
 
     /// Share (0-100) of rated charts on the same instrument that are easier.
     pub fn percentile(&self, r: &Rating) -> f64 {
-        let Some(s) = self.sorted.get(r.instrument as usize).filter(|s| !s.is_empty()) else { return 0.0 };
-        100.0 * s.partition_point(|d| *d < r.d) as f64 / s.len() as f64
+        self.percentile_of(r.instrument, r.d)
+    }
+
+    /// The same, for a score `d` on an instrument (a chart played faster, say).
+    pub fn percentile_of(&self, instrument: u8, d: f64) -> f64 {
+        let Some(s) = self.sorted.get(instrument as usize).filter(|s| !s.is_empty()) else { return 0.0 };
+        100.0 * s.partition_point(|x| *x < d) as f64 / s.len() as f64
     }
 
     pub fn find(&self, s: &open_chl_api::Score) -> Result<Match, Miss> {

@@ -64,6 +64,8 @@ pub enum Msg {
     SaveCard,
     CardSaved(Option<Result<std::path::PathBuf, String>>),
     ShowSaved,
+    /// The hardest FC box: switch between the hardest sped-up FC and the hardest at 100%.
+    SwitchFc,
 }
 
 enum State {
@@ -109,6 +111,8 @@ pub struct PlayersTool {
     /// A card being saved, and where the last one went.
     saving: bool,
     saved: Option<Result<std::path::PathBuf, String>>,
+    /// The hardest FC box shows the other speed's hardest FC (the card picture follows it).
+    other_fc: bool,
 }
 
 async fn search(name: String) -> Result<Vec<(u64, String)>, String> {
@@ -305,8 +309,13 @@ impl PlayersTool {
                 Task::none()
             }
             Msg::Open(url) => return (Task::none(), Some(url)),
+            Msg::SwitchFc => {
+                self.other_fc = !self.other_fc;
+                Task::none()
+            }
             Msg::SaveCard => {
                 let Some(l) = self.main.as_ref().and_then(Slot::ready).cloned() else { return (Task::none(), None) };
+                let other_fc = self.other_fc;
                 self.saving = true;
                 self.saved = None;
                 let name: String = l.name.chars().map(|c| if c.is_alphanumeric() || " ._-".contains(c) { c } else { '_' }).collect();
@@ -316,7 +325,7 @@ impl PlayersTool {
                         let file = rfd::AsyncFileDialog::new().set_title("Save player card").set_file_name(name).add_filter("PNG image", &["png"]).save_file().await?;
                         let path = file.path().to_path_buf();
                         let p = path.clone();
-                        Some(tokio::task::spawn_blocking(move || card_png::save(&l, &p)).await.map_err(|e| e.to_string()).and_then(|r| r).map(|_| path))
+                        Some(tokio::task::spawn_blocking(move || card_png::save(&l, other_fc, &p)).await.map_err(|e| e.to_string()).and_then(|r| r).map(|_| path))
                     },
                     Msg::CardSaved,
                 )

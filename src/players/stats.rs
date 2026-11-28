@@ -26,6 +26,10 @@ struct Run<'a> {
     /// Accuracy in percent: the server's, or worked out from the notes.
     acc: Option<f64>,
     rating: Option<Match>,
+    /// How hard the run was, at the speed it was played: Fretwork's score, its tier, and the
+    /// share of rated charts on the instrument that are easier.
+    d: f64,
+    tier: u32,
     pct: f64,
 }
 
@@ -53,7 +57,9 @@ impl Run<'_> {
             "accuracy": self.acc, "missed": self.missed(), "notes": s.note_count, "excess": s.excess_hits,
             "speed": s.speed, "modifiers": s.modifiers, "stars": s.stars, "score": s.total_score, "fc": s.is_fc,
             "failed": s.failed_in_run, "date": s.created_at.get(..10).unwrap_or(""),
-            "tier": self.rating.map(|m| m.rating.tier), "d": self.rating.map(|m| m.rating.d),
+            "tier": self.rating.map(|_| self.tier), "d": self.rating.map(|_| self.d),
+            // The chart's own tier, when it was played at another speed.
+            "chartTier": self.rating.filter(|_| s.speed != 100).map(|m| m.rating.tier),
             "harderThan": self.rating.map(|_| self.pct), "byHash": self.rating.map(|m| m.by_hash),
             "url": link(s),
         })
@@ -341,14 +347,23 @@ pub fn build(p: &Player, ratings: &Ratings) -> Value {
                     None
                 }
             };
-            Run { s, acc: accuracy(s), rating, pct: rating.map_or(0.0, |m| ratings.percentile(&m.rating)) }
+            let (d, tier, pct) = match rating {
+                Some(m) if s.speed != 100 => {
+                    let d = crate::fretwork::d_at_speed(m.rating.d, s.speed);
+                    let drums = INSTRUMENTS.get(m.rating.instrument as usize) == Some(&"drums");
+                    (d, crate::fretwork::tier_for(drums, d), ratings.percentile_of(m.rating.instrument, d))
+                }
+                Some(m) => (m.rating.d, u32::from(m.rating.tier), ratings.percentile(&m.rating)),
+                None => (0.0, 0, 0.0),
+            };
+            Run { s, acc: accuracy(s), rating, d, tier, pct }
         })
         .collect();
     let miss = |m: Miss| misses.get(&m).copied().unwrap_or(0);
     let ratable = runs.len() as u32 - miss(Miss::NotExpert) - miss(Miss::Instrument);
 
-    // Hardest first; instruments are ranked by their own difficulty scale.
-    let hardest = |v: &mut Vec<&Run>| v.sort_by(|a, b| b.pct.total_cmp(&a.pct).then(b.rating.map(|m| m.rating.d).unwrap_or(0.0).total_cmp(&a.rating.map(|m| m.rating.d).unwrap_or(0.0))));
+    // Hardest first, at the speed played; instruments are ranked by their own difficulty scale.
+    let hardest = |v: &mut Vec<&Run>| v.sort_by(|a, b| b.pct.total_cmp(&a.pct).then(b.d.total_cmp(&a.d)));
     let top = |v: Vec<&Run>, n: usize| v.into_iter().take(n).map(|r| r.row()).collect::<Vec<_>>();
 
     let mut fcs: Vec<&Run> = runs.iter().filter(|r| r.s.is_fc && r.rating.is_some() && r.at_least()).collect();
@@ -412,6 +427,9 @@ pub fn build(p: &Player, ratings: &Ratings) -> Value {
         "overall": overall, "boards": boards,
         "speeds": { "normal": count(&|r| r.s.speed == 100), "faster": count(&|r| r.s.speed > 100), "slower": count(&|r| r.s.speed < 100),
             "failed": count(&|r| r.s.failed_in_run), "modified": count(&|r| !r.s.modifiers.is_empty()), "modifiers": mods },
+        // The hardest at normal speed and the hardest sped up, for the card to switch between.
+        "hardestFcNormal": fcs.iter().find(|r| r.s.speed == 100).map(|r| r.row()),
+        "hardestFcFaster": fcs.iter().find(|r| r.s.speed > 100).map(|r| r.row()),
         "hardestFcs": top(fcs, 10), "fcsUnrated": fcs_unrated,
         "bestPasses": top(passes, 10),
         "nearFcs": top(near, 10), "nearFcCount": near_count, "nearFcLimit": NEAR_FC,
@@ -503,6 +521,33 @@ mod tests {
         assert_eq!((v["match"]["matched"].as_u64(), v["match"]["notFound"].as_u64()), (Some(4), Some(1)));
         // Only the plain run is compared with its rating.
         assert_eq!(v["match"]["compared"], 1);
+    }
+
+    #[test]
+    fn sped_up_fcs_count_as_harder() {
+        // 12 at 150% is about 16.0: harder than 14.5 at normal speed, and its tier goes up too.
+        let rs = Ratings::new(vec![rating("five", 12.0, 1.0), rating("six", 14.5, 1.0), rating("other", 20.0, 1.0)]);
+        let mut fast = score("five", 10, 10);
+        fast.speed = 150;
+        let v = build(&player(vec![score("six", 10, 10), fast]), &rs);
+        let f = &v["hardestFcs"];
+        assert_eq!((f[0]["name"].as_str(), f[1]["name"].as_str()), (Some("five"), Some("six")));
+        let d = crate::fretwork::d_at_speed(12.0, 150);
+        assert!((f[0]["d"].as_f64().unwrap() - d).abs() < 1e-9);
+        assert_eq!(f[0]["tier"], crate::fretwork::tier_for(false, d));
+        assert_eq!(f[0]["chartTier"], 4); // the test ratings' own tier: d / 3
+        // Harder than both other charts now, where at normal speed it was the easiest.
+        assert!((f[0]["harderThan"].as_f64().unwrap() - 100.0 * 2.0 / 3.0).abs() < 1e-9);
+        assert!(f[1]["chartTier"].is_null());
+        // The card's box: the hardest (sped up), then a click for the hardest at 100%.
+        let name = |o: bool| super::super::view::hardest_fc(&v, o);
+        assert_eq!((name(false).0.unwrap()["name"].as_str(), name(false).1), (Some("five"), "HARDEST SPED-UP FC"));
+        assert_eq!((name(true).0.unwrap()["name"].as_str(), name(true).1), (Some("six"), "HARDEST FC AT 100%"));
+        // Only one speed: nothing to switch to.
+        let v = build(&player(vec![score("six", 10, 10)]), &rs);
+        let one = super::super::view::hardest_fc(&v, true);
+        assert_eq!((one.0.unwrap()["name"].as_str(), one.1), (Some("six"), "HARDEST FC"));
+        assert_eq!(super::super::view::hardest_fc(&v, false).1, "HARDEST FC");
     }
 
     #[test]

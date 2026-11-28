@@ -195,7 +195,7 @@ fn small_button<'a>(label: impl Into<String>, msg: Option<Msg>) -> El<'a> {
 // ---------- The card ----------
 
 /// The player card. `across`: tiles in a row (fewer when two cards are side by side).
-fn card<'a>(l: &'a Loaded, across: usize) -> El<'a> {
+fn card<'a>(l: &'a Loaded, across: usize, other_fc: bool) -> El<'a> {
     let s = &l.stats;
     let picture: El = match &l.picture {
         Some(h) => image(h.clone()).width(84).height(84).content_fit(iced::ContentFit::Cover).border_radius(12).into(),
@@ -239,7 +239,8 @@ fn card<'a>(l: &'a Loaded, across: usize) -> El<'a> {
             tile(count(st("highestCombo")), "highest combo".into()),
         ],
     );
-    let hardest: El = match list(s, "/hardestFcs").first() {
+    let (fc, title) = hardest_fc(s, other_fc);
+    let hardest: El = match fc {
         Some(f) => row![
             chip(num(f, "/tier"), 46.0),
             cell(column![line(song(f), 16).font(crate::BOLD), line(song_about(f), 12).style(muted)].spacing(3), Length::Fill),
@@ -262,9 +263,39 @@ fn card<'a>(l: &'a Loaded, across: usize) -> El<'a> {
         top = top.push(note("None yet"));
     }
     let label = |s: &'static str| line(s, 11).style(muted);
-    let (hardest, top) = (panel(column![label("HARDEST FC"), hardest].spacing(8)), panel(column![label("TOP ARTISTS"), top].spacing(8)));
+    // With FCs at both speeds, a click shows the other one.
+    let both = s.pointer("/hardestFcNormal").is_some_and(|v| !v.is_null()) && s.pointer("/hardestFcFaster").is_some_and(|v| !v.is_null());
+    let mut fc_head = row![label(title)].spacing(6).align_y(Alignment::Center);
+    if both {
+        fc_head = fc_head.push(space().width(Length::Fill)).push(line(if title.contains("SPED") { "Click for 100%" } else { "Click for sped up" }, 11).style(muted));
+    }
+    let hardest = panel(column![fc_head, hardest].spacing(8));
+    let hardest: El = if both {
+        iced::widget::mouse_area(hardest).on_press(Msg::SwitchFc).interaction(mouse::Interaction::Pointer).into()
+    } else {
+        hardest
+    };
+    let top = panel(column![label("TOP ARTISTS"), top].spacing(8));
     let foot: El = if across >= 4 { row![hardest, top].spacing(8).into() } else { column![hardest, top].spacing(8).into() };
     column![head, grid, foot].spacing(8).width(Length::Fill).into()
+}
+
+/// The FC for the hardest FC box, and its heading: the hardest of all, or (`other`) the hardest
+/// at the other speed: at 100% if the hardest was sped up, else sped up (if there's one).
+pub(super) fn hardest_fc(s: &Value, other: bool) -> (Option<&Value>, &'static str) {
+    let get = |p: &str| s.pointer(p).filter(|v| !v.is_null());
+    let first = get("/hardestFcs/0");
+    let faster = first.and_then(|f| num(f, "/speed")).is_some_and(|sp| sp > 100.0);
+    let title = |sped: bool| if sped { "HARDEST SPED-UP FC" } else { "HARDEST FC AT 100%" };
+    // FCs at one speed only: nothing to switch to.
+    if get("/hardestFcNormal").is_none() || get("/hardestFcFaster").is_none() {
+        return (first, "HARDEST FC");
+    }
+    match (other, faster) {
+        (false, sped) => (first, title(sped)),
+        (true, true) => (get("/hardestFcNormal"), title(false)),
+        (true, false) => (get("/hardestFcFaster"), title(true)),
+    }
 }
 
 fn song(r: &Value) -> String {
@@ -281,11 +312,19 @@ fn song_about(r: &Value) -> String {
         v.push(difficulty(word(r, "/difficulty")).into());
     }
     if let Some(sp) = num(r, "/speed").filter(|s| *s != 100.0) {
-        v.push(format!("{sp:.0}% speed"));
+        v.push(speed_note(sp, num(r, "/chartTier")));
     }
     v.extend(list(r, "/modifiers").iter().filter_map(Value::as_str).map(String::from));
     v.retain(|t| !t.is_empty());
     v.join("  ·  ")
+}
+
+/// A run's speed, with its chart's tier at normal speed (the tier shown is at the speed played).
+pub(super) fn speed_note(speed: f64, chart_tier: Option<f64>) -> String {
+    match chart_tier {
+        Some(t) => format!("{speed:.0}% speed (tier {t:.0} at 100%)"),
+        None => format!("{speed:.0}% speed"),
+    }
 }
 
 // ---------- The stats ----------
@@ -527,7 +566,7 @@ fn details(l: &Loaded) -> El<'_> {
         section("How much is rated", rated, space()),
         section(
             "Hardest FCs",
-            format!("Rated charts only, normal speed or faster, without modifiers that make the notes easier. \u{201c}Harder than\u{201d} is the share of rated charts on that instrument with a lower Fretwork score.{unrated}"),
+            format!("Rated charts only, normal speed or faster, without modifiers that make the notes easier. Sped-up runs count as harder: their tier is estimated at the speed played. \u{201c}Harder than\u{201d} is the share of rated charts on that instrument with a lower Fretwork score.{unrated}"),
             run_table(list(s, "/hardestFcs"), &[("Harder than", harder), ("Notes", notes), ("Date", date)])
         ),
         section(
@@ -643,7 +682,7 @@ fn table<'a>(a: &Loaded, b: &Loaded) -> El<'a> {
     panel(out)
 }
 
-fn comparison<'a>(a: &'a Loaded, b: &'a Loaded) -> El<'a> {
+fn comparison<'a>(a: &'a Loaded, b: &'a Loaded, other_fc: bool) -> El<'a> {
     let v = versus::compare(&a.runs, &b.runs, LEADS);
     let mut about = format!(
         "{} played by both: {} ahead on {}, {} ahead on {}, {} tied. Each one's best run, at the same speed and with the same modifiers.",
@@ -668,7 +707,7 @@ fn comparison<'a>(a: &'a Loaded, b: &'a Loaded) -> El<'a> {
         .into()
     };
     column![
-        row![card(a, 2), card(b, 2)].spacing(16),
+        row![card(a, 2, other_fc), card(b, 2, other_fc)].spacing(16),
         section("Side by side", "", table(a, b)),
         section("Head to head", about, lists),
     ]
@@ -775,11 +814,11 @@ impl PlayersTool {
                 "Type a Clone Hero username for a player card, averages, hardest FCs and strong suits. Load a leaderboard in Clone Hero while signed in, and your own card shows here by itself.",
             ),
             (Some(m), None) => match m.ready() {
-                Some(l) => column![card(l, 4), details(l)].spacing(26).into(),
+                Some(l) => column![card(l, 4, self.other_fc), details(l)].spacing(26).into(),
                 None => waiting(m, Side::Main),
             },
             (Some(m), Some(o)) => match (m.ready(), o.ready()) {
-                (Some(a), Some(b)) => comparison(a, b),
+                (Some(a), Some(b)) => comparison(a, b, self.other_fc),
                 _ => column![waiting(m, Side::Main), waiting(o, Side::Other)].spacing(12).into(),
             },
         };

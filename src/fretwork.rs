@@ -123,6 +123,24 @@ fn calc_tier(d: f64, base: f64, inc: f64) -> u32 {
     if d < base { 0 } else { ((d / base).ln() / inc).floor() as u32 + 1 }
 }
 
+/// The open-ended tier for a score (drums have their own scale).
+pub(crate) fn tier_for(drums: bool, d: f64) -> u32 {
+    if drums { calc_tier(d, 10.115, 0.1516) } else { calc_tier(d, 7.101, 0.1792) }
+}
+
+/// How a chart's score grows with speed: d x speed^SPEED_POWER. In theory 1 - S_STAM (0.8):
+/// notes and hand movement per second rise with the speed, how even the chart is doesn't
+/// change, and the shorter song lowers the stamina part by speed^S_STAM. Rating 300 real
+/// charts with their notes sped up to 125% and 150% gave 0.71 instead (median, either speed),
+/// as the 1 s windows catch sped-up notes differently.
+const SPEED_POWER: f64 = 0.71;
+
+/// The score of a chart played at `speed` percent, from its score at normal speed (an
+/// estimate: within a few percent of rating the sped-up notes themselves).
+pub(crate) fn d_at_speed(d: f64, speed: u32) -> f64 {
+    d * (f64::from(speed) / 100.0).powf(SPEED_POWER)
+}
+
 /// Rates one instrument's Expert track. `None` for instruments Fretwork doesn't rate
 /// (6-fret, vocals) or tracks with no notes.
 pub fn rate(instrument: &str, expert: &Track) -> Option<Rating> {
@@ -197,7 +215,7 @@ fn rate_frets(instrument: &str, t: &Track) -> Option<Rating> {
     Some(Rating {
         d,
         remap: remap(d, &bins),
-        tier: calc_tier(d, 7.101, 0.1792),
+        tier: tier_for(false, d),
         movement: v.a,
         spread: cv(n),
         kicks: None,
@@ -320,11 +338,11 @@ fn rate_drums(t: &Track) -> Option<Rating> {
     let score = |(k, cvk, _): (f64, f64, f64)| (combo(h) + combo(tr) + k) * (1.0 + 2.0 * (cv(h) * cvk).sqrt()) * stam(dur_s);
     let single = kick_reading(kick_t);
     let d = score(single);
-    let tier_2x = has_2x.then(|| calc_tier(score(kick_reading(kick2_t)), 10.115, 0.1516));
+    let tier_2x = has_2x.then(|| tier_for(true, score(kick_reading(kick2_t))));
     Some(Rating {
         d,
         remap: remap(d, &[9.8, 12.1, 13.6, 15.6, 18.5, 21.8]),
-        tier: calc_tier(d, 10.115, 0.1516),
+        tier: tier_for(true, d),
         movement: tr.a,
         spread: cv(h),
         kicks: Some(single.2),
@@ -415,6 +433,9 @@ mod tests {
         assert_eq!(remap(7.2, &[7.2, 8.6, 10.3, 12.0, 14.0, 17.1]), 0);
         assert_eq!(remap(7.21, &[7.2, 8.6, 10.3, 12.0, 14.0, 17.1]), 1);
         assert_eq!(remap(99.0, &[7.2, 8.6, 10.3, 12.0, 14.0, 17.1]), 6);
+        assert_eq!(d_at_speed(10.0, 100), 10.0);
+        assert!((d_at_speed(10.0, 200) - 10.0 * 2f64.powf(SPEED_POWER)).abs() < 1e-12);
+        assert!(d_at_speed(10.0, 50) < 10.0);
         assert_eq!(calc_tier(7.0, 7.101, 0.1792), 0);
         assert_eq!(calc_tier(7.101, 7.101, 0.1792), 1);
         assert_eq!(calc_tier(7.101 * (0.1792f64 * 2.5).exp(), 7.101, 0.1792), 3);
