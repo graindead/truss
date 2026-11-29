@@ -12,6 +12,10 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures = "0.3"
 bytes = "1"
+# Fretwork's difficulty ratings: a Rust port of Fretwork by Staycation
+# (github.com/Staycation44/fretwork, MIT). Named fretwork_rs so it doesn't clash with the
+# `fretwork` module that adapts it.
+fretwork_rs = { package = "fretwork-rs", git = "https://github.com/graindead/fretwork-rs", rev = "126ec3268b57e82c18e9f166d86e78b61f495624" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 # The library cache (compact, and still reads files from before a field was added).
