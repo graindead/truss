@@ -1098,11 +1098,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fretwork-rs"
-version = "0.1.0"
-source = "git+https://github.com/graindead/fretwork-rs?rev=126ec3268b57e82c18e9f166d86e78b61f495624#126ec3268b57e82c18e9f166d86e78b61f495624"
-
-[[package]]
 name = "futures"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4778,7 +4773,6 @@ dependencies = [
  "ctr",
  "directories",
  "flate2",
- "fretwork-rs",
  "futures",
  "iced",
  "iced_core",
