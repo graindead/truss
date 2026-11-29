@@ -225,21 +225,7 @@ fn card<'a>(l: &'a Loaded, across: usize, side: Side, other_fc: bool) -> El<'a> 
         border: Border { radius: 8.0.into(), ..Default::default() },
         ..Default::default()
     });
-    let st = |k: &str| num(s, &format!("/player/stats/{k}"));
-    let rank = |k: &str| num(s, &format!("/player/ranks/{k}")).map_or(String::new(), |r| format!("  ·  #{}", thousands(r)));
-    let grid = tiles(
-        across,
-        vec![
-            tile(pct(num(s, "/overall/simple")), "average accuracy".into()),
-            tile(count(st("totalFcs")), format!("full combos{}", rank("totalFcs"))),
-            tile(count(st("songsPlayed")), "songs played".into()),
-            tile(show(st("totalScore"), big), "total score".into()),
-            tile(count(st("totalStarsEarned")), format!("stars{}", rank("starsEarned"))),
-            tile(show(st("notesHit"), big), format!("notes hit{}", rank("notesHit"))),
-            tile(hours(st("totalTimePlayedMs")), format!("hours played{}", rank("hoursPlayed"))),
-            tile(count(st("highestCombo")), "highest combo".into()),
-        ],
-    );
+    let grid = tiles(across, card_numbers(s).into_iter().map(|(n, label)| tile(n, label)).collect());
     let (fc, title) = hardest_fc(s, other_fc);
     let hardest: El = match fc {
         Some(f) => row![
@@ -279,6 +265,22 @@ fn card<'a>(l: &'a Loaded, across: usize, side: Side, other_fc: bool) -> El<'a> 
     let top = panel(column![label("TOP ARTISTS"), top].spacing(8));
     let foot: El = if across >= 4 { row![hardest, top].spacing(8).into() } else { column![hardest, top].spacing(8).into() };
     column![head, grid, foot].spacing(8).width(Length::Fill).into()
+}
+
+/// The card's eight numbers, (number, what it is), as on screen and in the saved card.
+pub(super) fn card_numbers(s: &Value) -> [(String, String); 8] {
+    let st = |k: &str| num(s, &format!("/player/stats/{k}"));
+    let rank = |k: &str| num(s, &format!("/player/ranks/{k}")).map_or(String::new(), |r| format!("  ·  #{}", thousands(r)));
+    [
+        (pct(num(s, "/overall/simple")), "average accuracy".into()),
+        (count(st("totalFcs")), format!("full combos{}", rank("totalFcs"))),
+        (count(st("songsPlayed")), "songs played".into()),
+        (show(st("totalScore"), big), "total score".into()),
+        (count(st("totalStarsEarned")), format!("stars{}", rank("starsEarned"))),
+        (show(st("notesHit"), big), format!("notes hit{}", rank("notesHit"))),
+        (hours(st("totalTimePlayedMs")), format!("hours played{}", rank("hoursPlayed"))),
+        (count(st("highestCombo")), "highest combo".into()),
+    ]
 }
 
 /// The FC for the hardest FC box, and its heading: the hardest of all, or (`other`) the hardest

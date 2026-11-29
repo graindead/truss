@@ -67,6 +67,12 @@ fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
 }
 
 impl Card {
+    /// The finished picture: `(width, height, RGBA)`.
+    fn finish(self) -> (u32, u32, Vec<u8>) {
+        let (w, h) = (self.pix.width(), self.pix.height());
+        (w, h, self.pix.take())
+    }
+
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgb) {
         if let Some(r) = Rect::from_xywh(x * SCALE, y * SCALE, w * SCALE, h * SCALE) {
             self.pix.fill_rect(r, &paint(c), Transform::identity(), None);
@@ -172,7 +178,7 @@ impl Card {
 
 /// Draws a player's card: RGBA pixels, `(width, height, data)`.
 pub fn draw(l: &Loaded, other_fc: bool) -> Option<(u32, u32, Vec<u8>)> {
-    use super::view::{big, hours, instrument, num, pct, thousands, word};
+    use super::view::{instrument, num, thousands, word};
     let s = &l.stats;
     let mut c = Card { pix: Pixmap::new((W * SCALE) as u32, (H * SCALE) as u32)? };
     let count = |v: Option<f64>| v.map_or("–".to_string(), thousands);
@@ -191,19 +197,7 @@ pub fn draw(l: &Loaded, other_fc: bool) -> Option<(u32, u32, Vec<u8>)> {
         c.text(&format!("#{}", thousands(r)), 1156.0, 130.0, 58.0, true, ACCENT, 280.0, Align::Right);
     }
 
-    let st = |k: &str| num(s, &format!("/player/stats/{k}"));
-    let rank = |k: &str| num(s, &format!("/player/ranks/{k}")).map_or(String::new(), |r| format!("  ·  #{}", thousands(r)));
-    let tiles = [
-        (pct(num(s, "/overall/simple")), "average accuracy".to_string()),
-        (count(st("totalFcs")), format!("full combos{}", rank("totalFcs"))),
-        (count(st("songsPlayed")), "songs played".into()),
-        (st("totalScore").map_or("–".into(), big), "total score".into()),
-        (count(st("totalStarsEarned")), format!("stars{}", rank("starsEarned"))),
-        (st("notesHit").map_or("–".into(), big), format!("notes hit{}", rank("notesHit"))),
-        (hours(st("totalTimePlayedMs")), format!("hours played{}", rank("hoursPlayed"))),
-        (count(st("highestCombo")), "highest combo".into()),
-    ];
-    for (i, (n, label)) in tiles.iter().enumerate() {
+    for (i, (n, label)) in super::view::card_numbers(s).iter().enumerate() {
         let w = 265.0;
         let (x, y) = (44.0 + (i % 4) as f32 * (w + 17.3), 216.0 + (i / 4) as f32 * 104.0);
         c.rounded(x, y, w, 90.0, 10.0, RAISED, Some(LINE));
@@ -246,8 +240,7 @@ pub fn draw(l: &Loaded, other_fc: bool) -> Option<(u32, u32, Vec<u8>)> {
     let foot = format!("average accuracy is the best run per chart  ·  ratings by Fretwork  ·  {date}");
     c.text(&foot, 1156.0, 606.0, 16.0, false, MUTED, 900.0, Align::Right);
 
-    let (w, h) = (c.pix.width(), c.pix.height());
-    Some((w, h, c.pix.take()))
+    Some(c.finish())
 }
 
 // ---------- Two players compared ----------
@@ -445,8 +438,7 @@ pub fn draw_versus(a: &Loaded, b: &Loaded, other_fc: [bool; 2]) -> Option<(u32, 
     c.text("Tiers by Fretwork", rx, sy + 36.0, 15.0, false, MUTED, 220.0, Align::Right);
     c.text(&format!("Truss  ·  {date}"), rx, base, 15.0, false, MUTED, 220.0, Align::Right);
 
-    let (w, h) = (c.pix.width(), c.pix.height());
-    Some((w, h, c.pix.take()))
+    Some(c.finish())
 }
 
 fn write_png((w, h, px): (u32, u32, Vec<u8>), path: &std::path::Path) -> Result<(), String> {
@@ -468,12 +460,18 @@ pub fn save_versus(a: &Loaded, b: &Loaded, other_fc: [bool; 2], path: &std::path
 mod tests {
     use super::*;
 
+    /// A player kept by the players tab, and their numbers.
+    fn kept(file: &str) -> (super::super::fetch::Player, Value) {
+        let p: super::super::fetch::Player = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let stats = super::super::stats::build(&p, &super::super::ratings::Ratings::bundled());
+        (p, stats)
+    }
+
     /// TRUSS_TEST_CARD=<a player's kept scores (.json)>: saves their card next to it.
     #[test]
     fn draws_a_kept_player() {
         let Ok(file) = std::env::var("TRUSS_TEST_CARD") else { return };
-        let p: super::super::fetch::Player = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        let stats = super::super::stats::build(&p, &super::super::ratings::Ratings::bundled());
+        let (p, stats) = kept(&file);
         // A stand-in picture (wider than tall, to check the crop).
         let px: Vec<u8> = (0..300u32 * 200).flat_map(|i| [(i % 300) as u8, (i / 300) as u8, 200, 255]).collect();
         let l = Loaded { name: p.profile.username.clone(), stats, picture: None, picture_rgba: Some((300, 200, px)), runs: Default::default() };
@@ -488,8 +486,7 @@ mod tests {
     fn draws_a_kept_pair() {
         let Ok(files) = std::env::var("TRUSS_TEST_VERSUS") else { return };
         let load = |f: &str| {
-            let p: super::super::fetch::Player = serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap();
-            let stats = super::super::stats::build(&p, &super::super::ratings::Ratings::bundled());
+            let (p, stats) = kept(f);
             let runs = super::super::versus::runs(&p.scores);
             Loaded { name: super::super::ratings::strip_tags(&p.profile.username), stats, picture: None, picture_rgba: None, runs }
         };
