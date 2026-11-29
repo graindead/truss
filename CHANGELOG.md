@@ -3,6 +3,14 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.34
+
+- **Player Stats:** when comparing two players, "Save comparison as PNG" saves a side-by-side
+  card: each player's rank, accuracy, full combos, FC rate and hours (the better number
+  highlighted), their hardest FC with their next three hardest under it, and the head-to-head
+  score on the charts you share, with the biggest lead. Tiers on both cards come from Fretwork.
+- Each player's hardest FC box now switches between sped-up and 100% on its own when comparing.
+
 ## v0.1.33
 
 - **My level:** no longer needs five full combos. Every Expert guitar run on a rated chart in
