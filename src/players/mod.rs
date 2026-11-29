@@ -404,10 +404,11 @@ mod tests {
     fn each_card_switches_its_own_hardest_fc() {
         let slot = |id| Some(Slot { id, state: State::Loading(0, 0), _load: None, other_fc: false });
         let mut t = PlayersTool { main: slot(1), other: slot(5), ..Default::default() };
+        let flags = |t: &PlayersTool| [&t.main, &t.other].map(|s| s.as_ref().is_some_and(|s| s.other_fc));
         let _ = t.update(Msg::SwitchFc(Side::Other), Some(1));
-        assert_eq!((t.main.as_ref().unwrap().other_fc, t.other.as_ref().unwrap().other_fc), (false, true));
+        assert_eq!(flags(&t), [false, true]);
         let _ = t.update(Msg::SwitchFc(Side::Main), Some(1));
         let _ = t.update(Msg::SwitchFc(Side::Other), Some(1));
-        assert_eq!((t.main.as_ref().unwrap().other_fc, t.other.as_ref().unwrap().other_fc), (true, false));
+        assert_eq!(flags(&t), [true, false]);
     }
 }
