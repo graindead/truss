@@ -1,18 +1,16 @@
-//! Fretwork difficulty ratings: a port of the scoring in Fretwork by Staycation
-//! (github.com/Staycation44/fretwork, MIT; formulas v3, see its Methodology.md). Only the maths
-//! is ported; it runs on notes Truss has already read and never writes to song files.
+//! Fretwork difficulty ratings, from the fretwork-rs crate: a port of the scoring in Fretwork
+//! by Staycation (github.com/Staycation44/fretwork, MIT; formulas v3, see its Methodology.md).
+//! This module hands the crate the notes Truss has already read and keeps the rating Truss
+//! saves; it never writes to song files.
 //!
 //! A 1 s window slides over the Expert chart in 250 ms steps, measuring note rate and how much
 //! the hand moves. Peak, average and median combine into a score `d`, which maps to a 0–6 tier
 //! calibrated against official tiers (`remap`) and an open-ended log tier (`tier`).
 
 use crate::chart::{Track, nf, nt};
+use fretwork_rs::{Drums, Hit, Instrument, lanes};
 
-pub(crate) const WINDOW_MS: f64 = 1000.0;
-pub(crate) const STEP_MS: f64 = 250.0;
-const T_REF: f64 = 230.0;
-const S_STAM: f64 = 0.20;
-pub(crate) const ROLL_CAP_HPS: f64 = 4.0;
+pub(crate) use fretwork_rs::{STEP_MS, d_at_speed};
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -35,145 +33,74 @@ pub struct Rating {
     /// Average notes per second (a chord is one), or none if rated before this was kept.
     pub nps: Option<f64>,
     /// Shares (0 to 1) of the notes that are strummed, tapped, and chords (drums: two pads hit
-    /// at once; nothing is strummed or tapped).
+    /// at once; nothing is strummed or tapped). Truss's own, not Fretwork's.
     pub strums: f64,
     pub taps: f64,
     pub chords: f64,
 }
 
-/// Per-second rate summaries: peak, average over the song, median and spread of active windows.
-#[derive(Debug, Default, Clone, Copy)]
-struct Stats {
-    p: f64,
-    a: f64,
-    med: f64,
-    std: f64,
-}
-
-/// Sums `values` (at sorted `times`) over each [start, start + 1 s) window of a grid from 0 to
-/// the last event.
-pub(crate) fn windowed(times: &[f64], values: &[f64], last: f64) -> Vec<f64> {
-    let n = (last / STEP_MS).floor() as usize + 1;
-    let mut prefix = Vec::with_capacity(values.len() + 1);
-    prefix.push(0.0);
-    for v in values {
-        prefix.push(prefix.last().unwrap() + v);
+impl Rating {
+    fn from_fretwork(r: fretwork_rs::Rating, strums: f64, taps: f64, chords: f64) -> Self {
+        Self {
+            d: r.d,
+            remap: r.remap,
+            tier: r.tier,
+            movement: r.movement,
+            spread: r.spread,
+            kicks: r.kicks,
+            tier_2x: r.tier_2x,
+            nps: Some(r.nps),
+            strums,
+            taps,
+            chords,
+        }
     }
-    let (mut l, mut r) = (0, 0);
-    (0..n)
-        .map(|i| {
-            let start = i as f64 * STEP_MS;
-            while l < times.len() && times[l] < start {
-                l += 1;
-            }
-            r = r.max(l);
-            while r < times.len() && times[r] < start + WINDOW_MS {
-                r += 1;
-            }
-            prefix[r] - prefix[l]
-        })
-        .collect()
-}
-
-/// numpy-style median and population standard deviation.
-fn median_std(v: &mut [f64]) -> (f64, f64) {
-    if v.is_empty() {
-        return (0.0, 0.0);
-    }
-    v.sort_by(|a, b| a.total_cmp(b));
-    let n = v.len();
-    let med = if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 };
-    let mean = v.iter().sum::<f64>() / n as f64;
-    let var = v.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / n as f64;
-    (med, var.sqrt())
-}
-
-fn stats(windows: &[f64], total: f64, dur_s: f64, active: &[bool]) -> Stats {
-    let mut act: Vec<f64> = windows.iter().zip(active).filter(|(_, a)| **a).map(|(w, _)| *w).collect();
-    let (med, std) = median_std(&mut act);
-    Stats {
-        p: windows.iter().cloned().fold(0.0, f64::max),
-        a: if dur_s > 0.0 { total / dur_s } else { 0.0 },
-        med,
-        std,
-    }
-}
-
-/// Pseudo-geometric mean of median (guarded by epsilon), average and peak.
-fn combo(s: Stats) -> f64 {
-    ((s.med + s.a * 0.05) * s.a * s.p).cbrt()
-}
-
-fn cv(s: Stats) -> f64 {
-    if s.med + s.a > 0.0 { s.std / (s.med + s.a) } else { 0.0 }
-}
-
-fn stam(dur_s: f64) -> f64 {
-    if dur_s > 0.0 { (dur_s / T_REF).powf(S_STAM) } else { 0.0 }
-}
-
-fn remap(d: f64, bins: &[f64; 6]) -> u8 {
-    if d <= 0.0 {
-        return 0;
-    }
-    bins.iter().position(|&upper| d <= upper).unwrap_or(6) as u8
-}
-
-fn calc_tier(d: f64, base: f64, inc: f64) -> u32 {
-    if d < base { 0 } else { ((d / base).ln() / inc).floor() as u32 + 1 }
 }
 
 /// The open-ended tier for a score (drums have their own scale).
 pub(crate) fn tier_for(drums: bool, d: f64) -> u32 {
-    if drums { calc_tier(d, 10.115, 0.1516) } else { calc_tier(d, 7.101, 0.1792) }
-}
-
-/// How a chart's score grows with speed: d x speed^SPEED_POWER. In theory 1 - S_STAM (0.8):
-/// notes and hand movement per second rise with the speed, how even the chart is doesn't
-/// change, and the shorter song lowers the stamina part by speed^S_STAM. Rating 300 real
-/// charts with their notes sped up to 125% and 150% gave 0.71 instead (median, either speed),
-/// as the 1 s windows catch sped-up notes differently.
-const SPEED_POWER: f64 = 0.71;
-
-/// The score of a chart played at `speed` percent, from its score at normal speed (an
-/// estimate: within a few percent of rating the sped-up notes themselves).
-pub(crate) fn d_at_speed(d: f64, speed: u32) -> f64 {
-    d * (f64::from(speed) / 100.0).powf(SPEED_POWER)
+    fretwork_rs::tier(if drums { Instrument::Drums } else { Instrument::Guitar }, d)
 }
 
 /// Rates one instrument's Expert track. `None` for instruments Fretwork doesn't rate
 /// (6-fret, vocals) or tracks with no notes.
 pub fn rate(instrument: &str, expert: &Track) -> Option<Rating> {
-    match instrument {
-        "guitar" | "guitarcoop" | "rhythm" | "bass" | "keys" => rate_frets(instrument, expert),
-        "drums" => rate_drums(expert),
-        _ => None,
+    let inst = Instrument::from_name(instrument)?;
+    if inst.is_drums() {
+        let d = drums(expert);
+        let r = fretwork_rs::rate_drums(&d.as_drums())?;
+        let chords = d.hands.iter().filter(|h| h.lanes.count_ones() > 1).count() as f64 / d.hands.len() as f64;
+        Some(Rating::from_fretwork(r, 0.0, 0.0, chords))
+    } else {
+        let f = frets(expert);
+        let r = fretwork_rs::rate_frets(inst, &f.notes)?;
+        let share = |n: usize| n as f64 / f.notes.len() as f64;
+        let chords = f.notes.iter().filter(|h| h.lanes.count_ones() > 1).count();
+        Some(Rating::from_fretwork(r, share(f.strums), share(f.taps), share(chords)))
     }
 }
 
-/// A 5-fret track, one entry per chord/note: its time and fret mask (bits 0-4 GRYBO, bit 7
-/// open), plus how many are strummed and tapped.
+/// A 5-fret track as Fretwork's note stream (one entry per chord/note: its time and fret mask,
+/// bits 0-4 GRYBO, bit 7 open), plus how many are strummed and tapped.
 pub(crate) struct Frets {
-    pub times: Vec<f64>,
-    pub masks: Vec<u8>,
+    pub notes: Vec<Hit>,
     pub strums: usize,
     pub taps: usize,
 }
 
 pub(crate) fn frets(t: &Track) -> Frets {
-    let mut f = Frets { times: Vec::new(), masks: Vec::new(), strums: 0, taps: 0 };
+    let mut f = Frets { notes: Vec::new(), strums: 0, taps: 0 };
     for g in &t.note_groups {
         let mut m = 0u8;
         for n in g {
             m |= match n.ty {
-                nt::OPEN => 1 << 7,
+                nt::OPEN => lanes::OPEN,
                 ty @ nt::GREEN..=nt::ORANGE => 1 << (ty - nt::GREEN),
                 _ => 0,
             };
         }
         if m != 0 {
-            f.times.push(g[0].ms);
-            f.masks.push(m);
+            f.notes.push(Hit::new(g[0].ms, m));
             f.strums += (g[0].flags & nf::STRUM != 0) as usize;
             f.taps += (g[0].flags & nf::TAP != 0) as usize;
         }
@@ -181,177 +108,45 @@ pub(crate) fn frets(t: &Track) -> Frets {
     f
 }
 
-/// Fret changes: the larger of frets lifted and frets added (the first note adds all).
-pub(crate) fn fret_changes(masks: &[u8]) -> Vec<f64> {
-    let mut prev = 0u8;
-    masks
-        .iter()
-        .map(|&m| {
-            let c = (prev & !m).count_ones().max((m & !prev).count_ones()) as f64;
-            prev = m;
-            c
-        })
-        .collect()
+/// A drum track as Fretwork's streams. Hands: lane mask per hit (red, yellow, blue, green).
+/// Kicks: single-pedal kicks and double-kick notes (2x pedal) marked apart, since Fretwork
+/// anchors its tiers to the single-pedal reading. Roll lanes as (start, end) ms.
+pub(crate) struct DrumNotes {
+    pub hands: Vec<Hit>,
+    pub kicks: Vec<Hit>,
+    pub rolls: Vec<(f64, f64)>,
 }
 
-fn rate_frets(instrument: &str, t: &Track) -> Option<Rating> {
-    let Frets { times, masks, strums, taps } = frets(t);
-    let last = *times.last()?;
-    let changes = fret_changes(&masks);
-    let dur_s = last / 1000.0;
-    let nps = windowed(&times, &vec![1.0; times.len()], last);
-    let vps = windowed(&times, &changes, last);
-    let active: Vec<bool> = nps.iter().map(|v| *v > 0.0).collect();
-    let n = stats(&nps, times.len() as f64, dur_s, &active);
-    let v = stats(&vps, changes.iter().sum(), dur_s, &active);
-    let cov = 1.0 + (cv(n) * cv(v)).sqrt();
-    let d = (combo(n) + combo(v)) * cov * stam(dur_s);
-    let bins = match instrument {
-        "bass" => [5.1, 7.2, 8.6, 10.2, 11.9, 14.1],
-        "keys" => [3.5, 6.0, 7.8, 9.7, 11.8, 13.6],
-        _ => [7.2, 8.6, 10.3, 12.0, 14.0, 17.1],
-    };
-    let share = |n: usize| n as f64 / times.len() as f64;
-    Some(Rating {
-        d,
-        remap: remap(d, &bins),
-        tier: tier_for(false, d),
-        movement: v.a,
-        spread: cv(n),
-        kicks: None,
-        tier_2x: None,
-        nps: Some(n.a),
-        strums: share(strums),
-        taps: share(taps),
-        chords: share(masks.iter().filter(|m| m.count_ones() > 1).count()),
-    })
-}
-
-/// A drum track. Hands: time and lane mask per hit (red, yellow, blue, green). Kicks:
-/// single-pedal hits only, since Fretwork anchors its tiers to the 1x reading; `kick2_t` adds
-/// the double-kick notes (2x pedal) for the 2x reading.
-pub(crate) struct Drums {
-    pub hand_t: Vec<f64>,
-    pub hand_m: Vec<u8>,
-    pub kick_t: Vec<f64>,
-    pub kick2_t: Vec<f64>,
-}
-
-impl Drums {
-    pub fn has_2x(&self) -> bool {
-        self.kick2_t.len() > self.kick_t.len()
+impl DrumNotes {
+    pub fn as_drums(&self) -> Drums<'_> {
+        Drums { hands: &self.hands, kicks: &self.kicks, rolls: &self.rolls }
     }
 }
 
-/// Each hand hit split three ways. Roll lanes: hits inside count at a capped rate and add no
-/// travel.
-pub(crate) struct Hands {
-    pub rolls: Vec<(f64, f64)>,
-    pub normal: Vec<f64>,
-    pub rolled: Vec<f64>,
-    /// Newly struck pads.
-    pub travel: Vec<f64>,
-}
-
-pub(crate) fn drums(t: &Track) -> Drums {
-    let mut d = Drums { hand_t: Vec::new(), hand_m: Vec::new(), kick_t: Vec::new(), kick2_t: Vec::new() };
+pub(crate) fn drums(t: &Track) -> DrumNotes {
+    let mut d = DrumNotes {
+        hands: Vec::new(),
+        kicks: Vec::new(),
+        rolls: t.flex.iter().map(|(s, _)| (s.ms, s.ms + s.ms_length)).collect(),
+    };
     for g in &t.note_groups {
-        let mut m = 0u8;
-        let (mut kick, mut kick2) = (false, false);
+        let (mut m, mut kick) = (0u8, 0u8);
         for n in g {
             match n.ty {
-                nt::KICK if n.flags & nf::DOUBLE_KICK == 0 => kick = true,
-                nt::KICK => kick2 = true,
+                nt::KICK if n.flags & nf::DOUBLE_KICK == 0 => kick |= lanes::KICK,
+                nt::KICK => kick |= lanes::KICK_2X,
                 ty @ nt::RED_DRUM..=nt::GREEN_DRUM => m |= 1 << (ty - nt::RED_DRUM),
                 _ => {}
             }
         }
         if m != 0 {
-            d.hand_t.push(g[0].ms);
-            d.hand_m.push(m);
+            d.hands.push(Hit::new(g[0].ms, m));
         }
-        if kick {
-            d.kick_t.push(g[0].ms);
-        }
-        if kick || kick2 {
-            d.kick2_t.push(g[0].ms);
+        if kick != 0 {
+            d.kicks.push(Hit::new(g[0].ms, kick));
         }
     }
     d
-}
-
-pub(crate) fn hands(t: &Track, d: &Drums) -> Hands {
-    let rolls: Vec<(f64, f64)> = t.flex.iter().map(|(s, _)| (s.ms, s.ms + s.ms_length)).collect();
-    let in_roll = |x: f64| rolls.iter().any(|&(a, b)| x >= a && x < b);
-    let (mut normal, mut rolled, mut travel) = (Vec::new(), Vec::new(), Vec::new());
-    let mut prev = 0u8;
-    for (&at, &m) in d.hand_t.iter().zip(&d.hand_m) {
-        let hits = m.count_ones() as f64;
-        let added = (m & !prev).count_ones() as f64;
-        prev = m;
-        if in_roll(at) {
-            normal.push(0.0);
-            rolled.push(hits);
-            travel.push(0.0);
-        } else {
-            normal.push(hits);
-            rolled.push(0.0);
-            travel.push(added);
-        }
-    }
-    Hands { rolls, normal, rolled, travel }
-}
-
-/// Per-window hand hits (rolls capped) and travel.
-pub(crate) fn hand_rates(d: &Drums, h: &Hands, last: f64) -> (Vec<f64>, Vec<f64>) {
-    let hn = windowed(&d.hand_t, &h.normal, last);
-    let hr = windowed(&d.hand_t, &h.rolled, last);
-    let hps = hn.iter().zip(&hr).map(|(a, b)| a + b.min(ROLL_CAP_HPS)).collect();
-    (hps, windowed(&d.hand_t, &h.travel, last))
-}
-
-fn rate_drums(t: &Track) -> Option<Rating> {
-    let drums = drums(t);
-    let has_2x = drums.has_2x();
-    let Drums { hand_t, hand_m, kick_t, kick2_t } = &drums;
-    let last = *hand_t.last()?;
-    let dur_s = last.max(kick_t.last().copied().unwrap_or(0.0)) / 1000.0;
-    let hands = hands(t, &drums);
-    let Hands { rolls, normal, rolled, travel } = &hands;
-    let (hps, tps) = hand_rates(&drums, &hands, last);
-    let roll_cap_total = ROLL_CAP_HPS * rolls.iter().map(|(a, b)| (b - a) / 1000.0).sum::<f64>();
-    let total_hits = normal.iter().sum::<f64>() + rolled.iter().sum::<f64>().min(roll_cap_total);
-    let active: Vec<bool> = hps.iter().map(|v| *v > 0.0).collect();
-    let h = stats(&hps, total_hits, dur_s, &active);
-    let tr = stats(&tps, travel.iter().sum(), dur_s, &active);
-
-    // One kick reading: (combined kick score, its variation, average kicks per second).
-    let kick_reading = |times: &[f64]| match times.last() {
-        Some(&kl) => {
-            let kps = windowed(times, &vec![1.0; times.len()], kl);
-            let act: Vec<bool> = kps.iter().map(|v| *v > 0.0).collect();
-            let s = stats(&kps, times.len() as f64, dur_s, &act);
-            (combo(s), cv(s), s.a)
-        }
-        None => (0.0, 0.0, 0.0),
-    };
-    let score = |(k, cvk, _): (f64, f64, f64)| (combo(h) + combo(tr) + k) * (1.0 + 2.0 * (cv(h) * cvk).sqrt()) * stam(dur_s);
-    let single = kick_reading(kick_t);
-    let d = score(single);
-    let tier_2x = has_2x.then(|| tier_for(true, score(kick_reading(kick2_t))));
-    Some(Rating {
-        d,
-        remap: remap(d, &[9.8, 12.1, 13.6, 15.6, 18.5, 21.8]),
-        tier: tier_for(true, d),
-        movement: tr.a,
-        spread: cv(h),
-        kicks: Some(single.2),
-        tier_2x,
-        nps: Some(h.a),
-        strums: 0.0,
-        taps: 0.0,
-        chords: hand_m.iter().filter(|m| m.count_ones() > 1).count() as f64 / hand_m.len() as f64,
-    })
 }
 
 #[cfg(test)]
@@ -366,7 +161,12 @@ mod tests {
             let cp = crate::trackhash::hash_files(&crate::trackhash::chart_files(std::path::Path::new(dir)), None).unwrap();
             let name = std::path::Path::new(dir).file_name().unwrap().to_string_lossy().to_string();
             for (i, r) in cp.ratings {
-                println!("{name} | {i}: D {:.2} remap {} tier {}", r.d, r.remap, r.tier);
+                println!("{name} | {i}: {r:?}");
+            }
+            for (i, c) in cp.curves {
+                for (s, v) in &c.series {
+                    println!("{name} | {i} curve {s}: {} samples, sum {:.9}", v.len(), v.iter().sum::<f64>());
+                }
             }
         }
     }
@@ -425,19 +225,58 @@ mod tests {
     }
 
     #[test]
-    fn windows_and_bins() {
-        // Notes at 0, 500, 1000 ms: windows start 0,250,...,1000.
-        let w = windowed(&[0.0, 500.0, 1000.0], &[1.0, 1.0, 1.0], 1000.0);
-        assert_eq!(w, vec![2.0, 2.0, 2.0, 1.0, 1.0]);
-        assert_eq!(median_std(&mut [1.0, 3.0, 2.0, 4.0]).0, 2.5);
-        assert_eq!(remap(7.2, &[7.2, 8.6, 10.3, 12.0, 14.0, 17.1]), 0);
-        assert_eq!(remap(7.21, &[7.2, 8.6, 10.3, 12.0, 14.0, 17.1]), 1);
-        assert_eq!(remap(99.0, &[7.2, 8.6, 10.3, 12.0, 14.0, 17.1]), 6);
+    fn tiers_and_speed() {
+        assert_eq!(tier_for(false, 7.0), 0);
+        assert_eq!(tier_for(false, 7.101), 1);
+        assert_eq!(tier_for(true, 10.115), 1);
         assert_eq!(d_at_speed(10.0, 100), 10.0);
-        assert!((d_at_speed(10.0, 200) - 10.0 * 2f64.powf(SPEED_POWER)).abs() < 1e-12);
-        assert!(d_at_speed(10.0, 50) < 10.0);
-        assert_eq!(calc_tier(7.0, 7.101, 0.1792), 0);
-        assert_eq!(calc_tier(7.101, 7.101, 0.1792), 1);
-        assert_eq!(calc_tier(7.101 * (0.1792f64 * 2.5).exp(), 7.101, 0.1792), 3);
+        assert!(d_at_speed(10.0, 150) > 10.0);
+    }
+
+    /// The notes Truss reads reach the crate, and Truss's own shares are filled in.
+    #[test]
+    fn rates_parsed_tracks() {
+        let chart = "[Song]
+{
+  Resolution = 192
+}
+[SyncTrack]
+{
+  0 = B 120000
+}
+            [ExpertSingle]
+{
+  0 = N 0 0
+  192 = N 0 0
+  192 = N 1 0
+  384 = N 2 0
+  384 = N 6 0
+  768 = N 7 0
+}
+            [ExpertDrums]
+{
+  0 = N 1 0
+  0 = N 0 0
+  192 = N 2 0
+  192 = N 3 0
+  384 = N 32 0
+}
+";
+        let parsed = crate::chart::parse_chart_file(chart.as_bytes(), false, &Default::default()).unwrap();
+        let expert = |i: &str| parsed.tracks.iter().find(|t| t.instrument == i && t.difficulty == "expert").unwrap();
+
+        let g = rate("guitar", expert("guitar")).unwrap();
+        let notes = frets(expert("guitar")).notes;
+        assert_eq!(notes.iter().map(|h| h.lanes).collect::<Vec<_>>(), [lanes::GREEN, lanes::GREEN | lanes::RED, lanes::YELLOW, lanes::OPEN]);
+        assert_eq!(g, Rating::from_fretwork(fretwork_rs::rate_frets(Instrument::Guitar, &notes).unwrap(), g.strums, 0.25, 0.25));
+        assert_eq!(g.nps, Some(2.0)); // 4 notes over 2 s
+        assert!(g.strums > 0.0 && g.strums <= 0.75);
+        assert_eq!(rate("guitarghl", expert("guitar")), None);
+
+        let d = rate("drums", expert("drums")).unwrap();
+        let notes = drums(expert("drums"));
+        assert_eq!(notes.kicks.iter().map(|h| h.lanes).collect::<Vec<_>>(), [lanes::KICK, lanes::KICK_2X]);
+        assert_eq!(d, Rating::from_fretwork(fretwork_rs::rate_drums(&notes.as_drums()).unwrap(), 0.0, 0.0, 0.5));
+        assert!(d.tier_2x.is_some() && d.kicks.is_some());
     }
 }
