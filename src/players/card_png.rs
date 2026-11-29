@@ -103,6 +103,24 @@ impl Card {
         self.pix.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
     }
 
+    /// The player's picture in a rounded square, or the first letter of their name.
+    fn face(&mut self, l: &Loaded, x: f32, y: f32, side: f32, r: f32, fill: Rgb) {
+        self.rounded(x, y, side, side, r, fill, Some(LINE));
+        match &l.picture_rgba {
+            Some((w, h, px)) => self.picture((*w, *h, px), x, y, side, r),
+            None => {
+                let first = l.name.chars().next().map_or("?".to_string(), |ch| ch.to_uppercase().to_string());
+                self.text(&first, x + side / 2.0, y + side * 0.7, side * 0.55, true, ACCENT, side - 8.0, Align::Center);
+            }
+        }
+    }
+
+    /// A tier's number on a square in its colour.
+    fn chip(&mut self, tier: f64, x: f32, y: f32, side: f32, r: f32) {
+        self.rounded(x, y, side, side, r, TIERS[(tier as usize).min(6)], None);
+        self.text(&format!("{tier:.0}"), x + side / 2.0, y + side * 0.72, side * 0.6, true, CHIP_TEXT, side - 4.0, Align::Center);
+    }
+
     /// Text with its baseline at `y`, cut short with "…" to fit `max` wide. How wide it came out.
     #[allow(clippy::too_many_arguments)]
     fn text(&mut self, s: &str, x: f32, y: f32, size: f32, bold: bool, c: Rgb, max: f32, align: Align) -> f32 {
@@ -162,15 +180,7 @@ pub fn draw(l: &Loaded, other_fc: bool) -> Option<(u32, u32, Vec<u8>)> {
     c.rect(0.0, 0.0, W, 196.0, TINT);
     c.rect(0.0, 0.0, 8.0, 196.0, ACCENT);
 
-    // Picture, or the first letter of the name.
-    c.rounded(44.0, 34.0, 128.0, 128.0, 22.0, RAISED, Some(LINE));
-    match &l.picture_rgba {
-        Some((w, h, px)) => c.picture((*w, *h, px), 44.0, 34.0, 128.0, 22.0),
-        None => {
-            let first = l.name.chars().next().map_or("?".to_string(), |ch| ch.to_uppercase().to_string());
-            c.text(&first, 108.0, 122.0, 70.0, true, ACCENT, 120.0, Align::Center);
-        }
-    }
+    c.face(l, 44.0, 34.0, 128.0, 22.0, RAISED);
     c.text(&l.name, 198.0, 92.0, 52.0, true, TEXT, 640.0, Align::Left);
     let main = s.pointer("/player/instruments/0/instrument").and_then(Value::as_str).map(|i| format!("{} player", instrument(i)));
     let since = chrono::NaiveDate::parse_from_str(word(s, "/player/since"), "%Y-%m-%d").ok().map(|d| d.format("member since %B %Y").to_string());
@@ -208,20 +218,10 @@ pub fn draw(l: &Loaded, other_fc: bool) -> Option<(u32, u32, Vec<u8>)> {
     c.text(title, 62.0, y + 32.0, 16.0, true, MUTED, half - 40.0, Align::Left);
     match fc {
         Some(f) => {
-            let tier = num(f, "/tier").unwrap_or(0.0);
-            c.rounded(62.0, y + 52.0, 64.0, 64.0, 10.0, TIERS[(tier as usize).min(6)], None);
-            c.text(&format!("{tier:.0}"), 94.0, y + 98.0, 40.0, true, CHIP_TEXT, 60.0, Align::Center);
-            let name = match word(f, "/name") {
-                "" => "Hidden song",
-                n => n,
-            };
-            c.text(name, 144.0, y + 80.0, 25.0, true, TEXT, half - 120.0, Align::Left);
-            let mut about = vec![word(f, "/artist").to_string(), instrument(word(f, "/instrument")).to_string()];
-            if let Some(sp) = num(f, "/speed").filter(|s| *s != 100.0) {
-                about.push(super::view::speed_note(sp, num(f, "/chartTier")));
-            }
-            about.extend(f.pointer("/modifiers").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from));
-            about.retain(|t| !t.is_empty());
+            c.chip(num(f, "/tier").unwrap_or(0.0), 62.0, y + 52.0, 64.0, 10.0);
+            c.text(song_name(f), 144.0, y + 80.0, 25.0, true, TEXT, half - 120.0, Align::Left);
+            let mut about = fc_about(f);
+            about.insert(1.min(about.len()), instrument(word(f, "/instrument")).to_string());
             c.text(&about.join("  ·  "), 144.0, y + 110.0, 18.0, false, MUTED, half - 120.0, Align::Left);
         }
         None => {
@@ -273,6 +273,18 @@ fn song_name(f: &Value) -> &str {
     }
 }
 
+/// What's said under an FC's name: the artist, how sped up it was, and any modifiers.
+fn fc_about(f: &Value) -> Vec<String> {
+    use super::view::{num, word};
+    let mut about = vec![word(f, "/artist").to_string()];
+    if let Some(sp) = num(f, "/speed").filter(|s| *s != 100.0) {
+        about.push(super::view::speed_note(sp, num(f, "/chartTier")));
+    }
+    about.extend(f.pointer("/modifiers").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from));
+    about.retain(|t| !t.is_empty());
+    about
+}
+
 /// One player's half of the comparison card, its top left at `x`, `y`. `wins`: accuracy, FCs
 /// and FC rate, where this player is ahead.
 fn versus_half(c: &mut Card, l: &Loaded, other_fc: bool, x: f32, y: f32, wins: [bool; 3]) {
@@ -284,14 +296,7 @@ fn versus_half(c: &mut Card, l: &Loaded, other_fc: bool, x: f32, y: f32, wins: [
 
     // Picture or first letter, name, rank.
     let (px, py) = (x + PAD, y + PAD);
-    c.rounded(px, py, 76.0, 76.0, 14.0, BG, Some(LINE));
-    match &l.picture_rgba {
-        Some((w, h, p)) => c.picture((*w, *h, p), px, py, 76.0, 14.0),
-        None => {
-            let first = l.name.chars().next().map_or("?".to_string(), |ch| ch.to_uppercase().to_string());
-            c.text(&first, px + 38.0, py + 54.0, 40.0, true, ACCENT, 70.0, Align::Center);
-        }
-    }
+    c.face(l, px, py, 76.0, 14.0, BG);
     let tx = px + 76.0 + 18.0;
     c.text(&l.name, tx, py + 40.0, 34.0, true, TEXT, right - tx, Align::Left);
     let rank = num(s, "/player/ranks/totalScore").map(|r| format!("#{} score rank", thousands(r)));
@@ -324,19 +329,11 @@ fn versus_half(c: &mut Card, l: &Loaded, other_fc: bool, x: f32, y: f32, wins: [
     let room = right - 16.0 - mx;
     match fc {
         Some(f) => {
-            let tier = num(f, "/tier").unwrap_or(0.0);
-            c.rounded(x + PAD + 16.0, fy + 18.0, 60.0, 60.0, 10.0, TIERS[(tier as usize).min(6)], None);
-            c.text(&format!("{tier:.0}"), x + PAD + 46.0, fy + 61.0, 34.0, true, CHIP_TEXT, 56.0, Align::Center);
+            c.chip(num(f, "/tier").unwrap_or(0.0), x + PAD + 16.0, fy + 18.0, 60.0, 10.0);
             c.text(title, mx, fy + 28.0, 13.0, true, MUTED, room, Align::Left);
             c.text(song_name(f), mx, fy + 56.0, 22.0, true, TEXT, room, Align::Left);
-            let mut about = vec![word(f, "/artist").to_string()];
-            if let Some(sp) = num(f, "/speed").filter(|s| *s != 100.0) {
-                about.push(super::view::speed_note(sp, num(f, "/chartTier")));
-            }
-            if let Some(h) = num(f, "/harderThan") {
-                about.push(format!("harder than {h:.0}%"));
-            }
-            about.retain(|t| !t.is_empty());
+            let mut about = fc_about(f);
+            about.extend(num(f, "/harderThan").map(|h| format!("harder than {h:.0}%")));
             c.text(&about.join("  ·  "), mx, fy + 80.0, 15.0, false, MUTED, room, Align::Left);
         }
         None => {
@@ -360,9 +357,7 @@ fn versus_half(c: &mut Card, l: &Loaded, other_fc: bool, x: f32, y: f32, wins: [
             c.rect(x + PAD, ry, inner, 1.0, LINE);
         }
         // Chip and text centred in the row.
-        let tier = num(f, "/tier").unwrap_or(0.0);
-        c.rounded(x + PAD, ry + 6.0, 24.0, 24.0, 5.0, TIERS[(tier as usize).min(6)], None);
-        c.text(&format!("{tier:.0}"), x + PAD + 12.0, ry + 23.5, 14.0, true, CHIP_TEXT, 22.0, Align::Center);
+        c.chip(num(f, "/tier").unwrap_or(0.0), x + PAD, ry + 6.0, 24.0, 5.0);
         let pct_w = 56.0;
         if let Some(h) = num(f, "/harderThan") {
             c.text(&format!("{h:.0}%"), right, ry + 24.0, 15.0, false, MUTED, pct_w, Align::Right);
