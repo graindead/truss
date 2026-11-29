@@ -64,8 +64,8 @@ pub enum Msg {
     SaveCard,
     CardSaved(Option<Result<std::path::PathBuf, String>>),
     ShowSaved,
-    /// The hardest FC box: switch between the hardest sped-up FC and the hardest at 100%.
-    SwitchFc,
+    /// A player's hardest FC box: switch between the hardest sped-up FC and the hardest at 100%.
+    SwitchFc(Side),
 }
 
 enum State {
@@ -79,6 +79,8 @@ struct Slot {
     state: State,
     /// Stops the loading when the slot goes.
     _load: Option<iced::task::Handle>,
+    /// The hardest FC box shows the other speed's hardest FC (the saved card follows it).
+    other_fc: bool,
 }
 
 impl Slot {
@@ -111,8 +113,6 @@ pub struct PlayersTool {
     /// A card being saved, and where the last one went.
     saving: bool,
     saved: Option<Result<std::path::PathBuf, String>>,
-    /// The hardest FC box shows the other speed's hardest FC (the card picture follows it).
-    other_fc: bool,
 }
 
 async fn search(name: String) -> Result<Vec<(u64, String)>, String> {
@@ -203,7 +203,7 @@ impl PlayersTool {
         s.running = false;
         s.number += 1;
         let (task, handle) = Task::run(load(id, refresh), move |e| Msg::Event(side, id, e)).abortable();
-        *self.slot(side) = Some(Slot { id, state: State::Loading(0, 0), _load: Some(handle.abort_on_drop()) });
+        *self.slot(side) = Some(Slot { id, state: State::Loading(0, 0), _load: Some(handle.abort_on_drop()), other_fc: false });
         task
     }
 
@@ -309,23 +309,38 @@ impl PlayersTool {
                 Task::none()
             }
             Msg::Open(url) => return (Task::none(), Some(url)),
-            Msg::SwitchFc => {
-                self.other_fc = !self.other_fc;
+            Msg::SwitchFc(side) => {
+                if let Some(slot) = self.slot(side) {
+                    slot.other_fc = !slot.other_fc;
+                }
                 Task::none()
             }
             Msg::SaveCard => {
-                let Some(l) = self.main.as_ref().and_then(Slot::ready).cloned() else { return (Task::none(), None) };
-                let other_fc = self.other_fc;
+                // Each card as it shows: loaded, and which hardest FC its box is on.
+                let shown = |s: &Option<Slot>| s.as_ref().and_then(|s| s.ready().cloned().map(|l| (l, s.other_fc)));
+                let Some((l, fc)) = shown(&self.main) else { return (Task::none(), None) };
+                // With another player loaded, the comparison card; else this player's own.
+                let versus = shown(&self.other);
                 self.saving = true;
                 self.saved = None;
-                let name: String = l.name.chars().map(|c| if c.is_alphanumeric() || " ._-".contains(c) { c } else { '_' }).collect();
-                let name = format!("{} - player card.png", if name.trim().is_empty() { "player" } else { name.trim() });
+                let safe = |n: &str| {
+                    let n: String = n.chars().map(|c| if c.is_alphanumeric() || " ._-".contains(c) { c } else { '_' }).collect();
+                    if n.trim().is_empty() { "player".to_string() } else { n.trim().to_string() }
+                };
+                let (title, name) = match &versus {
+                    Some((o, _)) => ("Save comparison card", format!("{} vs {}.png", safe(&l.name), safe(&o.name))),
+                    None => ("Save player card", format!("{} - player card.png", safe(&l.name))),
+                };
                 Task::perform(
                     async move {
-                        let file = rfd::AsyncFileDialog::new().set_title("Save player card").set_file_name(name).add_filter("PNG image", &["png"]).save_file().await?;
+                        let file = rfd::AsyncFileDialog::new().set_title(title).set_file_name(name).add_filter("PNG image", &["png"]).save_file().await?;
                         let path = file.path().to_path_buf();
                         let p = path.clone();
-                        Some(tokio::task::spawn_blocking(move || card_png::save(&l, other_fc, &p)).await.map_err(|e| e.to_string()).and_then(|r| r).map(|_| path))
+                        let draw = move || match versus {
+                            Some((o, ofc)) => card_png::save_versus(&l, &o, [fc, ofc], &p),
+                            None => card_png::save(&l, fc, &p),
+                        };
+                        Some(tokio::task::spawn_blocking(draw).await.map_err(|e| e.to_string()).and_then(|r| r).map(|_| path))
                     },
                     Msg::CardSaved,
                 )
@@ -383,5 +398,16 @@ mod tests {
         assert_eq!((t.main.as_ref().map(|s| s.id), t.other.as_ref().map(|s| s.id)), (Some(1), Some(5)));
         let _ = t.update(Msg::StopCompare, Some(1));
         assert!(t.other.is_none());
+    }
+
+    #[test]
+    fn each_card_switches_its_own_hardest_fc() {
+        let slot = |id| Some(Slot { id, state: State::Loading(0, 0), _load: None, other_fc: false });
+        let mut t = PlayersTool { main: slot(1), other: slot(5), ..Default::default() };
+        let _ = t.update(Msg::SwitchFc(Side::Other), Some(1));
+        assert_eq!((t.main.as_ref().unwrap().other_fc, t.other.as_ref().unwrap().other_fc), (false, true));
+        let _ = t.update(Msg::SwitchFc(Side::Main), Some(1));
+        let _ = t.update(Msg::SwitchFc(Side::Other), Some(1));
+        assert_eq!((t.main.as_ref().unwrap().other_fc, t.other.as_ref().unwrap().other_fc), (true, false));
     }
 }

@@ -63,7 +63,7 @@ pub(super) fn pct(n: Option<f64>) -> String {
     show(n, |n| format!("{n:.2}%"))
 }
 
-fn pct1(n: Option<f64>) -> String {
+pub(super) fn pct1(n: Option<f64>) -> String {
     show(n, |n| format!("{n:.1}%"))
 }
 
@@ -195,7 +195,8 @@ fn small_button<'a>(label: impl Into<String>, msg: Option<Msg>) -> El<'a> {
 // ---------- The card ----------
 
 /// The player card. `across`: tiles in a row (fewer when two cards are side by side).
-fn card<'a>(l: &'a Loaded, across: usize, other_fc: bool) -> El<'a> {
+/// `side`: which player it is, and `other_fc`: its hardest FC box shows the other speed's.
+fn card<'a>(l: &'a Loaded, across: usize, side: Side, other_fc: bool) -> El<'a> {
     let s = &l.stats;
     let picture: El = match &l.picture {
         Some(h) => image(h.clone()).width(84).height(84).content_fit(iced::ContentFit::Cover).border_radius(12).into(),
@@ -271,7 +272,7 @@ fn card<'a>(l: &'a Loaded, across: usize, other_fc: bool) -> El<'a> {
     }
     let hardest = panel(column![fc_head, hardest].spacing(8));
     let hardest: El = if both {
-        iced::widget::mouse_area(hardest).on_press(Msg::SwitchFc).interaction(mouse::Interaction::Pointer).into()
+        iced::widget::mouse_area(hardest).on_press(Msg::SwitchFc(side)).interaction(mouse::Interaction::Pointer).into()
     } else {
         hardest
     };
@@ -682,7 +683,8 @@ fn table<'a>(a: &Loaded, b: &Loaded) -> El<'a> {
     panel(out)
 }
 
-fn comparison<'a>(a: &'a Loaded, b: &'a Loaded, other_fc: bool) -> El<'a> {
+/// `other_fc`: each one's hardest FC box shows the other speed's.
+fn comparison<'a>(a: &'a Loaded, b: &'a Loaded, other_fc: [bool; 2]) -> El<'a> {
     let v = versus::compare(&a.runs, &b.runs, LEADS);
     let mut about = format!(
         "{} played by both: {} ahead on {}, {} ahead on {}, {} tied. Each one's best run, at the same speed and with the same modifiers.",
@@ -707,7 +709,7 @@ fn comparison<'a>(a: &'a Loaded, b: &'a Loaded, other_fc: bool) -> El<'a> {
         .into()
     };
     column![
-        row![card(a, 2, other_fc), card(b, 2, other_fc)].spacing(16),
+        row![card(a, 2, Side::Main, other_fc[0]), card(b, 2, Side::Other, other_fc[1])].spacing(16),
         section("Side by side", "", table(a, b)),
         section("Head to head", about, lists),
     ]
@@ -790,21 +792,25 @@ impl PlayersTool {
                 }
                 actions = actions.push(small_button("My card", Some(Msg::Me)));
             }
+            let save = |label: &'a str| {
+                button(text(if self.saving { "Saving…" } else { label }).size(13))
+                    .padding([6, 12])
+                    .style(button::primary)
+                    .on_press_maybe((!self.saving).then_some(Msg::SaveCard))
+            };
             if self.other.is_some() {
                 actions = actions.push(small_button("Stop comparing", Some(Msg::StopCompare)));
                 if self.other.as_ref().is_some_and(|o| o.ready().is_some()) {
                     actions = actions.push(small_button("Refresh both", ready.map(|_| Msg::RefreshBoth)));
+                    if ready.is_some() {
+                        actions = actions.push(save("Save comparison as PNG"));
+                    }
                 }
             } else {
                 actions = actions.push(small_button("Refresh", ready.map(|_| Msg::Refresh(Side::Main))));
             }
             if let Some(l) = ready.filter(|_| self.other.is_none()) {
-                actions = actions.push(
-                    button(text(if self.saving { "Saving…" } else { "Save card as PNG" }).size(13))
-                        .padding([6, 12])
-                        .style(button::primary)
-                        .on_press_maybe((!self.saving).then_some(Msg::SaveCard)),
-                );
+                actions = actions.push(save("Save card as PNG"));
                 actions = actions.push(small_button("Leaderboard page ↗", Some(Msg::Open(word(&l.stats, "/player/page").to_string()))));
                 actions = actions.push(note(fetched(l)));
             }
@@ -814,11 +820,11 @@ impl PlayersTool {
                 "Type a Clone Hero username for a player card, averages, hardest FCs and strong suits. Load a leaderboard in Clone Hero while signed in, and your own card shows here by itself.",
             ),
             (Some(m), None) => match m.ready() {
-                Some(l) => column![card(l, 4, self.other_fc), details(l)].spacing(26).into(),
+                Some(l) => column![card(l, 4, Side::Main, m.other_fc), details(l)].spacing(26).into(),
                 None => waiting(m, Side::Main),
             },
             (Some(m), Some(o)) => match (m.ready(), o.ready()) {
-                (Some(a), Some(b)) => comparison(a, b, self.other_fc),
+                (Some(a), Some(b)) => comparison(a, b, [m.other_fc, o.other_fc]),
                 _ => column![waiting(m, Side::Main), waiting(o, Side::Other)].spacing(12).into(),
             },
         };
