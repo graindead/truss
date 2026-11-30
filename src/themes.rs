@@ -67,9 +67,26 @@ pub fn nick_theme() -> Theme {
     )
 }
 
+/// Scallop, a black and white cat who means business: a tuxedo of near-black and crisp
+/// white, with a cool pinstripe silver for the accent and status colours kept muted, like a
+/// quarterly report.
+pub fn scallop_theme() -> Theme {
+    Theme::custom(
+        "Scallop",
+        Palette {
+            background: color!(0x111214),
+            text: color!(0xf4f5f7),
+            primary: color!(0xc9ced6),
+            success: color!(0x4fa983),
+            warning: color!(0xd4a24c),
+            danger: color!(0xc9525a),
+        },
+    )
+}
+
 /// Every theme, in the order shown in Settings (Rust first).
 pub fn all() -> Vec<Theme> {
-    [rust_theme(), kusha_theme(), nick_theme(), bridge_dark()].into_iter().chain(Theme::ALL.iter().cloned()).collect()
+    [rust_theme(), kusha_theme(), nick_theme(), scallop_theme(), bridge_dark()].into_iter().chain(Theme::ALL.iter().cloned()).collect()
 }
 
 /// A theme's (accent, background) as 0–255 RGB, for recolouring the icon.
