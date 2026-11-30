@@ -4847,7 +4847,7 @@ mod tests {
         let worst = rust.0.chunks(4).zip(orig.chunks(4)).filter(|(_, o)| o[3] >= 200).map(|(a, b)| (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap()).max().unwrap();
         assert!(worst <= 12, "Rust icon differs by {worst}");
         let Ok(dir) = std::env::var("TRUSS_TEST_ICON_DIR") else { return };
-        for t in [themes::rust_theme(), themes::kusha_theme(), themes::nick_theme(), themes::bridge_dark(), Theme::Light, Theme::Dracula] {
+        for t in [themes::rust_theme(), themes::kusha_theme(), themes::nick_theme(), themes::scallop_theme(), themes::bridge_dark(), Theme::Light, Theme::Dracula] {
             let (px, w, h) = app_icon_rgba(&t).unwrap();
             ::image::RgbaImage::from_raw(w, h, px).unwrap().save(format!("{dir}/icon-{t}.png")).unwrap();
         }
