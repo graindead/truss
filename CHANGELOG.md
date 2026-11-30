@@ -3,6 +3,12 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.35
+
+- **New theme: Scallop.** A black and white tuxedo look with a silver accent, named after
+  Scallop, a black and white cat who means business. Pick it in Settings → Theme; the taskbar
+  icon turns black and silver to match.
+
 ## v0.1.34
 
 - **Player Stats:** when comparing two players, "Save comparison as PNG" saves a side-by-side
