@@ -141,8 +141,18 @@ pub fn is_styled(s: &str) -> bool {
 /// Tagged text as a widget: styled when it has colours or bold/italic, plain otherwise.
 /// `base` and `color` are the font and colour for unstyled parts (`None`: the usual colour).
 pub fn view<'a, M: 'a>(s: &str, size: u32, base: Font, color: Option<Color>) -> Element<'a, M> {
+    view_wrapping(s, size, base, color, text::Wrapping::None)
+}
+
+/// Like [`view`], but breaks onto more lines where it doesn't fit (at words, or anywhere in a
+/// word too long for a line).
+pub fn view_wrapped<'a, M: 'a>(s: &str, size: u32, base: Font, color: Option<Color>) -> Element<'a, M> {
+    view_wrapping(s, size, base, color, text::Wrapping::WordOrGlyph)
+}
+
+fn view_wrapping<'a, M: 'a>(s: &str, size: u32, base: Font, color: Option<Color>, wrapping: text::Wrapping) -> Element<'a, M> {
     if !is_styled(s) {
-        return text(crate::api::strip_tags(s)).size(size).font(base).color_maybe(color).wrapping(text::Wrapping::None).into();
+        return text(crate::api::strip_tags(s)).size(size).font(base).color_maybe(color).wrapping(wrapping).into();
     }
     let spans: Vec<text::Span<'a, (), Font>> = parse(s)
         .into_iter()
@@ -155,7 +165,7 @@ pub fn view<'a, M: 'a>(s: &str, size: u32, base: Font, color: Option<Color>) -> 
             span(p.text).font(font).color_maybe(p.color)
         })
         .collect();
-    rich_text(spans).size(size).color_maybe(color).wrapping(text::Wrapping::None).into()
+    rich_text(spans).size(size).color_maybe(color).wrapping(wrapping).into()
 }
 
 #[cfg(test)]
