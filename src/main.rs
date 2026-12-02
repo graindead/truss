@@ -3872,7 +3872,9 @@ impl App {
         };
 
         let title = column![
-            container(rich::view(c.name.as_deref().unwrap_or(""), if compact { 17 } else { 19 }, Font { weight: iced::font::Weight::Semibold, ..Font::DEFAULT }, None)).clip(true),
+            // Long titles wrap rather than being cut off at the panel's edge.
+            container(rich::view_wrapped(c.name.as_deref().unwrap_or(""), if compact { 17 } else { 19 }, Font { weight: iced::font::Weight::Semibold, ..Font::DEFAULT }, None))
+                .width(Length::Fill),
             search_link(raw(&c.artist), if compact { 14 } else { 15 }),
         ]
         .spacing(2);
@@ -4830,7 +4832,7 @@ fn tagged<'a>(v: &str, size: u32, quiet: bool) -> Element<'a, Message> {
 /// A value that searches for itself when clicked. `v` may carry colour tags (searched without).
 fn search_link<'a>(v: String, size: u32) -> Element<'a, Message> {
     let content: Element<'a, Message> =
-        if rich::is_styled(&v) { rich::view(&v, size, Font::DEFAULT, None) } else { text(strip_tags(&v)).size(size).into() };
+        if rich::is_styled(&v) { rich::view_wrapped(&v, size, Font::DEFAULT, None) } else { text(strip_tags(&v)).size(size).into() };
     let v = strip_tags(&v);
     button(content)
         .padding(0)
