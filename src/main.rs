@@ -151,7 +151,7 @@ fn main() -> iced::Result {
         .window(iced::window::Settings {
             size: initial_size,
             // It can't be made smaller than it opens (which is smaller only on small screens).
-            min_size: Some(initial_size),
+            min_size: Some(min_window(initial_size)),
             position: initial_position,
             icon: app_icon(&theme_by_name(&settings.theme, &settings.custom_themes))
                 .or_else(|| iced::window::icon::from_file_data(include_bytes!("../assets/truss-256.png"), None).ok()),
@@ -164,8 +164,14 @@ fn main() -> iced::Result {
         .run()
 }
 
-/// The window's first size and place: 1284x860 (also its smallest), shrunk to fit the screen's
-/// usable area (not under the taskbar) and centred in it.
+/// The smallest the window can be made: 860x600, below which Library's columns get crushed
+/// (every page was checked down to 700 wide). Smaller only if it opens smaller, on a small screen.
+fn min_window(initial: iced::Size) -> iced::Size {
+    iced::Size::new(initial.width.min(860.0), initial.height.min(600.0))
+}
+
+/// The window's first size and place: 1284x860, shrunk to fit the screen's usable area (not
+/// under the taskbar) and centred in it.
 fn initial_window() -> (iced::Size, iced::window::Position) {
     let want: iced::Size<f32> = iced::Size::new(1284.0, 860.0);
     #[cfg(windows)]
@@ -3748,13 +3754,16 @@ impl App {
             return center(text("Select a chart to see details").size(14)).into();
         };
 
-        // Album art fills the sidebar width at most, and shrinks in short windows.
+        // Album art fills the sidebar width at most. In a short window it's a small square beside
+        // the title instead, so Download stays in view without scrolling.
         let inner = self.sidebar_width() - 40.0 - 16.0;
-        let art_size = inner.min((self.win.height * 0.38).max(120.0));
-        let icon_size = (art_size * 0.2).clamp(36.0, 64.0);
+        let previewing = self.preview.as_ref().is_some_and(|p| p.md5 == c.md5);
+        let compact = self.win.height < 780.0 && !previewing;
+        let art_size = if compact { 88.0 } else { inner.min((self.win.height * 0.38).max(120.0)) };
+        let icon_size = (art_size * 0.2).clamp(if compact { 22.0 } else { 36.0 }, 64.0);
         let sized_art = |h: iced::widget::image::Handle| -> Element<'static, Message> {
             let art = self.with_icon(image(h).width(art_size).height(art_size).into(), c, icon_size, icon_size * 0.19);
-            container(art).center_x(Length::Fill).into()
+            if compact { art } else { container(art).center_x(Length::Fill).into() }
         };
         let art: Element<_> = match (&self.preview, c.album_art_md5.as_ref().and_then(|m| self.art.get(m))) {
             // The preview replaces the album art while it's open.
@@ -3763,10 +3772,13 @@ impl App {
             }
             (_, Some(Art::Ready { full: Some(full), .. })) => sized_art(full.clone()),
             (_, Some(Art::Ready { thumb, .. })) => sized_art(thumb.clone()),
-            (_, Some(Art::Loading)) => container(center(text("Loading art…").size(13))).height(art_size).into(),
-            _ => container(center(text("No album art").size(13)))
+            (_, Some(Art::Loading)) => container(center(text(if compact { "…" } else { "Loading art…" }).size(13)))
                 .height(art_size)
-                .width(Length::Fill)
+                .width(if compact { Length::Fixed(art_size) } else { Length::Fill })
+                .into(),
+            _ => container(center(text(if compact { "No art" } else { "No album art" }).size(13)))
+                .height(art_size)
+                .width(if compact { Length::Fixed(art_size) } else { Length::Fill })
                 .style(crate::style::panel)
                 .into(),
         };
@@ -3838,7 +3850,6 @@ impl App {
         } else {
             dl_button
         };
-        let previewing = self.preview.as_ref().is_some_and(|p| p.md5 == c.md5);
         let preview_button = button(
             text(if previewing { "Stop preview" } else { "Preview" })
                 .size(15)
@@ -3860,14 +3871,21 @@ impl App {
             row![dl_button, preview_button].spacing(8).into()
         };
 
+        let title = column![
+            container(rich::view(c.name.as_deref().unwrap_or(""), if compact { 17 } else { 19 }, Font { weight: iced::font::Weight::Semibold, ..Font::DEFAULT }, None)).clip(true),
+            search_link(raw(&c.artist), if compact { 14 } else { 15 }),
+        ]
+        .spacing(2);
+        let header: Element<'_, Message> = if compact {
+            row![art, title.width(Length::Fill)].spacing(12).align_y(Alignment::Center).into()
+        } else {
+            column![art, title].spacing(10).into()
+        };
+
+        // Download and Preview come right after what the chart is, before the details.
         scrollable(
             column![
-                art,
-                column![
-                    container(rich::view(c.name.as_deref().unwrap_or(""), 19, Font { weight: iced::font::Weight::Semibold, ..Font::DEFAULT }, None)).clip(true),
-                    search_link(raw(&c.artist), 15),
-                ]
-                .spacing(2),
+                header,
                 column![
                     meta_line("Album", raw(&c.album), true),
                     meta_line("Genre", raw(&c.genre), true),
@@ -3879,10 +3897,10 @@ impl App {
                     .spacing(10),
                 ]
                 .spacing(4),
+                dl_button,
                 diffs,
                 tag_row,
                 self.chart_extras(i, c),
-                dl_button,
                 self.results.get(i).and_then(|c| self.like_button(c)),
                 rule::horizontal(1).style(crate::style::rule),
                 self.leaderboard_section(c),
@@ -4643,11 +4661,12 @@ fn chart_tags<'a>(c: &Chart) -> Element<'a, Message> {
     if c.has_video_background { tags.push("Video"); }
     if c.modchart { tags.push("Modchart"); }
     let tag_row = tags.into_iter().fold(row![].spacing(6), |r, t| {
-        r.push(container(text(t).size(11)).padding([2, 8]).style(|th: &Theme| {
+        r.push(container(text(t).size(11).wrapping(text::Wrapping::None)).padding([2, 8]).style(|th: &Theme| {
             style::outline_tag(th)
         }))
     });
-    tag_row.into()
+    // Onto another line in a narrow sidebar, rather than squeezing a tag in two.
+    tag_row.wrap().vertical_spacing(6).into()
 }
 
 /// Each version's notes from CHANGELOG.md (built into the app): (version, items), newest first.
