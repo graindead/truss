@@ -1015,28 +1015,22 @@ impl Page {
     }
 
     pub fn view<'a>(&'a self, cx: &Ctx<'_>) -> Element<'a, Msg> {
-        let chip = |label: String, k: Option<Kind>| -> Element<'_, Msg> {
-            button(text(label).size(12))
-                .padding([4, 10])
-                .style(crate::style::quiet_button(self.kind == k))
-                .on_press(Msg::Kind(k))
-                .into()
+        // The same pills as the Library page: count, then what kind.
+        let chip = |label: String, n: usize, k: Option<Kind>| -> Element<'_, Msg> {
+            crate::style::pill(Some(crate::thousands(n)), label.to_lowercase(), self.kind == k, Msg::Kind(k))
         };
         let count = |k: Kind| self.all().filter(|p| p.kind == k).count();
-        let mut chips = row![chip(format!("All {}", self.all().count()), None)].spacing(6).align_y(Alignment::Center);
+        let mut chips = row![chip("all".into(), self.all().count(), None)].spacing(6).align_y(Alignment::Center);
         for k in Kind::ALL {
             let n = count(k);
             if n > 0 {
-                chips = chips.push(chip(format!("{} {n}", k.label()), Some(k)));
+                chips = chips.push(chip(k.label().to_string(), n, Some(k)));
             }
         }
         if self.index.as_ref().is_some_and(|i| !i.links.is_empty()) {
-            chips = chips.push(space().width(10)).push(
-                button(text("Hide installed").size(12))
-                    .padding([4, 10])
-                    .style(crate::style::quiet_button(self.hide_installed))
-                    .on_press(Msg::HideInstalled(!self.hide_installed)),
-            );
+            chips = chips
+                .push(space().width(10))
+                .push(crate::style::pill(None, "hide installed", self.hide_installed, Msg::HideInstalled(!self.hide_installed)));
         }
         let search = text_input("Filter packs", &self.filter)
             .on_input(Msg::Filter)

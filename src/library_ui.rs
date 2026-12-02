@@ -480,53 +480,59 @@ impl Page {
         let count = |f: fn(&LocalChart) -> bool| cat.iter().filter(|c| f(c)).count();
         let no_lyrics = cat.iter().filter(|c| cx.lyrics.get(&c.path) == Some(&false)).count();
         let dups = cat.iter().filter(|c| self.dup_keys.contains(&c.key)).count();
-        let tile = |label: &'static str, n: String, f: Filter| {
-            let active = self.filter.unwrap_or(Filter::All) == f;
-            let number = text(n).size(20).style(move |t: &Theme| text::Style {
-                color: active.then(|| crate::style::accent(t)),
-            });
-            let caption = text(label).size(11).style(move |t: &Theme| text::Style {
-                color: Some(crate::style::muted(t)),
-            });
-            button(column![number, caption].align_x(Alignment::Center).width(Length::Fill))
-                .width(Length::Fill)
-                .padding([8, 6])
-                .style(move |t: &Theme, s| {
-                    // Outlined; the current filter gets an accent outline and number.
-                    let mut st = crate::style::quiet_button(false)(t, s);
-                    if active {
-                        st.border.color = crate::style::accent(t);
-                    }
-                    st
-                })
-                .on_press(Msg::Filter(f))
+        // One-line pills, number then label, in three labelled groups that wrap as wholes.
+        let thousands = crate::thousands;
+        let pill = |label: &'static str, n: String, f: Filter| -> Element<'a, Msg> {
+            crate::style::pill(Some(n), label, self.filter.unwrap_or(Filter::All) == f, Msg::Filter(f))
         };
+        let group = |name: &'static str, pills: Vec<Element<'a, Msg>>| -> Element<'a, Msg> {
+            column![
+                text(name).size(11).font(crate::BOLD).style(|t: &Theme| text::Style { color: Some(crate::style::muted(t)) }),
+                iced::widget::Row::with_children(pills).spacing(6).wrap().vertical_spacing(6),
+            ]
+            .spacing(5)
+            .into()
+        };
+        let played = |n: usize| if cx.scores.is_some() { thousands(n) } else { "—".into() };
         let tiles = row![
-            tile("Total", cat.len().to_string(), Filter::All),
-            tile("No video", count(|c| !c.has_video).to_string(), Filter::NoVideo),
-            tile("No background", count(|c| !c.has_background).to_string(), Filter::NoBackground),
-            tile("No album art", count(|c| !c.has_album_art).to_string(), Filter::NoArt),
-            tile(
-                "No lyrics",
-                if lyrics_known { no_lyrics.to_string() } else if cx.lyrics_scanning { "…".into() } else { "—".into() },
-                Filter::NoLyrics
+            group(
+                "LIBRARY",
+                vec![
+                    pill("charts", thousands(cat.len()), Filter::All),
+                    pill("no video", thousands(count(|c| !c.has_video)), Filter::NoVideo),
+                    pill("no background", thousands(count(|c| !c.has_background)), Filter::NoBackground),
+                    pill("no album art", thousands(count(|c| !c.has_album_art)), Filter::NoArt),
+                    pill(
+                        "no lyrics",
+                        if lyrics_known { thousands(no_lyrics) } else if cx.lyrics_scanning { "…".into() } else { "—".into() },
+                        Filter::NoLyrics,
+                    ),
+                ],
             ),
-            tile("Duplicates", dups.to_string(), Filter::Duplicates),
-            tile("Exact copies", self.spares.len().to_string(), Filter::ExactCopies),
-            tile(
-                "Played",
-                if cx.scores.is_some() { self.played.to_string() } else { "—".into() },
-                Filter::Played
+            group(
+                "CLEAN-UP",
+                vec![
+                    pill("duplicates", thousands(dups), Filter::Duplicates),
+                    pill("exact copies", thousands(self.spares.len()), Filter::ExactCopies),
+                ],
             ),
-            tile(
-                "Full combo",
-                if cx.scores.is_some() { self.full_combos.to_string() } else { "—".into() },
-                Filter::FullCombo
+            group(
+                "YOUR PLAY",
+                vec![
+                    pill("played", played(self.played), Filter::Played),
+                    pill("full combos", played(self.full_combos), Filter::FullCombo),
+                    pill("near FC", played(self.almost_fc), Filter::AlmostFc),
+                    pill(
+                        "at your level",
+                        if cx.rating.is_some() { "…".into() } else if self.level.is_some() { thousands(self.at_level) } else { "—".into() },
+                        Filter::YourLevel,
+                    ),
+                ],
             ),
-            tile("Near FC", if cx.scores.is_some() { self.almost_fc.to_string() } else { "—".into() }, Filter::AlmostFc),
-            tile("Your level", if cx.rating.is_some() { "…".into() } else if self.level.is_some() { self.at_level.to_string() } else { "—".into() }, Filter::YourLevel),
         ]
-        .spacing(8);
+        .spacing(28)
+        .wrap()
+        .vertical_spacing(12);
 
         let status = if cx.scanning {
             "Scanning your library…".to_string()
@@ -547,12 +553,12 @@ impl Page {
         } else {
             format!("{} of {} charts", self.shown.len(), cat.len())
         };
-        // The status takes the room the buttons leave, and is cut short rather than squeezing them.
+        // Wraps onto more lines in a narrow window rather than running off the edge.
         let mut bar = row![
             text_input("Search artist, song, charter, album…", &self.query).on_input(Msg::Query).padding(8).width(320),
             pick_list(KindOpt::ALL, Some(KindOpt(self.kind)), Msg::Kind).padding(8),
             pick_list(SortBy::ALL, Some(self.sort.unwrap_or(SortBy::Artist)), Msg::SortPicked).padding(8),
-            container(text(status).size(12).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true),
+            text(status).size(12).wrapping(text::Wrapping::None),
         ]
         .spacing(10)
         .align_y(Alignment::Center);
@@ -607,6 +613,7 @@ impl Page {
                 .on_press_maybe((idle && videos > 0).then_some(Msg::RemoveVideos)),
             );
         bar = bar.push(button(text("Rescan").size(13).wrapping(text::Wrapping::None)).padding([6, 12]).on_press(Msg::Rescan));
+        let bar = bar.wrap().vertical_spacing(8);
         // What the last clean-up did, on its own line.
         let top: Element<'_, Msg> = match cx.notice.filter(|_| !cx.scanning) {
             Some(n) => column![tiles, bar, text(n.to_string()).size(12).style(|t: &Theme| text::Style { color: Some(crate::style::muted(t)) })]

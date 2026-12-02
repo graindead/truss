@@ -246,3 +246,32 @@ pub fn visible_checkbox(t: &Theme, s: iced::widget::checkbox::Status) -> iced::w
         text_color: Some(fade(fg(t))),
     }
 }
+
+/// A filter pill, as on the Library and Packs pages: an optional bold count, then a label, on
+/// one line in a fully rounded outline. The chosen one gets an accent outline and a light tint.
+pub fn pill<'a, M: Clone + 'a>(count: Option<String>, label: impl Into<String>, active: bool, on_press: M) -> iced::Element<'a, M> {
+    let mut content = row![].spacing(6).align_y(iced::Alignment::Center);
+    if let Some(n) = count {
+        content = content.push(text(n).size(14).font(crate::BOLD).wrapping(text::Wrapping::None).style(move |t: &Theme| text::Style {
+            color: active.then(|| accent(t)),
+        }));
+    }
+    let label: String = label.into();
+    content = content.push(text(label).size(12).wrapping(text::Wrapping::None).style(move |t: &Theme| text::Style {
+        color: Some(if active { fg(t) } else { muted(t) }),
+    }));
+    button(content)
+        .padding([5, 11])
+        .style(move |t: &Theme, s| {
+            let mut st = quiet_button(false)(t, s);
+            st.border.radius = 999.0.into();
+            if active {
+                let a = accent(t);
+                st.border.color = a;
+                st.background = Some(Color { a: 0.12, ..a }.into());
+            }
+            st
+        })
+        .on_press(on_press)
+        .into()
+}
