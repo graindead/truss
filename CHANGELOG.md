@@ -3,6 +3,19 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.36
+
+- **New title bar:** Truss draws its own, in your theme's colours, so frosted glass now reaches
+  the top of the window. Drag it to move, double-click to maximize; resize from any edge. Rounded
+  corners on Windows 11, and no harsh border line.
+- **Smaller windows:** Truss can now be made as small as 860×600. The Library toolbar wraps onto
+  a second line instead of running off the edge.
+- **Chart details:** in a short window the album art sits small beside the title, and Download
+  and Preview come right under the song info, so they're in view without scrolling. Feature tags
+  wrap instead of splitting.
+- **Library and Packs:** the count boxes and pack filters are now matching one-line pills (count,
+  then label), grouped on the Library page into Library, Clean-up and Your play.
+
 ## v0.1.35
 
 - **New theme: Scallop.** A black and white tuxedo look with a silver accent, named after
