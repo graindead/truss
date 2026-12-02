@@ -2,6 +2,7 @@
 
 mod advanced;
 mod api;
+mod title_bar;
 mod art_cache;
 mod rich;
 mod audio;
@@ -155,6 +156,8 @@ fn main() -> iced::Result {
             icon: app_icon(&theme_by_name(&settings.theme, &settings.custom_themes))
                 .or_else(|| iced::window::icon::from_file_data(include_bytes!("../assets/truss-256.png"), None).ok()),
             transparent,
+            // Truss draws its own title bar (title_bar.rs).
+            decorations: false,
             ..Default::default()
         })
         .antialiasing(false)
@@ -343,6 +346,7 @@ struct App {
     theme: Theme,
     /// The window transparency in effect (chosen at start; Settings changes apply on restart).
     backdrop: backdrop::Backdrop,
+    title_bar: title_bar::TitleBar,
 
     query: String,
     instrument: Opt,
@@ -505,6 +509,7 @@ enum Message {
     DrumsReviewedPicked(Opt),
     ModifiersChanged(iced::keyboard::Modifiers),
     WindowResized(iced::Size),
+    TitleBar(title_bar::Msg),
     PickVersion(usize, usize),
     ToggleIssues,
     ToggleLeaderboard,
@@ -939,7 +944,8 @@ impl App {
             rv: Default::default(),
             theme: theme_by_name(&settings.theme, &settings.custom_themes),
             backdrop: active_backdrop(&settings),
-            instrument: find_opt(&instrument_opts, settings.instrument.as_deref()),
+            title_bar: title_bar::TitleBar::new(app_icon_rgba(&theme_by_name(&settings.theme, &settings.custom_themes))),
+            instrument:find_opt(&instrument_opts, settings.instrument.as_deref()),
             difficulty: find_opt(&difficulty_opts, settings.difficulty.as_deref()),
             instrument_opts,
             difficulty_opts,
@@ -1017,20 +1023,20 @@ impl App {
         iced::theme::Style { background_color: bg, text_color: p.background.base.text }
     }
 
-    /// Asks Windows to blur what's behind the window, tinted with the theme's background.
+    /// Colours the title bar like the theme, and asks Windows to blur what's behind the window
+    /// (tinted with the theme's background) when transparency is on.
     fn backdrop_task(&self) -> Task<Message> {
         let b = self.backdrop;
-        if b == backdrop::Backdrop::Off {
-            return Task::none();
-        }
-        let c = self.theme.palette().background;
-        let tint = [c.r, c.g, c.b].map(|v| (v * 255.0).round() as u8);
+        let p = self.theme.palette();
+        let rgb = |c: Color| [c.r, c.g, c.b].map(|v| (v * 255.0).round() as u8);
+        let (tint, text) = (rgb(p.background), rgb(p.text));
         // Applied again shortly after, in case the window wasn't fully set up the first time.
         let at = |delay_ms: u64| {
             Task::perform(tokio::time::sleep(std::time::Duration::from_millis(delay_ms)), |_| ())
                 .then(|_| iced::window::oldest())
                 .and_then(iced::window::raw_id::<Message>)
                 .map(move |hwnd| {
+                    backdrop::title_bar(hwnd, tint, text);
                     backdrop::apply(hwnd, b, tint);
                     Message::PinIconDone
                 })
@@ -2610,8 +2616,9 @@ impl App {
             }
             Message::WindowResized(size) => {
                 self.win = size;
-                Task::none()
+                title_bar::TitleBar::check_maximized().map(Message::TitleBar)
             }
+            Message::TitleBar(m) => self.title_bar.update(m),
             Message::ModifiersChanged(m) => {
                 self.modifiers = m;
                 Task::none()
@@ -3230,6 +3237,7 @@ impl App {
                     None => Task::none(),
                 };
                 let pin = pin_icon_task(&t.0);
+                self.title_bar.set_icon(app_icon_rgba(&t.0));
                 self.theme = t.0;
                 Task::batch([self.save_settings(), icon, pin, self.backdrop_task()])
             }
@@ -3333,6 +3341,11 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        let page = column![self.title_bar.view().map(Message::TitleBar), self.view_page()].into();
+        self.title_bar.frame(page, Message::TitleBar)
+    }
+
+    fn view_page(&self) -> Element<'_, Message> {
         if self.setup_open {
             return self.view_setup();
         }

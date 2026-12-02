@@ -1,0 +1,143 @@
+//! Truss's own title bar. Windows' title bar is hidden so this one can be drawn in the theme's
+//! colours, and see-through like the rest of the window when frosted glass is on (Windows only
+//! paints its own title bar solid). Drag it to move the window, double-click it to maximize.
+
+use iced::widget::{button, column, container, image, mouse_area, row, space, stack, text};
+use iced::{Alignment, Background, Color, Element, Font, Length, Task, Theme, window};
+
+/// Height of the bar, in logical pixels.
+const HEIGHT: f32 = 32.0;
+/// Windows' own icon font (Windows 10 and 11), for the caption button glyphs.
+const GLYPHS: Font = Font::with_name("Segoe MDL2 Assets");
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    Drag,
+    Minimize,
+    ToggleMaximize,
+    Close,
+    /// Resizing from an edge or corner (Windows' own resize borders go with its title bar).
+    Resize(window::Direction),
+    /// The window's maximized state, read back after a resize.
+    Maximized(bool),
+}
+
+pub struct TitleBar {
+    maximized: bool,
+    /// The app icon in the theme's colours.
+    icon: Option<image::Handle>,
+}
+
+impl TitleBar {
+    pub fn new(icon_rgba: Option<(Vec<u8>, u32, u32)>) -> Self {
+        let mut t = TitleBar { maximized: false, icon: None };
+        t.set_icon(icon_rgba);
+        t
+    }
+
+    pub fn set_icon(&mut self, icon_rgba: Option<(Vec<u8>, u32, u32)>) {
+        self.icon = icon_rgba.map(|(px, w, h)| image::Handle::from_rgba(w, h, px));
+    }
+
+    pub fn update<T: Send + 'static>(&mut self, msg: Msg) -> Task<T> {
+        let on_window = |f: fn(window::Id) -> Task<T>| window::oldest().and_then(f);
+        match msg {
+            Msg::Drag => on_window(window::drag),
+            Msg::Minimize => on_window(|id| window::minimize(id, true)),
+            Msg::ToggleMaximize => on_window(window::toggle_maximize),
+            Msg::Close => on_window(window::close),
+            Msg::Resize(d) => window::oldest().and_then(move |id| window::drag_resize(id, d)),
+            Msg::Maximized(m) => {
+                self.maximized = m;
+                Task::none()
+            }
+        }
+    }
+
+    /// Reads whether the window is maximized (after it's resized), for the restore glyph.
+    pub fn check_maximized() -> Task<Msg> {
+        window::oldest().and_then(window::is_maximized).map(Msg::Maximized)
+    }
+
+    pub fn view(&self) -> Element<'_, Msg> {
+        let mut title = row![].spacing(8).align_y(Alignment::Center).padding([0, 12]);
+        if let Some(icon) = &self.icon {
+            title = title.push(image(icon.clone()).width(16).height(16));
+        }
+        title = title.push(text("Truss").size(12).style(|t: &Theme| text::Style { color: Some(muted(t)) }));
+        // The empty part of the bar is what moves the window.
+        let grip = mouse_area(container(title).width(Length::Fill).height(Length::Fill).align_y(Alignment::Center))
+            .on_press(Msg::Drag)
+            .on_double_click(Msg::ToggleMaximize);
+
+        // Segoe MDL2 glyphs: ChromeMinimize, ChromeMaximize / ChromeRestore, ChromeClose.
+        let max_glyph = if self.maximized { '\u{E923}' } else { '\u{E922}' };
+        row![
+            grip,
+            caption('\u{E921}', Msg::Minimize, false),
+            caption(max_glyph, Msg::ToggleMaximize, false),
+            caption('\u{E8BB}', Msg::Close, true),
+        ]
+        .height(HEIGHT)
+        .into()
+    }
+}
+
+impl TitleBar {
+    /// `content` with thin invisible strips along the window's edges and corners that resize
+    /// it (none while maximized).
+    pub fn frame<'a, M: 'a>(&self, content: Element<'a, M>, wrap: fn(Msg) -> M) -> Element<'a, M> {
+        if self.maximized {
+            return content;
+        }
+        use iced::mouse::Interaction as I;
+        use window::Direction as D;
+        const EDGE: f32 = 5.0;
+        const CORNER: f32 = 10.0;
+        let grip = |d: D, cursor: I, w: Length, h: Length| -> Element<'a, Msg> {
+            mouse_area(container(space()).width(w).height(h)).on_press(Msg::Resize(d)).interaction(cursor).into()
+        };
+        let (fill, edge, corner) = (Length::Fill, Length::Fixed(EDGE), Length::Fixed(CORNER));
+        let strip = |a: (D, I), mid: (D, I), b: (D, I)| {
+            row![grip(a.0, a.1, corner, edge), grip(mid.0, mid.1, fill, edge), grip(b.0, b.1, corner, edge)]
+        };
+        let edges: Element<'a, Msg> = column![
+            strip((D::NorthWest, I::ResizingDiagonallyDown), (D::North, I::ResizingVertically), (D::NorthEast, I::ResizingDiagonallyUp)),
+            row![
+                grip(D::West, I::ResizingHorizontally, edge, fill),
+                space().width(fill),
+                grip(D::East, I::ResizingHorizontally, edge, fill)
+            ]
+            .height(fill),
+            strip((D::SouthWest, I::ResizingDiagonallyUp), (D::South, I::ResizingVertically), (D::SouthEast, I::ResizingDiagonallyDown)),
+        ]
+        .into();
+        stack![content, edges.map(wrap)].into()
+    }
+}
+
+fn muted(t: &Theme) -> Color {
+    let c = t.palette().text;
+    Color { a: 0.7, ..c }
+}
+
+/// One of the minimize / maximize / close buttons: 46 wide like Windows' own, red when the
+/// pointer is on close.
+fn caption(glyph: char, msg: Msg, close: bool) -> Element<'static, Msg> {
+    button(container(text(glyph.to_string()).font(GLYPHS).size(10)).center(Length::Fill))
+        .width(46)
+        .height(HEIGHT)
+        .padding(0)
+        .on_press(msg)
+        .style(move |t: &Theme, status| {
+            let p = t.palette();
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let (bg, fg) = match (hovered, close) {
+                (true, true) => (Some(Color::from_rgb8(0xc4, 0x2b, 0x1c)), Color::WHITE),
+                (true, false) => (Some(Color { a: 0.08, ..p.text }), p.text),
+                (false, _) => (None, muted(t)),
+            };
+            button::Style { background: bg.map(Background::Color), text_color: fg, ..button::Style::default() }
+        })
+        .into()
+}

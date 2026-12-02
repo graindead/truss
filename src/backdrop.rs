@@ -107,3 +107,38 @@ pub fn apply(hwnd: u64, b: Backdrop, tint: [u8; 3]) {
 
 #[cfg(not(windows))]
 pub fn apply(_hwnd: u64, _b: Backdrop, _tint: [u8; 3]) {}
+
+/// Paints Windows' title bar, where one is shown, in the theme's background with its text
+/// colour for the title (0-255 RGB), drops the border line, and rounds the corners.
+/// Windows 11 only; Windows 10 ignores these but still switches to dark for a dark theme.
+#[cfg(windows)]
+pub fn title_bar(hwnd: u64, bg: [u8; 3], text: [u8; 3]) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+    };
+
+    let hwnd = HWND(hwnd as usize as *mut core::ffi::c_void);
+    // COLORREF: 0x00BBGGRR.
+    let colorref = |c: [u8; 3]| (c[2] as u32) << 16 | (c[1] as u32) << 8 | c[0] as u32;
+    let dark = u32::from(bg.iter().map(|&v| u32::from(v)).sum::<u32>() < 3 * 128);
+    let set = |attr: DWMWINDOWATTRIBUTE, v: u32| {
+        // nosemgrep: a Windows API call (Rust requires unsafe for these)
+        unsafe {
+            // Fails harmlessly on Windows versions without the attribute.
+            let _ = DwmSetWindowAttribute(hwnd, attr, &v as *const u32 as *const _, 4);
+        }
+    };
+    set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark);
+    set(DWMWA_CAPTION_COLOR, colorref(bg));
+    // No border line at all (DWMWA_COLOR_NONE): a solid one looks harsh around frosted glass,
+    // and the window's shadow already marks its edge.
+    set(DWMWA_BORDER_COLOR, 0xFFFF_FFFE);
+    set(DWMWA_TEXT_COLOR, colorref(text));
+    // Windows 11 rounds only windows with its own title bar unless asked; Truss draws its own.
+    set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
+}
+
+#[cfg(not(windows))]
+pub fn title_bar(_hwnd: u64, _bg: [u8; 3], _text: [u8; 3]) {}
