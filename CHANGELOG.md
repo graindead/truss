@@ -3,6 +3,11 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.37
+
+- **Chart details:** long song titles wrap onto more lines instead of being cut off at the edge
+  of the panel, and so do colour-tagged artist and charter names.
+
 ## v0.1.36
 
 - **New title bar:** Truss draws its own, in your theme's colours, so frosted glass now reaches
