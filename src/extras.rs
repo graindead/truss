@@ -8,13 +8,13 @@ use iced::{Alignment, Border, Element, Length, Theme};
 
 /// Small green check shown on results you already have.
 pub fn library_mark<'a>() -> Element<'a, Message> {
-    text("✓").size(13).style(|t: &Theme| text::Style { color: Some(t.extended_palette().success.base.color) }).into()
+    text("✓").size(13).style(|t: &Theme| text::Style { color: Some(crate::style::detail(t, crate::style::Detail::InLibrary)) }).into()
 }
 
 /// Marks a result when the library has a different version of the chart (an update, or a
 /// pack's copy).
 pub fn other_version_mark<'a>() -> Element<'a, Message> {
-    let mark = text("✓").size(13).style(|t: &Theme| text::Style { color: Some(t.extended_palette().warning.base.color) });
+    let mark = text("✓").size(13).style(|t: &Theme| text::Style { color: Some(crate::style::detail(t, crate::style::Detail::OtherVersion)) });
     iced::widget::tooltip(
         mark,
         container(text("You have another version of this chart").size(12)).padding([4, 8]).style(container::rounded_box),
@@ -27,7 +27,7 @@ pub fn other_version_mark<'a>() -> Element<'a, Message> {
 pub fn rv_tag<'a>() -> Element<'a, Message> {
     // A small blue tag (its own colour, so it doesn't read as an accent or a warning).
     let tag = container(text("RV").size(10).font(crate::BOLD)).padding([1, 5]).style(|t: &Theme| {
-        let blue = iced::Color::from_rgb8(0x5a, 0xa9, 0xe6);
+        let blue = crate::style::detail(t, crate::style::Detail::Rhythmverse);
         let bg = crate::style::bg(t);
         let mix = |a: f32| iced::Color { r: bg.r + (blue.r - bg.r) * a, g: bg.g + (blue.g - bg.g) * a, b: bg.b + (blue.b - bg.b) * a, a: 1.0 };
         container::Style {

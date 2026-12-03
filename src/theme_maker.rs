@@ -6,6 +6,8 @@ use iced::widget::{button, canvas as canvas_widget, column, container, pick_list
 use iced::{Alignment, Border, Color, Element, Length, Point, Rectangle, Renderer, Size, Task, Theme, mouse};
 use serde::{Deserialize, Serialize};
 
+use crate::style::Detail;
+
 /// A theme someone made, as saved in settings and in exported files. Colours are "#rrggbb".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CustomTheme {
@@ -20,6 +22,10 @@ pub struct CustomTheme {
     /// Settings > Appearance > Transparency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transparency: Option<f32>,
+    /// Detail colours ("#rrggbb") by `Detail::key`; one that's missing is on Auto. Themes
+    /// saved before details existed simply have none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub details: std::collections::BTreeMap<String, String>,
 }
 
 impl CustomTheme {
@@ -33,7 +39,23 @@ impl CustomTheme {
             warning: hex(p.warning),
             danger: hex(p.danger),
             transparency: None,
+            details: Default::default(),
         }
+    }
+
+    /// A detail's own colour, if it isn't on Auto.
+    pub fn detail(&self, d: Detail) -> Option<Color> {
+        self.details.get(d.key()).and_then(|v| parse_hex(v))
+    }
+
+    /// A detail's colour as it will show: its own, or Auto from the six main colours.
+    pub fn detail_or_auto(&self, d: Detail) -> Color {
+        self.detail(d).unwrap_or_else(|| d.auto(&self.palette()))
+    }
+
+    /// The details this theme sets, for `style::set_details`.
+    pub fn detail_colors(&self) -> Vec<(Detail, Color)> {
+        Detail::ALL.into_iter().filter_map(|d| Some((d, self.detail(d)?))).collect()
     }
 
     pub fn palette(&self) -> Palette {
@@ -60,22 +82,32 @@ impl CustomTheme {
             Slot::Success => &self.success,
             Slot::Warning => &self.warning,
             Slot::Danger => &self.danger,
+            // "" is Auto.
+            Slot::Detail(d) => self.details.get(d.key()).map_or("", String::as_str),
         }
     }
 
     fn set(&mut self, k: Slot, v: String) {
-        *match k {
+        let field = match k {
             Slot::Background => &mut self.background,
             Slot::Text => &mut self.text,
             Slot::Primary => &mut self.primary,
             Slot::Success => &mut self.success,
             Slot::Warning => &mut self.warning,
             Slot::Danger => &mut self.danger,
-        } = v;
+            // Cleared back to Auto, or set.
+            Slot::Detail(d) if v.trim().is_empty() => {
+                self.details.remove(d.key());
+                return;
+            }
+            Slot::Detail(d) => self.details.entry(d.key().to_string()).or_default(),
+        };
+        *field = v;
     }
 
+    /// Every main colour reads as a colour, and every detail is either Auto or one.
     fn valid(&self) -> bool {
-        Slot::ALL.iter().all(|k| parse_hex(self.get(*k)).is_some())
+        Slot::ALL.iter().all(|k| parse_hex(self.get(*k)).is_some()) && self.details.values().all(|v| parse_hex(v).is_some())
     }
 }
 
@@ -188,9 +220,12 @@ pub enum Slot {
     Success,
     Warning,
     Danger,
+    /// One of the optional detail colours.
+    Detail(Detail),
 }
 
 impl Slot {
+    /// The six main colours (details are listed by `Detail::ALL`).
     const ALL: [Slot; 6] = [Slot::Background, Slot::Text, Slot::Primary, Slot::Success, Slot::Warning, Slot::Danger];
 
     fn label(self) -> &'static str {
@@ -201,6 +236,7 @@ impl Slot {
             Slot::Success => "Success",
             Slot::Warning => "Warning",
             Slot::Danger => "Error",
+            Slot::Detail(d) => d.label(),
         }
     }
 
@@ -209,9 +245,10 @@ impl Slot {
             Slot::Background => "The window",
             Slot::Text => "Words, and mixed into panels and dividers",
             Slot::Primary => "Buttons, tabs, toggles, the icon",
-            Slot::Success => "✓ marks and things that worked",
+            Slot::Success => "Things that worked (and ✓ on Auto)",
             Slot::Warning => "Notes and cautions",
             Slot::Danger => "Errors and Delete",
+            Slot::Detail(d) => d.hint(),
         }
     }
 }
@@ -250,7 +287,7 @@ pub enum Msg {
 pub enum Out {
     None,
     /// Save (replacing `old_name` if given) and maybe switch to it.
-    Save { theme: CustomTheme, old_name: Option<String>, apply: bool },
+    Save { theme: Box<CustomTheme>, old_name: Option<String>, apply: bool },
     Delete(String),
     Import(Vec<CustomTheme>),
 }
@@ -293,7 +330,12 @@ impl ThemeMaker {
                     self.slot = None;
                 } else if let Some((d, _)) = &self.draft {
                     self.slot = Some(k);
-                    self.hsv = parse_hex(d.get(k)).map(to_hsv).unwrap_or((0.0, 0.0, 0.5));
+                    // A detail on Auto opens on the colour it's showing.
+                    let shown = match k {
+                        Slot::Detail(det) => Some(d.detail_or_auto(det)),
+                        k => parse_hex(d.get(k)),
+                    };
+                    self.hsv = shown.map(to_hsv).unwrap_or((0.0, 0.0, 0.5));
                 }
             }
             Msg::Hsv(h, sat, v) => {
@@ -329,10 +371,13 @@ impl ThemeMaker {
                     let v = hex(parse_hex(t.get(k)).unwrap_or(Color::BLACK));
                     t.set(k, v);
                 }
+                for v in t.details.values_mut() {
+                    *v = hex(parse_hex(v).unwrap_or(Color::BLACK));
+                }
                 let old = old.clone();
                 self.draft = Some((t.clone(), Some(t.name.clone())));
                 self.status = Some((true, if apply { format!("Saved and switched to {}.", t.name) } else { format!("Saved {}.", t.name) }));
-                return (Task::none(), Out::Save { theme: t, old_name: old, apply });
+                return (Task::none(), Out::Save { theme: Box::new(t), old_name: old, apply });
             }
             Msg::Cancel => {
                 self.draft = None;
@@ -495,11 +540,20 @@ impl ThemeMaker {
 
     fn editor<'a>(&'a self, d: &'a CustomTheme, saved_before: bool, glass_window: bool) -> Element<'a, Msg> {
         let muted = crate::style::muted_text;
-        let mut colours = column![].spacing(4);
-        for k in Slot::ALL {
+        // One colour: swatch (opens the picker), name and hint, hex box. A detail can be left
+        // empty for Auto, shows the colour Auto gives, and has an "auto" pill to go back to it.
+        let colour_row = |k: Slot| -> Element<'a, Msg> {
             let value = d.get(k);
-            let ok = parse_hex(value).is_some();
-            let c = parse_hex(value).unwrap_or(Color::TRANSPARENT);
+            let detail = match k {
+                Slot::Detail(det) => Some(det),
+                _ => None,
+            };
+            let auto = detail.is_some() && value.trim().is_empty();
+            let ok = auto || parse_hex(value).is_some();
+            let c = match detail {
+                Some(det) => d.detail_or_auto(det),
+                None => parse_hex(value).unwrap_or(Color::TRANSPARENT),
+            };
             let open = self.slot == Some(k);
             let head = row![
                 button(swatch(c, 28.0).style(move |t: &Theme| container::Style {
@@ -515,7 +569,16 @@ impl ThemeMaker {
                 .style(button::text)
                 .on_press(Msg::Pick(k)),
                 column![text(k.label()).size(13), text(k.hint()).size(11).style(muted)].spacing(1).width(Length::Fill),
-                text_input("#rrggbb", value)
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+            // A detail that's been set gets an "auto" pill to go back to following the theme.
+            let head = match detail {
+                Some(_) if !auto => head.push(crate::style::pill(None, "auto", false, Msg::Hex(k, String::new()))),
+                _ => head,
+            };
+            let head = head.push(
+                text_input(if detail.is_some() { "Auto" } else { "#rrggbb" }, value)
                     .on_input(move |v| Msg::Hex(k, v))
                     .size(13)
                     .width(100)
@@ -526,9 +589,7 @@ impl ThemeMaker {
                         }
                         st
                     }),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
+            );
             let mut block = column![head].spacing(8);
             if open {
                 let (h, sat, v) = self.hsv;
@@ -537,8 +598,19 @@ impl ThemeMaker {
                         .padding(iced::Padding { left: 38.0, right: 0.0, top: 0.0, bottom: 6.0 }),
                 );
             }
-            colours = colours.push(block);
-        }
+            block.into()
+        };
+        let colours = column(Slot::ALL.map(colour_row)).spacing(4);
+        let details = column![
+            row![
+                text("Details").size(13).font(crate::BOLD),
+                text("Auto follows the colours above. Pick one to colour that part on its own.").size(11).style(muted),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            column(Detail::ALL.map(|det| colour_row(Slot::Detail(det)))).spacing(4),
+        ]
+        .spacing(8);
 
         let glass = Glass::of(d.transparency);
         let mut window = row![
@@ -577,13 +649,16 @@ impl ThemeMaker {
                 .spacing(10)
                 .align_y(Alignment::Center),
             colours,
+            crate::style::divider(false),
+            details,
+            crate::style::divider(false),
             column![window].push(glass_note.map(|n| text(n).size(11).style(muted))).spacing(4),
             actions,
         ]
         .spacing(14)
         .width(Length::FillPortion(5));
 
-        let preview = column![text("Preview").size(13).style(muted), preview(&d.palette())].spacing(6).width(Length::FillPortion(4));
+        let preview = column![text("Preview").size(13).style(muted), preview(d)].spacing(6).width(Length::FillPortion(4));
         scrollable(row![editor, preview].spacing(20).padding(iced::Padding { right: 12.0, ..Default::default() })).into()
     }
 }
@@ -753,13 +828,17 @@ pub(crate) fn swatch<'a, M: 'a>(c: Color, size: f32) -> container::Container<'a,
     })
 }
 
-/// A small mock-up of Truss in a palette: top bar, a few results, buttons and notices.
-fn preview<'a, M: 'a>(p: &Palette) -> Element<'a, M> {
-    let p = *p;
+/// A small mock-up of Truss in a theme: top bar, a few results (with its ✓ marks, RV badge and a
+/// selected row), buttons and notices.
+fn preview<'a, M: 'a>(d: &CustomTheme) -> Element<'a, M> {
+    let p = d.palette();
     let dark = p.background.relative_luminance() < 0.5;
-    let raised = mix(p.background, p.text, if dark { 0.07 } else { 0.04 });
+    // Panels and secondary text a touch stronger than in the app on Auto, so they show at this size.
+    let raised = d.detail(Detail::Panel).unwrap_or_else(|| mix(p.background, p.text, if dark { 0.07 } else { 0.04 }));
     let line = mix(p.background, p.text, 0.14);
-    let muted = mix(p.background, p.text, 0.6);
+    let muted = d.detail(Detail::Muted).unwrap_or_else(|| mix(p.background, p.text, 0.6));
+    let (owned_mark, other_mark) = (d.detail_or_auto(Detail::InLibrary), d.detail_or_auto(Detail::OtherVersion));
+    let (rv, selection) = (d.detail_or_auto(Detail::Rhythmverse), d.detail_or_auto(Detail::Selection));
     let on_primary = if p.primary.relative_luminance() > 0.45 { Color::BLACK } else { Color::WHITE };
     let txt = move |s: &'static str, size: u32, c: Color| text(s).size(size).color(c);
     let pill = move |s: &'static str, bg: Color, fg: Color| {
@@ -780,7 +859,25 @@ fn preview<'a, M: 'a>(p: &Palette) -> Element<'a, M> {
         .spacing(3)
         .width(Length::Shrink)
     };
-    let result = move |title: &'static str, artist: &'static str, owned: bool, selected: bool| {
+    // The RV tag as Browse draws it: the badge colour faint behind, strong in front.
+    let rv_tag = move || {
+        container(text("RV").size(9).font(crate::BOLD).color(mix(p.background, rv, 0.9))).padding([1, 4]).style(move |_: &Theme| container::Style {
+            background: Some(mix(p.background, rv, 0.22).into()),
+            border: Border { radius: 3.0.into(), ..Default::default() },
+            ..Default::default()
+        })
+    };
+    // `mark`: 1 for in your library, 2 for another version.
+    let result = move |title: &'static str, artist: &'static str, mark: u8, rhythmverse: bool, selected: bool| {
+        let mut name = row![].spacing(5).align_y(Alignment::Center).width(Length::FillPortion(3));
+        match mark {
+            1 => name = name.push(txt("✓", 12, owned_mark)),
+            2 => name = name.push(txt("✓", 12, other_mark)),
+            _ => {}
+        }
+        if rhythmverse {
+            name = name.push(rv_tag());
+        }
         container(
             row![
                 container(space()).width(22).height(22).style(move |_: &Theme| container::Style {
@@ -788,8 +885,7 @@ fn preview<'a, M: 'a>(p: &Palette) -> Element<'a, M> {
                     border: Border { radius: 3.0.into(), ..Default::default() },
                     ..Default::default()
                 }),
-                if owned { txt("✓", 12, p.success) } else { txt(" ", 12, p.text) },
-                txt(title, 12, p.text).width(Length::FillPortion(3)),
+                name.push(txt(title, 12, p.text)),
                 txt(artist, 12, muted).width(Length::FillPortion(2)),
             ]
             .spacing(8)
@@ -797,7 +893,7 @@ fn preview<'a, M: 'a>(p: &Palette) -> Element<'a, M> {
         )
         .padding([5, 8])
         .style(move |_: &Theme| container::Style {
-            background: selected.then(|| mix(p.background, p.primary, 0.18).into()),
+            background: selected.then(|| mix(p.background, selection, 0.18).into()),
             border: Border { radius: 5.0.into(), ..Default::default() },
             ..Default::default()
         })
@@ -817,9 +913,9 @@ fn preview<'a, M: 'a>(p: &Palette) -> Element<'a, M> {
         .spacing(12)
         .align_y(Alignment::Center),
         container(space()).width(Length::Fill).height(1).style(move |_: &Theme| container::Style { background: Some(line.into()), ..Default::default() }),
-        result("Through the Fire", "Some Band", false, false),
-        result("Second Song", "Another Artist", true, true),
-        result("Third Song", "Someone Else", false, false),
+        result("Through the Fire", "Some Band", 0, true, false),
+        result("Second Song", "Another Artist", 1, false, true),
+        result("Third Song", "Someone Else", 2, false, false),
         container(space()).width(Length::Fill).height(1).style(move |_: &Theme| container::Style { background: Some(line.into()), ..Default::default() }),
         row![pill("Download", p.primary, on_primary), pill("Preview", raised, p.text), space().width(Length::Fill), txt("Tier 7", 12, p.warning)]
             .spacing(8)
@@ -870,5 +966,25 @@ mod tests {
         assert_eq!(parse_file(&many).unwrap().len(), 2);
         assert!(parse_file(b"{\"hello\":1}").is_err());
         assert_eq!(unique_name("Rust", &[], &["Rust".into()], None), "Rust 2");
+    }
+
+    #[test]
+    fn details_are_optional_and_go_back_to_auto() {
+        // A theme file from before details existed still reads, with every detail on Auto.
+        let old = br##"{"name":"Old","background":"#111214","text":"#f4f5f7","primary":"#c9ced6","success":"#4fa983","warning":"#d4a24c","danger":"#c9525a"}"##;
+        let t = parse_file(old).unwrap().remove(0);
+        assert!(t.details.is_empty() && t.detail_colors().is_empty());
+        assert_eq!(t.detail_or_auto(Detail::InLibrary), t.palette().success);
+        // Auto isn't written to files.
+        assert!(!String::from_utf8(serde_json::to_vec(&t).unwrap()).unwrap().contains("details"));
+
+        let mut t = t;
+        t.set(Slot::Detail(Detail::Rhythmverse), "#ff00aa".into());
+        assert_eq!(t.detail_colors(), vec![(Detail::Rhythmverse, parse_hex("#ff00aa").unwrap())]);
+        assert!(t.valid());
+        t.set(Slot::Detail(Detail::Rhythmverse), "nope".into());
+        assert!(!t.valid(), "a detail that isn't a colour can't be saved");
+        t.set(Slot::Detail(Detail::Rhythmverse), String::new());
+        assert!(t.details.is_empty() && t.valid(), "clearing it goes back to Auto");
     }
 }
