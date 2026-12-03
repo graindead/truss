@@ -3,6 +3,19 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.38
+
+- **Theme editor:** a new Details section lets a custom theme recolour the ✓ on charts you have,
+  the ✓ for another version, the RhythmVerse badge, selected rows, panels and secondary text on
+  their own. Each stays on Auto (following the main colours) until you pick one, and the preview
+  shows them all. Older theme files still import.
+- **Advanced search:** more compact. Features and Reset / Close / Search share one line, Exact and
+  Exclude are small "exact" / "not" pills, and features use the same pills as the rest of Truss.
+- **Scrolling:** starting a download no longer jumps the Packs or Browse list back to the top, and
+  nor does opening Advanced search or maximizing the window.
+- **Download N charts:** its text is now readable on every theme, including pale accents like
+  Scallop's.
+
 ## v0.1.37
 
 - **Chart details:** long song titles wrap onto more lines instead of being cut off at the edge
