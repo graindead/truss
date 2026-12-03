@@ -508,8 +508,10 @@ impl App {
         }))
         .width(Length::Fill)
         .height(Length::Fill);
+        // The banner keeps its place (empty when hidden) so the list's scroll position isn't reset
+        // when it comes or goes; see App::view_page.
         column![]
-            .push(self.rv_hidden_banner())
+            .push(self.rv_hidden_banner().unwrap_or_else(|| iced::widget::space().width(0).height(0).into()))
             .push(list)
             .push(self.selection_bar())
             .width(Length::Fill)

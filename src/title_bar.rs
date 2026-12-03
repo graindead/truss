@@ -87,8 +87,10 @@ impl TitleBar {
     /// `content` with thin invisible strips along the window's edges and corners that resize
     /// it (none while maximized).
     pub fn frame<'a, M: 'a>(&self, content: Element<'a, M>, wrap: fn(Msg) -> M) -> Element<'a, M> {
+        // Always a stack, so maximizing doesn't change the layout's shape (which would reset
+        // the page's scroll positions; see App::view_page).
         if self.maximized {
-            return content;
+            return stack![content, space().width(0).height(0)].into();
         }
         use iced::mouse::Interaction as I;
         use window::Direction as D;

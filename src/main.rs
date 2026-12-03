@@ -3387,19 +3387,19 @@ impl App {
                 page.map(Message::PacksPage)
             }
         };
-        let body: Element<'_, Message> = match self.view_merge_offer().filter(|_| matches!(self.screen, Screen::Library | Screen::Packs)) {
-            Some(offer) => column![container(offer).padding([10, 14]), body].into(),
-            None => body,
+        // The layout keeps the same shape whatever is showing, with an empty space standing in for
+        // anything that's hidden. iced keeps each widget's state (a list's scroll position) by its
+        // place in the layout, so a part that came and went (the downloads pill appearing when a
+        // download starts) would rebuild the page and scroll every list back to the top.
+        let none = || -> Element<'_, Message> { space().width(0).height(0).into() };
+        let offer = match self.view_merge_offer().filter(|_| matches!(self.screen, Screen::Library | Screen::Packs)) {
+            Some(offer) => container(offer).padding([10, 14]).into(),
+            None => none(),
         };
-        let mut layout = column![self.view_topbar()];
-        if self.advanced_open && self.screen == Screen::Browse {
-            layout = layout.push(self.advanced.view().map(Message::Advanced));
-        }
-        let base = layout.push(body);
-        match self.view_corner() {
-            Some(corner) => iced::widget::stack![base, corner].into(),
-            None => base.into(),
-        }
+        let advanced =
+            if self.advanced_open && self.screen == Screen::Browse { self.advanced.view().map(Message::Advanced) } else { none() };
+        let base = column![self.view_topbar(), advanced, offer, body];
+        iced::widget::stack![base, self.view_corner().unwrap_or_else(none)].into()
     }
 
     fn view_topbar(&self) -> Element<'_, Message> {
