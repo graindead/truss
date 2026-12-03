@@ -1,8 +1,8 @@
 //! Advanced search form: editable state, validation, and view.
 
 use crate::api::{AdvancedFilters, TextFilter};
-use iced::widget::{button, checkbox, column, container, pick_list, row, text, text_input};
-use iced::{Alignment, Border, Element, Font, Length, Theme};
+use iced::widget::{button, column, container, pick_list, row, text, text_input};
+use iced::{Alignment, Element, Font, Length, Theme};
 
 const BOLD: Font = Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT };
 
@@ -379,50 +379,33 @@ impl AdvancedForm {
         let input = |placeholder: &'static str, value: &str| {
             text_input(placeholder, value).size(13).padding([5, 8]).on_submit(Msg::Search)
         };
-        let range = |min: &str, max: &str, on_min: fn(String) -> Msg, on_max: fn(String) -> Msg| {
-            row![
-                input("Min", min).on_input(on_min).width(70),
-                text("–").size(13),
-                input("Max", max).on_input(on_max).width(70),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-        };
 
         // Song: text filters
         let label = |s: &'static str, w: f32| text(s).size(13).width(w);
-        let texts = self.texts.iter().enumerate().fold(column![heading("Song")].spacing(6), |col, (i, t)| {
+        // "exact" and "not" are small pills beside each field, like the filters elsewhere.
+        let texts = self.texts.iter().enumerate().fold(column![heading("Song")].spacing(5), |col, (i, t)| {
             let has_value = !t.value.trim().is_empty();
             col.push(
                 row![
-                    label(TEXT_LABELS[i], 62.0),
+                    label(TEXT_LABELS[i], 54.0),
                     input("", &t.value).on_input(move |v| Msg::Text(i, v)).width(Length::Fill),
-                    checkbox(t.exact)
-                        .label("Exact")
-                        .text_size(12)
-                        .size(14)
-                        .style(crate::style::visible_checkbox)
-                        .on_toggle_maybe(has_value.then_some(move |b| Msg::Exact(i, b))),
-                    checkbox(t.exclude)
-                        .label("Exclude")
-                        .text_size(12)
-                        .size(14)
-                        .style(crate::style::visible_checkbox)
-                        .on_toggle_maybe(has_value.then_some(move |b| Msg::Exclude(i, b))),
+                    crate::style::pill_state(None, "exact", t.exact.then_some(true), has_value.then_some(Msg::Exact(i, !t.exact))),
+                    crate::style::pill_state(None, "not", t.exclude.then_some(false), has_value.then_some(Msg::Exclude(i, !t.exclude))),
                 ]
-                .spacing(8)
+                .spacing(6)
                 .align_y(Alignment::Center),
             )
         });
 
         // Chart: number ranges, date and hash
-        let ranges = self.ranges.iter().enumerate().fold(column![heading("Chart")].spacing(6), |col, (i, (min, max))| {
+        let ranges = self.ranges.iter().enumerate().fold(column![heading("Chart")].spacing(5), |col, (i, (min, max))| {
             col.push(
+                // The boxes shrink to fit a narrow window, up to 80 wide.
                 row![
                     label(RANGE_LABELS[i], 100.0),
-                    input("Min", min).on_input(move |v| Msg::Min(i, v)).width(70),
+                    container(input("Min", min).on_input(move |v| Msg::Min(i, v))).width(Length::Fill).max_width(80),
                     text("–").size(13),
-                    input("Max", max).on_input(move |v| Msg::Max(i, v)).width(70),
+                    container(input("Max", max).on_input(move |v| Msg::Max(i, v))).width(Length::Fill).max_width(80),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -466,7 +449,7 @@ impl AdvancedForm {
         let line =
             |l: &'static str, tip: &'static str, w: Element<'a, Msg>| row![fw_label(l, tip), w].spacing(6).align_y(Alignment::Center);
         let mut fretwork = column![
-            heading("Fretwork"),
+            row![heading("Fretwork"), hint("Encore charts only · hover ⓘ")].spacing(8).align_y(Alignment::Center),
             line(
                 "Instrument",
                 "",
@@ -512,7 +495,7 @@ impl AdvancedForm {
                 pick(&PACING, self.fw_shape, Msg::FwShape).into(),
             ),
         ]
-        .spacing(6);
+        .spacing(5);
         if drums {
             fretwork = fretwork
                 .push(line(
@@ -533,60 +516,35 @@ impl AdvancedForm {
                     .into(),
                 ));
         }
-        let fretwork = fretwork.push(hint("Encore charts only. Hover ⓘ for what each one means."));
-
-        // Tri-state feature flags: Any -> Yes -> No
+        // Feature pills: click to cycle any → must have (✓ accent) → must not have (✕ red).
         let flags = self.flags.iter().enumerate().fold(row![].spacing(6), |r, (i, state)| {
-            let state = *state;
-            let label = match state {
-                None => FLAG_LABELS[i].to_string(),
-                Some(true) => format!("✓ {}", FLAG_LABELS[i]),
-                Some(false) => format!("✕ {}", FLAG_LABELS[i]),
-            };
-            r.push(
-                button(text(label).size(12))
-                    .padding([4, 10])
-                    .on_press(Msg::CycleFlag(i))
-                    .style(move |t: &Theme, s| {
-                        let mut st = match state {
-                            None => button::secondary(t, s),
-                            Some(true) => button::success(t, s),
-                            Some(false) => button::danger(t, s),
-                        };
-                        if state.is_none() {
-                            let p = t.extended_palette();
-                            st.background = Some(
-                                if matches!(s, button::Status::Hovered) { p.background.strong.color } else { p.background.weak.color }
-                                    .into(),
-                            );
-                            st.text_color = p.background.base.text;
-                            st.border = Border::default().rounded(5).width(1).color(p.background.strong.color);
-                        } else {
-                            st.border = st.border.rounded(5);
-                        }
-                        st
-                    }),
-            )
+            let label = if *state == Some(true) { format!("✓ {}", FLAG_LABELS[i]) } else { FLAG_LABELS[i].to_string() };
+            r.push(crate::style::pill_state(None, label.to_lowercase(), *state, Some(Msg::CycleFlag(i))))
         });
-        let flags = column![
-            row![heading("Features"), hint("Click to cycle: any → must have → must not have")].spacing(10).align_y(Alignment::Center),
-            flags.wrap().vertical_spacing(6),
+        let features = row![
+            iced::widget::tooltip(
+                row![heading("Features"), hint("ⓘ")].spacing(4).align_y(Alignment::Center),
+                container(text("Click a feature to cycle: any → must have → must not have.").size(12))
+                    .padding([6, 10])
+                    .style(crate::style::panel_solid),
+                iced::widget::tooltip::Position::Top,
+            ),
+            flags.width(Length::Fill).wrap().vertical_spacing(6),
         ]
-        .spacing(8);
+        .spacing(12)
+        .align_y(Alignment::Center);
 
-        let mut footer = row![].spacing(8).align_y(Alignment::Center);
+        // The buttons share the features' line, at its right end.
+        let mut buttons = row![].spacing(8).align_y(Alignment::Center);
         if let Some(e) = &self.error {
-            footer = footer.push(text(e.clone()).size(12).style(text::danger));
+            buttons = buttons.push(text(e.clone()).size(12).style(text::danger));
         }
-        footer = footer.push(iced::widget::space().width(Length::Fill)).push(
-            button(text("Reset").size(13)).padding([6, 14]).style(crate::style::secondary).on_press(Msg::Reset),
-        );
-        footer = footer
-            .push(button(text("Close").size(13)).padding([6, 14]).style(crate::style::secondary).on_press(Msg::Close))
-            .push(button(text("Search").size(13)).padding([6, 18]).style(button::primary).on_press(Msg::Search));
+        let buttons = buttons
+            .push(button(text("Reset").size(13)).padding([5, 12]).style(crate::style::secondary).on_press(Msg::Reset))
+            .push(button(text("Close").size(13)).padding([5, 12]).style(crate::style::secondary).on_press(Msg::Close))
+            .push(button(text("Search").size(13)).padding([5, 18]).style(button::primary).on_press(Msg::Search));
 
-        // Each group in its own outlined card; Features spans the width underneath.
-        let card = |content: Element<'a, Msg>| container(content).padding([10, 14]).width(Length::Fill).style(crate::style::panel);
+        let card = |content: Element<'a, Msg>| container(content).padding([8, 12]).width(Length::Fill).style(crate::style::panel);
         container(
             column![
                 row![
@@ -594,13 +552,12 @@ impl AdvancedForm {
                     container(card(ranges.into())).width(Length::FillPortion(4)),
                     container(card(fretwork.into())).width(Length::FillPortion(4)),
                 ]
-                .spacing(12),
-                card(flags.into()),
-                footer,
+                .spacing(10),
+                row![features, buttons].spacing(16).align_y(Alignment::Center),
             ]
-            .spacing(12),
+            .spacing(10),
         )
-        .padding([12, 16])
+        .padding([10, 14])
         .width(Length::Fill)
         .style(|t: &Theme| container::Style {
             background: Some(t.extended_palette().background.weaker.color.into()),

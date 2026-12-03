@@ -250,28 +250,47 @@ pub fn visible_checkbox(t: &Theme, s: iced::widget::checkbox::Status) -> iced::w
 /// A filter pill, as on the Library and Packs pages: an optional bold count, then a label, on
 /// one line in a fully rounded outline. The chosen one gets an accent outline and a light tint.
 pub fn pill<'a, M: Clone + 'a>(count: Option<String>, label: impl Into<String>, active: bool, on_press: M) -> iced::Element<'a, M> {
+    pill_state(count, label, active.then_some(true), Some(on_press))
+}
+
+/// A pill with three states: off (`None`), on (`Some(true)`, accent) or excluded (`Some(false)`,
+/// red with a ✕), as the advanced search's "must have / must not have" features use. With no
+/// message it's shown greyed out.
+pub fn pill_state<'a, M: Clone + 'a>(count: Option<String>, label: impl Into<String>, state: Option<bool>, on_press: Option<M>) -> iced::Element<'a, M> {
+    let enabled = on_press.is_some();
+    let tone = move |t: &Theme| match state {
+        Some(true) => accent(t),
+        Some(false) => t.extended_palette().danger.base.color,
+        None => muted(t),
+    };
     let mut content = row![].spacing(6).align_y(iced::Alignment::Center);
     if let Some(n) = count {
         content = content.push(text(n).size(14).font(crate::BOLD).wrapping(text::Wrapping::None).style(move |t: &Theme| text::Style {
-            color: active.then(|| accent(t)),
+            color: state.is_some().then(|| tone(t)),
         }));
     }
     let label: String = label.into();
+    let label = if state == Some(false) { format!("✕ {label}") } else { label };
     content = content.push(text(label).size(12).wrapping(text::Wrapping::None).style(move |t: &Theme| text::Style {
-        color: Some(if active { fg(t) } else { muted(t) }),
+        color: Some(match state {
+            _ if !enabled => Color { a: 0.4, ..muted(t) },
+            Some(true) => fg(t),
+            Some(false) => tone(t),
+            None => muted(t),
+        }),
     }));
     button(content)
         .padding([5, 11])
         .style(move |t: &Theme, s| {
             let mut st = quiet_button(false)(t, s);
             st.border.radius = 999.0.into();
-            if active {
-                let a = accent(t);
-                st.border.color = a;
-                st.background = Some(Color { a: 0.12, ..a }.into());
+            if state.is_some() {
+                let c = tone(t);
+                st.border.color = c;
+                st.background = Some(Color { a: 0.12, ..c }.into());
             }
             st
         })
-        .on_press(on_press)
+        .on_press_maybe(on_press)
         .into()
 }
