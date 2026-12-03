@@ -1011,6 +1011,11 @@ impl App {
     }
 
     fn theme(&self) -> Theme {
+        // The detail colours (✓ marks, RV badge…) of the theme in use, if it's a custom one that
+        // sets any; asked for every frame, so a saved edit shows at once.
+        let name = self.theme.to_string();
+        let details = self.settings.custom_themes.iter().find(|t| t.name == name).map(|t| t.detail_colors()).unwrap_or_default();
+        style::set_details(&name, details);
         self.theme.clone()
     }
 
@@ -1141,8 +1146,8 @@ impl App {
                 let was = old_name.as_deref().and_then(|n| list.iter().position(|t| t.name == n));
                 let in_use = old_name.as_deref().is_some_and(|n| self.settings.theme == n);
                 match was {
-                    Some(i) => list[i] = theme.clone(),
-                    None => list.push(theme.clone()),
+                    Some(i) => list[i] = (*theme).clone(),
+                    None => list.push((*theme).clone()),
                 }
                 // Editing the theme in use (or asking to use it) shows the change straight away.
                 if apply || in_use {
@@ -3620,9 +3625,9 @@ impl App {
             .width(Length::FillPortion(4))
             .into();
         let name = with_progress(name, self.dl_progress(&c.md5), 4);
-        // A slim accent bar marks the selected row.
+        // A slim bar in the selection colour marks the selected row.
         let bar = container(space()).width(3).height(28).style(move |t: &Theme| container::Style {
-            background: selected.then(|| style::accent(t).into()),
+            background: selected.then(|| style::detail(t, style::Detail::Selection).into()),
             border: Border::default().rounded(2),
             ..Default::default()
         });

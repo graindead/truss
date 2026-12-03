@@ -17,9 +17,103 @@ pub fn fg(t: &Theme) -> Color {
     t.extended_palette().background.base.text
 }
 
+/// Parts of the look a custom theme can recolour on its own (Tools > Themes > Details). Left on
+/// Auto, each follows the theme's six main colours, as every built-in theme does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detail {
+    InLibrary,
+    OtherVersion,
+    Rhythmverse,
+    Selection,
+    Panel,
+    Muted,
+}
+
+impl Detail {
+    pub const ALL: [Detail; 6] = [Detail::InLibrary, Detail::OtherVersion, Detail::Rhythmverse, Detail::Selection, Detail::Panel, Detail::Muted];
+
+    /// Its name in theme files.
+    pub fn key(self) -> &'static str {
+        match self {
+            Detail::InLibrary => "in_library",
+            Detail::OtherVersion => "other_version",
+            Detail::Rhythmverse => "rhythmverse",
+            Detail::Selection => "selection",
+            Detail::Panel => "panel",
+            Detail::Muted => "secondary_text",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Detail::InLibrary => "In your library ✓",
+            Detail::OtherVersion => "Other version ✓",
+            Detail::Rhythmverse => "RhythmVerse badge",
+            Detail::Selection => "Selection",
+            Detail::Panel => "Panels",
+            Detail::Muted => "Secondary text",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Detail::InLibrary => "The ✓ on charts you have",
+            Detail::OtherVersion => "The ✓ when you have another version",
+            Detail::Rhythmverse => "The RV tag on RhythmVerse results",
+            Detail::Selection => "Selected and ticked rows",
+            Detail::Panel => "Inputs, cards and the details panel",
+            Detail::Muted => "Labels, artists, charters and hints",
+        }
+    }
+
+    /// Its colour on Auto, from a theme's six colours.
+    pub fn auto(self, p: &iced::theme::Palette) -> Color {
+        match self {
+            Detail::InLibrary => p.success,
+            Detail::OtherVersion => p.warning,
+            Detail::Rhythmverse => RV_BLUE,
+            Detail::Selection => p.primary,
+            Detail::Panel => mix(p.background, p.text, 0.035),
+            Detail::Muted => mix(p.background, p.text, 0.55),
+        }
+    }
+}
+
+/// The RhythmVerse badge's own blue, so it doesn't read as an accent or a warning.
+const RV_BLUE: Color = Color { r: 0x5a as f32 / 255.0, g: 0xa9 as f32 / 255.0, b: 0xe6 as f32 / 255.0, a: 1.0 };
+
+/// The detail colours the theme in use sets: (its name, the ones not on Auto).
+static DETAILS: std::sync::RwLock<(String, Vec<(Detail, Color)>)> = std::sync::RwLock::new((String::new(), Vec::new()));
+
+/// Records the detail colours of the theme in use (none for a built-in theme). Cheap to call
+/// every frame: it only writes when something changed.
+pub fn set_details(theme: &str, set: Vec<(Detail, Color)>) {
+    let same = DETAILS.read().is_ok_and(|d| d.0 == theme && d.1 == set);
+    if !same && let Ok(mut d) = DETAILS.write() {
+        *d = (theme.to_string(), set);
+    }
+}
+
+/// A detail's colour in theme `t`: the theme's own if it sets one, else Auto.
+pub fn detail(t: &Theme, d: Detail) -> Color {
+    if let Ok(g) = DETAILS.read()
+        && !g.1.is_empty()
+        && let Some((_, c)) = g.1.iter().find(|(k, _)| *k == d)
+        && g.0 == t.to_string()
+    {
+        return *c;
+    }
+    match d {
+        // Mixed from the theme's worked-out background and text, as before.
+        Detail::Panel => mix(bg(t), fg(t), 0.035),
+        Detail::Muted => mix(bg(t), fg(t), 0.55),
+        d => d.auto(&t.palette()),
+    }
+}
+
 /// Secondary text: album, charter, labels.
 pub fn muted(t: &Theme) -> Color {
-    mix(bg(t), fg(t), 0.55)
+    detail(t, Detail::Muted)
 }
 
 /// Dividers and outlines.
@@ -29,7 +123,12 @@ pub fn hairline(t: &Theme) -> Color {
 
 /// A slightly raised surface (inputs, the details panel).
 pub fn raised(t: &Theme) -> Color {
-    mix(bg(t), fg(t), 0.035)
+    detail(t, Detail::Panel)
+}
+
+/// The page background with the selection colour mixed in (selected and ticked rows).
+pub fn selection_tint(t: &Theme, amount: f32) -> Color {
+    mix(bg(t), detail(t, Detail::Selection), amount)
 }
 
 pub fn accent(t: &Theme) -> Color {
@@ -120,9 +219,9 @@ pub fn quiet_pick_list(t: &Theme, s: pick_list::Status) -> pick_list::Style {
 pub fn row_button(selected: bool, checked: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |t, s| {
         let bgc = if selected {
-            Some(accent_tint(t, 0.16))
+            Some(selection_tint(t, 0.16))
         } else if checked {
-            Some(accent_tint(t, 0.08))
+            Some(selection_tint(t, 0.08))
         } else if matches!(s, button::Status::Hovered) {
             Some(raised(t))
         } else {
@@ -196,7 +295,7 @@ pub fn strong(t: &Theme) -> Color {
 
 /// Selected list rows.
 pub fn selected(t: &Theme) -> Color {
-    accent_tint(t, 0.16)
+    selection_tint(t, 0.16)
 }
 
 pub fn selected_text(t: &Theme) -> Color {
