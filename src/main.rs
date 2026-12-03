@@ -4404,7 +4404,8 @@ impl App {
                 let hover = matches!(s, button::Status::Hovered | button::Status::Pressed);
                 button::Style {
                     background: Some(if hover { style::accent_tint(t, 0.85) } else { style::accent(t) }.into()),
-                    text_color: Color::WHITE,
+                    // Readable on this theme's accent: dark on a pale accent (Scallop's silver), light otherwise.
+                    text_color: t.extended_palette().primary.base.text,
                     border: Border::default().rounded(6),
                     ..Default::default()
                 }
