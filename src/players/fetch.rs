@@ -1,5 +1,6 @@
 //! Reads players from the Clone Hero leaderboard API (ported from Truss Stats), gently: one request at a time, with pauses,
-//! keeping to the server's rate-limit headers, and everything kept on disk.
+//! keeping to the server's rate-limit headers, and everything kept on disk. A player read before
+//! is refreshed from their newest scores only (the server lists newest first).
 //!
 //! Uses open-chl-api's types and parsing; the requests are made here because its client doesn't
 //! expose response headers.
@@ -14,7 +15,9 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-const GAP: Duration = Duration::from_millis(400);
+/// Between requests. The server allows about 50 a minute and says so in its headers, which are
+/// followed (a longer wait when it's nearly used up), so this only keeps a short read quick.
+const GAP: Duration = Duration::from_millis(150);
 const MAX_WAIT: Duration = Duration::from_secs(120);
 /// 50 a page: 20,000 charts.
 const MAX_PAGES: u32 = 400;
@@ -37,6 +40,15 @@ pub struct Player {
 /// The one fetcher (so there's only ever one request at a time).
 static FETCHER: LazyLock<Result<Fetcher, String>> =
     LazyLock::new(|| Fetcher::new(crate::settings::cache_dir().ok_or("There's no folder to keep scores in.")?.join("players")));
+
+/// The newest scores just read, then the kept ones for every other chart (a chart's new best
+/// replaces its kept one), if together they're exactly the `total` the server counts.
+fn with_kept(new: &[Score], kept: &[Score], total: u64) -> Option<Vec<Score>> {
+    let key = |s: &Score| (s.track_hash.clone(), s.instrument.clone(), s.difficulty.clone());
+    let have: HashSet<_> = new.iter().map(key).collect();
+    let all: Vec<Score> = new.iter().cloned().chain(kept.iter().filter(|s| !have.contains(&key(s))).cloned()).collect();
+    (all.len() as u64 == total).then_some(all)
+}
 
 pub fn fetcher() -> Result<&'static Fetcher, String> {
     FETCHER.as_ref().map_err(Clone::clone)
@@ -166,11 +178,17 @@ impl Fetcher {
     }
 
     /// A player's profile and best scores from the server; `progress(done, total)` per page.
+    ///
+    /// For a player read before, only the pages down to the first score already kept are read,
+    /// and the rest come from the kept copy (scores come newest first, and a chart's new best
+    /// replaces its old one). If the two don't add up to the server's count, every page is read.
     pub async fn player(&self, id: u64, progress: impl Fn(u32, u32)) -> Result<Player, String> {
         let profile: Profile = self.get(&format!("/account/{id}/profile"), &[]).await?;
         if profile.deleted_at.is_some() {
             return Err("That account has been deleted.".into());
         }
+        let kept = self.cached(id).await.filter(|p| !p.truncated).map(|p| p.scores).unwrap_or_default();
+        let mut known: HashSet<u64> = kept.iter().map(|s| s.score_id).filter(|&i| i != 0).collect();
         let mut q = AccountScoresQuery { best_per_chart: true, ..Default::default() };
         let (mut scores, mut seen) = (Vec::new(), HashSet::new());
         let mut truncated = false;
@@ -178,6 +196,7 @@ impl Fetcher {
             let p: AccountScores = self.get(&format!("/account/{id}/scores"), &q.pairs()).await?;
             let last = p.is_last_page();
             progress(q.page, p.total_count.div_ceil(u64::from(p.page_size.max(1))) as u32);
+            let caught_up = !known.is_empty() && p.scores.iter().any(|s| known.contains(&s.score_id));
             for s in p.scores {
                 // A score sent while we page shifts rows onto the next page.
                 if s.track_hash.is_empty() || seen.insert((s.track_hash.clone(), s.instrument.clone(), s.difficulty.clone())) {
@@ -186,6 +205,14 @@ impl Fetcher {
             }
             if last {
                 break;
+            }
+            if caught_up {
+                if let Some(all) = with_kept(&scores, &kept, p.total_count) {
+                    scores = all;
+                    break;
+                }
+                // They don't add up (a score removed, say): read the rest after all.
+                known.clear();
             }
             if q.page >= MAX_PAGES {
                 truncated = true;
@@ -223,6 +250,23 @@ mod tests {
 
     fn headers(h: &[(&'static str, &str)]) -> HeaderMap {
         h.iter().map(|(k, v)| (reqwest::header::HeaderName::from_static(k), v.parse().unwrap())).collect()
+    }
+
+    /// A score row for one chart, with an id.
+    fn row(id: u64, track: &str) -> Score {
+        Score { score_id: id, track_hash: track.into(), instrument: "guitar".into(), difficulty: "expert".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn refresh_keeps_older_scores_and_replaces_improved_ones() {
+        let kept = vec![row(3, "a"), row(2, "b"), row(1, "c")];
+        // Since last time: a new chart (d) and a better run on b.
+        let new = vec![row(5, "d"), row(4, "b"), row(3, "a")];
+        let all = with_kept(&new, &kept, 4).unwrap();
+        let ids: Vec<u64> = all.iter().map(|s| s.score_id).collect();
+        assert_eq!(ids, vec![5, 4, 3, 1], "new rows first, b's old best dropped, c kept");
+        // If it doesn't come to the server's count, it isn't trusted (every page is read instead).
+        assert!(with_kept(&new, &kept, 5).is_none());
     }
 
     #[test]
