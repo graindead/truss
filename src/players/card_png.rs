@@ -12,15 +12,65 @@ const H: f32 = 630.0;
 const SCALE: f32 = 2.0;
 
 type Rgb = [u8; 3];
-// Truss's Kusha theme, as Truss Stats uses.
-const BG: Rgb = [0x13, 0x19, 0x24];
-const TINT: Rgb = [0x17, 0x25, 0x39];
-const ACCENT: Rgb = [0x3b, 0x8e, 0xf0];
-const RAISED: Rgb = [0x1a, 0x20, 0x2b];
-const LINE: Rgb = [0x2a, 0x30, 0x3b];
-const TEXT: Rgb = [0xe2, 0xe9, 0xf4];
-const MUTED: Rgb = [0x93, 0x9a, 0xa6];
-const CHIP_TEXT: Rgb = [0x13, 0x19, 0x24];
+/// The card's colours: the theme in use's (`from_theme`). Tier chips keep their own colours
+/// (`TIERS`) on every theme.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Colors {
+    bg: Rgb,
+    /// The top band of the single-player card.
+    tint: Rgb,
+    accent: Rgb,
+    raised: Rgb,
+    line: Rgb,
+    text: Rgb,
+    muted: Rgb,
+    /// The tier number on its coloured chip.
+    chip_text: Rgb,
+    /// The other player's part of the head-to-head bar.
+    other_bar: Rgb,
+}
+
+impl Colors {
+    /// Truss's Kusha theme, as Truss Stats draws its cards (the tests check it against
+    /// `from_theme`).
+    #[cfg(test)]
+    pub const KUSHA: Colors = Colors {
+        bg: [0x13, 0x19, 0x24],
+        tint: [0x17, 0x25, 0x39],
+        accent: [0x3b, 0x8e, 0xf0],
+        raised: [0x1a, 0x20, 0x2b],
+        line: [0x2a, 0x30, 0x3b],
+        text: [0xe2, 0xe9, 0xf4],
+        muted: [0x93, 0x9a, 0xa6],
+        chip_text: [0x13, 0x19, 0x24],
+        other_bar: [0x4a, 0x52, 0x62],
+    };
+
+    /// The colours of a Truss theme, mixed the way the app mixes them (so Kusha comes out as
+    /// `KUSHA`), with a custom theme's own panel and secondary-text colours where it sets them.
+    pub fn from_theme(t: &iced::Theme) -> Colors {
+        use crate::style;
+        let rgb = |c: iced::Color| -> Rgb {
+            let [r, g, b, _] = c.into_rgba8();
+            [r, g, b]
+        };
+        let mix = |a: iced::Color, b: iced::Color, f: f32| iced::Color::from_rgb(a.r + (b.r - a.r) * f, a.g + (b.g - a.g) * f, a.b + (b.b - a.b) * f);
+        let (bg, fg, accent) = (style::bg(t), style::fg(t), style::accent(t));
+        Colors {
+            bg: rgb(bg),
+            tint: rgb(mix(bg, accent, 0.1)),
+            accent: rgb(accent),
+            raised: rgb(style::raised(t)),
+            line: rgb(style::hairline(t)),
+            text: rgb(fg),
+            // A touch lighter than the app's (so small text reads on a picture), unless the theme
+            // sets its own.
+            muted: rgb(style::own_detail(t, style::Detail::Muted).unwrap_or_else(|| mix(bg, fg, 0.62))),
+            chip_text: rgb(bg),
+            other_bar: rgb(mix(bg, fg, 0.27)),
+        }
+    }
+}
 const TIERS: [Rgb; 7] = [
     [0x85, 0x8b, 0x96],
     [0x5c, 0xc8, 0x9c],
@@ -40,6 +90,7 @@ enum Align {
 
 struct Card {
     pix: Pixmap,
+    k: Colors,
 }
 
 fn paint(c: Rgb) -> Paint<'static> {
@@ -111,12 +162,12 @@ impl Card {
 
     /// The player's picture in a rounded square, or the first letter of their name.
     fn face(&mut self, l: &Loaded, x: f32, y: f32, side: f32, r: f32, fill: Rgb) {
-        self.rounded(x, y, side, side, r, fill, Some(LINE));
+        self.rounded(x, y, side, side, r, fill, Some(self.k.line));
         match &l.picture_rgba {
             Some((w, h, px)) => self.picture((*w, *h, px), x, y, side, r),
             None => {
                 let first = l.name.chars().next().map_or("?".to_string(), |ch| ch.to_uppercase().to_string());
-                self.text(&first, x + side / 2.0, y + side * 0.7, side * 0.55, true, ACCENT, side - 8.0, Align::Center);
+                self.text(&first, x + side / 2.0, y + side * 0.7, side * 0.55, true, self.k.accent, side - 8.0, Align::Center);
             }
         }
     }
@@ -124,7 +175,7 @@ impl Card {
     /// A tier's number on a square in its colour.
     fn chip(&mut self, tier: f64, x: f32, y: f32, side: f32, r: f32) {
         self.rounded(x, y, side, side, r, TIERS[(tier as usize).min(6)], None);
-        self.text(&format!("{tier:.0}"), x + side / 2.0, y + side * 0.72, side * 0.6, true, CHIP_TEXT, side - 4.0, Align::Center);
+        self.text(&format!("{tier:.0}"), x + side / 2.0, y + side * 0.72, side * 0.6, true, self.k.chip_text, side - 4.0, Align::Center);
     }
 
     /// Text with its baseline at `y`, cut short with "…" to fit `max` wide. How wide it came out.
@@ -177,68 +228,68 @@ impl Card {
 }
 
 /// Draws a player's card: RGBA pixels, `(width, height, data)`.
-pub fn draw(l: &Loaded, other_fc: bool) -> Option<(u32, u32, Vec<u8>)> {
+pub fn draw(l: &Loaded, other_fc: bool, k: Colors) -> Option<(u32, u32, Vec<u8>)> {
     use super::view::{instrument, num, thousands, word};
     let s = &l.stats;
-    let mut c = Card { pix: Pixmap::new((W * SCALE) as u32, (H * SCALE) as u32)? };
+    let mut c = Card { pix: Pixmap::new((W * SCALE) as u32, (H * SCALE) as u32)?, k };
     let count = |v: Option<f64>| v.map_or("–".to_string(), thousands);
-    c.rect(0.0, 0.0, W, H, BG);
-    c.rect(0.0, 0.0, W, 196.0, TINT);
-    c.rect(0.0, 0.0, 8.0, 196.0, ACCENT);
+    c.rect(0.0, 0.0, W, H, k.bg);
+    c.rect(0.0, 0.0, W, 196.0, k.tint);
+    c.rect(0.0, 0.0, 8.0, 196.0, k.accent);
 
-    c.face(l, 44.0, 34.0, 128.0, 22.0, RAISED);
-    c.text(&l.name, 198.0, 92.0, 52.0, true, TEXT, 640.0, Align::Left);
+    c.face(l, 44.0, 34.0, 128.0, 22.0, k.raised);
+    c.text(&l.name, 198.0, 92.0, 52.0, true, k.text, 640.0, Align::Left);
     let main = s.pointer("/player/instruments/0/instrument").and_then(Value::as_str).map(|i| format!("{} player", instrument(i)));
     let since = chrono::NaiveDate::parse_from_str(word(s, "/player/since"), "%Y-%m-%d").ok().map(|d| d.format("member since %B %Y").to_string());
     let about = [main, since].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
-    c.text(&about, 198.0, 132.0, 22.0, false, MUTED, 640.0, Align::Left);
+    c.text(&about, 198.0, 132.0, 22.0, false, k.muted, 640.0, Align::Left);
     if let Some(r) = num(s, "/player/ranks/totalScore") {
-        c.text("SCORE RANK", 1156.0, 70.0, 17.0, true, MUTED, 280.0, Align::Right);
-        c.text(&format!("#{}", thousands(r)), 1156.0, 130.0, 58.0, true, ACCENT, 280.0, Align::Right);
+        c.text("SCORE RANK", 1156.0, 70.0, 17.0, true, k.muted, 280.0, Align::Right);
+        c.text(&format!("#{}", thousands(r)), 1156.0, 130.0, 58.0, true, k.accent, 280.0, Align::Right);
     }
 
     for (i, (n, label)) in super::view::card_numbers(s).iter().enumerate() {
         let w = 265.0;
         let (x, y) = (44.0 + (i % 4) as f32 * (w + 17.3), 216.0 + (i / 4) as f32 * 104.0);
-        c.rounded(x, y, w, 90.0, 10.0, RAISED, Some(LINE));
-        c.text(n, x + 18.0, y + 47.0, 34.0, true, TEXT, w - 36.0, Align::Left);
-        c.text(label, x + 18.0, y + 74.0, 17.0, false, MUTED, w - 36.0, Align::Left);
+        c.rounded(x, y, w, 90.0, 10.0, k.raised, Some(k.line));
+        c.text(n, x + 18.0, y + 47.0, 34.0, true, k.text, w - 36.0, Align::Left);
+        c.text(label, x + 18.0, y + 74.0, 17.0, false, k.muted, w - 36.0, Align::Left);
     }
 
     // Hardest FC and top artists.
     let (half, y) = (547.0, 428.0);
-    c.rounded(44.0, y, half, 142.0, 10.0, RAISED, Some(LINE));
+    c.rounded(44.0, y, half, 142.0, 10.0, k.raised, Some(k.line));
     let (fc, title) = super::view::hardest_fc(s, other_fc);
-    c.text(title, 62.0, y + 32.0, 16.0, true, MUTED, half - 40.0, Align::Left);
+    c.text(title, 62.0, y + 32.0, 16.0, true, k.muted, half - 40.0, Align::Left);
     match fc {
         Some(f) => {
             c.chip(num(f, "/tier").unwrap_or(0.0), 62.0, y + 52.0, 64.0, 10.0);
-            c.text(song_name(f), 144.0, y + 80.0, 25.0, true, TEXT, half - 120.0, Align::Left);
+            c.text(song_name(f), 144.0, y + 80.0, 25.0, true, k.text, half - 120.0, Align::Left);
             let mut about = fc_about(f);
             about.insert(1.min(about.len()), instrument(word(f, "/instrument")).to_string());
-            c.text(&about.join("  ·  "), 144.0, y + 110.0, 18.0, false, MUTED, half - 120.0, Align::Left);
+            c.text(&about.join("  ·  "), 144.0, y + 110.0, 18.0, false, k.muted, half - 120.0, Align::Left);
         }
         None => {
-            c.text("No FC on a rated chart yet", 62.0, y + 84.0, 22.0, false, MUTED, half - 40.0, Align::Left);
+            c.text("No FC on a rated chart yet", 62.0, y + 84.0, 22.0, false, k.muted, half - 40.0, Align::Left);
         }
     }
     let ax = 44.0 + half + 18.0;
-    c.rounded(ax, y, half, 142.0, 10.0, RAISED, Some(LINE));
-    c.text("TOP ARTISTS", ax + 18.0, y + 32.0, 16.0, true, MUTED, 300.0, Align::Left);
+    c.rounded(ax, y, half, 142.0, 10.0, k.raised, Some(k.line));
+    c.text("TOP ARTISTS", ax + 18.0, y + 32.0, 16.0, true, k.muted, 300.0, Align::Left);
     let artists = s.pointer("/player/topArtists").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     for (i, a) in artists.iter().take(3).enumerate() {
         let ay = y + 64.0 + i as f32 * 30.0;
-        c.text(word(a, "/artist"), ax + 18.0, ay, 21.0, i == 0, TEXT, half - 160.0, Align::Left);
-        c.text(&format!("{} plays", count(num(a, "/plays"))), ax + half - 18.0, ay, 18.0, false, MUTED, 120.0, Align::Right);
+        c.text(word(a, "/artist"), ax + 18.0, ay, 21.0, i == 0, k.text, half - 160.0, Align::Left);
+        c.text(&format!("{} plays", count(num(a, "/plays"))), ax + half - 18.0, ay, 18.0, false, k.muted, 120.0, Align::Right);
     }
     if artists.is_empty() {
-        c.text("None yet", ax + 18.0, y + 84.0, 22.0, false, MUTED, 300.0, Align::Left);
+        c.text("None yet", ax + 18.0, y + 84.0, 22.0, false, k.muted, 300.0, Align::Left);
     }
 
-    c.text("Truss", 44.0, 606.0, 17.0, true, TEXT, 200.0, Align::Left);
+    c.text("Truss", 44.0, 606.0, 17.0, true, k.text, 200.0, Align::Left);
     let date = word(s, "/fetchedAt").get(..10).unwrap_or("");
     let foot = format!("average accuracy is the best run per chart  ·  ratings by Fretwork  ·  {date}");
-    c.text(&foot, 1156.0, 606.0, 16.0, false, MUTED, 900.0, Align::Right);
+    c.text(&foot, 1156.0, 606.0, 16.0, false, k.muted, 900.0, Align::Right);
 
     Some(c.finish())
 }
@@ -255,8 +306,6 @@ const PAD: f32 = 22.0;
 const ROW: f32 = 36.0;
 /// How many FCs are listed under the hardest one.
 const NEXT: usize = 3;
-/// The other player's share of the head-to-head bar.
-const OTHER_BAR: Rgb = [0x4a, 0x52, 0x62];
 
 /// A song's name, or a stand-in for one the leaderboards hide.
 fn song_name(f: &Value) -> &str {
@@ -281,21 +330,22 @@ fn fc_about(f: &Value) -> Vec<String> {
 /// One player's half of the comparison card, its top left at `x`, `y`. `wins`: accuracy, FCs
 /// and FC rate, where this player is ahead.
 fn versus_half(c: &mut Card, l: &Loaded, other_fc: bool, x: f32, y: f32, wins: [bool; 3]) {
+    let k = c.k;
     use super::view::{hours, num, pct, pct1, thousands, word};
     let s = &l.stats;
     let inner = HALF_W - 2.0 * PAD;
     let right = x + HALF_W - PAD;
-    c.rounded(x, y, HALF_W, HALF_H, 12.0, RAISED, Some(LINE));
+    c.rounded(x, y, HALF_W, HALF_H, 12.0, k.raised, Some(k.line));
 
     // Picture or first letter, name, rank.
     let (px, py) = (x + PAD, y + PAD);
-    c.face(l, px, py, 76.0, 14.0, BG);
+    c.face(l, px, py, 76.0, 14.0, k.bg);
     let tx = px + 76.0 + 18.0;
-    c.text(&l.name, tx, py + 40.0, 34.0, true, TEXT, right - tx, Align::Left);
+    c.text(&l.name, tx, py + 40.0, 34.0, true, k.text, right - tx, Align::Left);
     let rank = num(s, "/player/ranks/totalScore").map(|r| format!("#{} score rank", thousands(r)));
     let since = chrono::NaiveDate::parse_from_str(word(s, "/player/since"), "%Y-%m-%d").ok().map(|d| d.format("since %B %Y").to_string());
     let about = [rank, since].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
-    c.text(&about, tx, py + 68.0, 17.0, false, MUTED, right - tx, Align::Left);
+    c.text(&about, tx, py + 68.0, 17.0, false, k.muted, right - tx, Align::Left);
 
     // Four numbers; where this player is ahead, in the accent colour.
     let count = |v: Option<f64>| v.map_or("–".to_string(), thousands);
@@ -309,28 +359,28 @@ fn versus_half(c: &mut Card, l: &Loaded, other_fc: bool, x: f32, y: f32, wins: [
     let ty = y + 116.0;
     for (i, (n, label, won)) in tiles.iter().enumerate() {
         let tx = x + PAD + i as f32 * (tw + 10.0);
-        c.rounded(tx, ty, tw, 72.0, 9.0, BG, None);
-        c.text(n, tx + 12.0, ty + 36.0, 24.0, true, if *won { ACCENT } else { TEXT }, tw - 24.0, Align::Left);
-        c.text(label, tx + 12.0, ty + 59.0, 14.0, false, MUTED, tw - 24.0, Align::Left);
+        c.rounded(tx, ty, tw, 72.0, 9.0, k.bg, None);
+        c.text(n, tx + 12.0, ty + 36.0, 24.0, true, if *won { k.accent } else { k.text }, tw - 24.0, Align::Left);
+        c.text(label, tx + 12.0, ty + 59.0, 14.0, false, k.muted, tw - 24.0, Align::Left);
     }
 
     // The hardest FC, as this player's box shows it.
     let fy = y + 204.0;
-    c.rounded(x + PAD, fy, inner, 96.0, 9.0, BG, None);
+    c.rounded(x + PAD, fy, inner, 96.0, 9.0, k.bg, None);
     let (fc, title) = super::view::hardest_fc(s, other_fc);
     let mx = x + PAD + 16.0 + 60.0 + 16.0;
     let room = right - 16.0 - mx;
     match fc {
         Some(f) => {
             c.chip(num(f, "/tier").unwrap_or(0.0), x + PAD + 16.0, fy + 18.0, 60.0, 10.0);
-            c.text(title, mx, fy + 28.0, 13.0, true, MUTED, room, Align::Left);
-            c.text(song_name(f), mx, fy + 56.0, 22.0, true, TEXT, room, Align::Left);
+            c.text(title, mx, fy + 28.0, 13.0, true, k.muted, room, Align::Left);
+            c.text(song_name(f), mx, fy + 56.0, 22.0, true, k.text, room, Align::Left);
             let mut about = fc_about(f);
             about.extend(num(f, "/harderThan").map(|h| format!("harder than {h:.0}%")));
-            c.text(&about.join("  ·  "), mx, fy + 80.0, 15.0, false, MUTED, room, Align::Left);
+            c.text(&about.join("  ·  "), mx, fy + 80.0, 15.0, false, k.muted, room, Align::Left);
         }
         None => {
-            c.text("No FC on a rated chart yet", x + PAD + 16.0, fy + 56.0, 20.0, false, MUTED, inner - 32.0, Align::Left);
+            c.text("No FC on a rated chart yet", x + PAD + 16.0, fy + 56.0, 20.0, false, k.muted, inner - 32.0, Align::Left);
         }
     }
 
@@ -343,46 +393,46 @@ fn versus_half(c: &mut Card, l: &Loaded, other_fc: bool, x: f32, y: f32, wins: [
     }
     // The list ends PAD above the half's bottom, as far as its content is from its other edges.
     let top = y + HALF_H - PAD - NEXT as f32 * ROW;
-    c.text("NEXT HARDEST", x + PAD, top - 12.0, 13.0, true, MUTED, inner, Align::Left);
+    c.text("NEXT HARDEST", x + PAD, top - 12.0, 13.0, true, k.muted, inner, Align::Left);
     for (i, f) in next.iter().enumerate() {
         let ry = top + i as f32 * ROW;
         if i > 0 {
-            c.rect(x + PAD, ry, inner, 1.0, LINE);
+            c.rect(x + PAD, ry, inner, 1.0, k.line);
         }
         // Chip and text centred in the row.
         c.chip(num(f, "/tier").unwrap_or(0.0), x + PAD, ry + 6.0, 24.0, 5.0);
         let pct_w = 56.0;
         if let Some(h) = num(f, "/harderThan") {
-            c.text(&format!("{h:.0}%"), right, ry + 24.0, 15.0, false, MUTED, pct_w, Align::Right);
+            c.text(&format!("{h:.0}%"), right, ry + 24.0, 15.0, false, k.muted, pct_w, Align::Right);
         }
         let nx = x + PAD + 24.0 + 12.0;
         let end = right - pct_w - 8.0;
-        let w = c.text(song_name(f), nx, ry + 24.0, 17.0, true, TEXT, end - nx, Align::Left);
+        let w = c.text(song_name(f), nx, ry + 24.0, 17.0, true, k.text, end - nx, Align::Left);
         let mut rest = word(f, "/artist").to_string();
         if let Some(sp) = num(f, "/speed").filter(|s| *s != 100.0) {
             rest = format!("{rest}  ·  {sp:.0}%");
         }
         let ax = nx + w + 8.0;
         if !rest.is_empty() && end - ax > 40.0 {
-            c.text(&format!("·  {rest}"), ax, ry + 24.0, 15.0, false, MUTED, end - ax, Align::Left);
+            c.text(&format!("·  {rest}"), ax, ry + 24.0, 15.0, false, k.muted, end - ax, Align::Left);
         }
     }
 }
 
 /// A shared chart a player is furthest ahead on, in a few words.
-fn lead(who: &str, s: &super::versus::Shared, mine: (f64, bool), theirs: (f64, bool)) -> String {
+fn lead(s: &super::versus::Shared, mine: (f64, bool), theirs: (f64, bool)) -> String {
     if mine.1 && !theirs.1 {
-        format!("{who} FC'd {}", s.name)
+        format!("FC'd {}", s.name)
     } else {
-        format!("{who} +{:.1}% on {}", mine.0 - theirs.0, s.name)
+        format!("+{:.1}% on {}", mine.0 - theirs.0, s.name)
     }
 }
 
 /// Draws two players side by side, and how they do on the charts both played.
-pub fn draw_versus(a: &Loaded, b: &Loaded, other_fc: [bool; 2]) -> Option<(u32, u32, Vec<u8>)> {
+pub fn draw_versus(a: &Loaded, b: &Loaded, other_fc: [bool; 2], k: Colors) -> Option<(u32, u32, Vec<u8>)> {
     use super::view::{num, thousands, word};
-    let mut c = Card { pix: Pixmap::new((W * SCALE) as u32, (H * SCALE) as u32)? };
-    c.rect(0.0, 0.0, W, H, BG);
+    let mut c = Card { pix: Pixmap::new((W * SCALE) as u32, (H * SCALE) as u32)?, k };
+    c.rect(0.0, 0.0, W, H, k.bg);
 
     // Higher is better on each; a tie marks neither.
     let ahead = |path: &str| match (num(&a.stats, path), num(&b.stats, path)) {
@@ -396,47 +446,55 @@ pub fn draw_versus(a: &Loaded, b: &Loaded, other_fc: [bool; 2]) -> Option<(u32, 
     // Head to head.
     let v = super::versus::compare(&a.runs, &b.runs, 1);
     let sy = MARGIN + HALF_H + GAP;
-    c.rounded(MARGIN, sy, W - 2.0 * MARGIN, H - MARGIN - sy, 12.0, RAISED, Some(LINE));
+    c.rounded(MARGIN, sy, W - 2.0 * MARGIN, H - MARGIN - sy, 12.0, k.raised, Some(k.line));
     let (lx, base) = (MARGIN + PAD, sy + 66.0);
-    c.text("HEAD TO HEAD", lx, sy + 30.0, 13.0, true, MUTED, 200.0, Align::Left);
+    c.text("HEAD TO HEAD", lx, sy + 30.0, 13.0, true, k.muted, 200.0, Align::Left);
     let (aw, bw) = (v.a_wins, v.b_wins);
-    let colour = |me: usize, them: usize| if me > them { ACCENT } else { TEXT };
+    let colour = |me: usize, them: usize| if me > them { k.accent } else { k.text };
     let w1 = c.text(&thousands(aw as f64), lx, base, 30.0, true, colour(aw, bw), 120.0, Align::Left);
-    let w2 = c.text("–", lx + w1 + 10.0, base, 30.0, true, MUTED, 40.0, Align::Left);
+    let w2 = c.text("–", lx + w1 + 10.0, base, 30.0, true, k.muted, 40.0, Align::Left);
     c.text(&thousands(bw as f64), lx + w1 + w2 + 20.0, base, 30.0, true, colour(bw, aw), 120.0, Align::Left);
 
+    // Middle: how many charts they share (and ties, only when there are any: they're rare),
+    // the bar, then each player's biggest lead on its own line so neither is cut short.
     let (bx, bar_w) = (MARGIN + 220.0, 660.0);
+    let shared = if v.shared == 0 {
+        "No charts played by both at the same speed".to_string()
+    } else {
+        let mut s = format!("{} shared chart{}", thousands(v.shared as f64), if v.shared == 1 { "" } else { "s" });
+        if v.ties > 0 {
+            s.push_str(&format!("  ·  {} tied", thousands(v.ties as f64)));
+        }
+        s
+    };
+    c.text(&shared, bx, sy + 24.0, 13.0, false, k.muted, bar_w, Align::Left);
+    let bar_y = sy + 32.0;
     let played = aw + bw + v.ties;
-    c.rounded(bx, sy + 24.0, bar_w, 12.0, 6.0, OTHER_BAR, None);
+    c.rounded(bx, bar_y, bar_w, 10.0, 5.0, k.other_bar, None);
     if played > 0 {
         let wa = bar_w * aw as f32 / played as f32;
         let wt = bar_w * v.ties as f32 / played as f32;
-        c.rect(bx + wa, sy + 24.0, wt, 12.0, MUTED);
+        c.rect(bx + wa, bar_y, wt, 10.0, k.muted);
         if wa > 0.0 {
             // Rounded on the left only: the rounded end is covered with a square one.
-            c.rounded(bx, sy + 24.0, wa, 12.0, 6.0, ACCENT, None);
-            let sq = 6.0f32.min(wa / 2.0);
-            c.rect(bx + wa - sq, sy + 24.0, sq, 12.0, ACCENT);
+            c.rounded(bx, bar_y, wa, 10.0, 5.0, k.accent, None);
+            let sq = 5.0f32.min(wa / 2.0);
+            c.rect(bx + wa - sq, bar_y, sq, 10.0, k.accent);
         }
     }
-    let mut about = if v.shared == 0 {
-        vec!["No charts played by both at the same speed".to_string()]
-    } else {
-        vec![format!("{} shared chart{}", thousands(v.shared as f64), if v.shared == 1 { "" } else { "s" }), format!("{} tied", thousands(v.ties as f64))]
-    };
-    let leads: Vec<String> = [v.a_leads.first().map(|s| lead(&a.name, s, s.a, s.b)), v.b_leads.first().map(|s| lead(&b.name, s, s.b, s.a))]
-        .into_iter()
-        .flatten()
-        .collect();
-    if !leads.is_empty() {
-        about.push(format!("biggest lead: {}", leads.join(", ")));
+    let leads = [(&a.name, v.a_leads.first().map(|s| lead(s, s.a, s.b))), (&b.name, v.b_leads.first().map(|s| lead(s, s.b, s.a)))];
+    let mut ly = sy + 58.0;
+    for (who, what) in leads {
+        let Some(what) = what else { continue };
+        let nw = c.text(who, bx, ly, 14.0, true, k.text, bar_w / 2.0, Align::Left);
+        c.text(&format!("'s biggest lead:  {what}"), bx + nw, ly, 14.0, false, k.muted, bar_w - nw, Align::Left);
+        ly += 19.0;
     }
-    c.text(&about.join("  ·  "), bx, base, 15.0, false, MUTED, bar_w, Align::Left);
 
     let date = word(&a.stats, "/fetchedAt").get(..10).unwrap_or("");
     let rx = W - MARGIN - PAD;
-    c.text("Tiers by Fretwork", rx, sy + 36.0, 15.0, false, MUTED, 220.0, Align::Right);
-    c.text(&format!("Truss  ·  {date}"), rx, base, 15.0, false, MUTED, 220.0, Align::Right);
+    c.text("Tiers by Fretwork", rx, sy + 36.0, 15.0, false, k.muted, 220.0, Align::Right);
+    c.text(&format!("Truss  ·  {date}"), rx, base, 15.0, false, k.muted, 220.0, Align::Right);
 
     Some(c.finish())
 }
@@ -447,13 +505,13 @@ fn write_png((w, h, px): (u32, u32, Vec<u8>), path: &std::path::Path) -> Result<
 }
 
 /// Saves a player's card as a PNG.
-pub fn save(l: &Loaded, other_fc: bool, path: &std::path::Path) -> Result<(), String> {
-    write_png(draw(l, other_fc).ok_or("Couldn't draw the card.")?, path)
+pub fn save(l: &Loaded, other_fc: bool, k: Colors, path: &std::path::Path) -> Result<(), String> {
+    write_png(draw(l, other_fc, k).ok_or("Couldn't draw the card.")?, path)
 }
 
 /// Saves two players' comparison card as a PNG.
-pub fn save_versus(a: &Loaded, b: &Loaded, other_fc: [bool; 2], path: &std::path::Path) -> Result<(), String> {
-    write_png(draw_versus(a, b, other_fc).ok_or("Couldn't draw the card.")?, path)
+pub fn save_versus(a: &Loaded, b: &Loaded, other_fc: [bool; 2], k: Colors, path: &std::path::Path) -> Result<(), String> {
+    write_png(draw_versus(a, b, other_fc, k).ok_or("Couldn't draw the card.")?, path)
 }
 
 #[cfg(test)]
@@ -476,7 +534,7 @@ mod tests {
         let px: Vec<u8> = (0..300u32 * 200).flat_map(|i| [(i % 300) as u8, (i / 300) as u8, 200, 255]).collect();
         let l = Loaded { name: p.profile.username.clone(), stats, picture: None, picture_rgba: Some((300, 200, px)), runs: Default::default() };
         let out = std::path::Path::new(&file).with_extension("png");
-        save(&l, false, &out).unwrap();
+        save(&l, false, Colors::KUSHA, &out).unwrap();
         println!("SAVED {}", out.display());
     }
 
@@ -491,8 +549,32 @@ mod tests {
             Loaded { name: super::super::ratings::strip_tags(&p.profile.username), stats, picture: None, picture_rgba: None, runs }
         };
         let (a, b) = files.split_once(';').unwrap();
-        let out = std::path::Path::new(a).with_extension("versus.png");
-        save_versus(&load(a), &load(b), [false, false], &out).unwrap();
-        println!("SAVED {}", out.display());
+        // Once in Kusha, as Truss Stats draws it, and once in Scallop to see another theme.
+        for (ext, k) in [("versus.png", Colors::KUSHA), ("versus-scallop.png", Colors::from_theme(&crate::themes::scallop_theme()))] {
+            let out = std::path::Path::new(a).with_extension(ext);
+            save_versus(&load(a), &load(b), [false, false], k, &out).unwrap();
+            println!("SAVED {}", out.display());
+        }
+    }
+
+    /// Kusha, worked out from the theme as a saved card is, gives the card's own Kusha colours
+    /// to within a few levels (not visible), so Truss Stats' cards and Truss's match.
+    #[test]
+    fn kusha_from_its_theme() {
+        let from = Colors::from_theme(&crate::themes::kusha_theme());
+        let k = Colors::KUSHA;
+        for (name, x, y) in [
+            ("bg", from.bg, k.bg),
+            ("tint", from.tint, k.tint),
+            ("accent", from.accent, k.accent),
+            ("raised", from.raised, k.raised),
+            ("line", from.line, k.line),
+            ("text", from.text, k.text),
+            ("muted", from.muted, k.muted),
+            ("other_bar", from.other_bar, k.other_bar),
+        ] {
+            let off = x.iter().zip(y).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+            assert!(off <= 6, "{name}: {x:?} vs {y:?}");
+        }
     }
 }
