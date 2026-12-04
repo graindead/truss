@@ -53,6 +53,8 @@ pub enum Msg {
     Close,
     /// Practice: go to a section, loop the one playing, play slower.
     Section(SectionChoice),
+    /// Opens or closes the section list.
+    ToggleSections,
     ToggleLoop,
     Speed(SpeedChoice),
 }
@@ -70,28 +72,6 @@ impl PartialEq for SectionChoice {
     }
 }
 
-/// Longest section name shown in the closed list before it's cut short (the list can't keep
-/// to one line itself, and a long name would wrap or run under its arrow).
-const SECTION_LABEL_CHARS: usize = 20;
-
-/// A name cut to `max` characters with an ellipsis, at a word break when there's one near.
-fn shorten(name: &str, max: usize) -> String {
-    if name.chars().count() <= max {
-        return name.to_string();
-    }
-    let cut: String = name.chars().take(max - 1).collect();
-    let cut = match cut.rfind(' ') {
-        Some(at) if at >= max / 2 => &cut[..at],
-        _ => &cut[..],
-    };
-    format!("{}…", cut.trim_end())
-}
-
-impl std::fmt::Display for SectionChoice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.label)
-    }
-}
 
 /// A playback speed, in percent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +109,8 @@ pub struct Panel {
     load_handle: iced::task::Handle,
     /// The section being looped: (start, end) in chart ms.
     looping: Option<(f64, f64)>,
+    /// The section list is open (it shows over the bottom of the highway).
+    sections_open: bool,
 }
 
 impl Drop for Panel {
@@ -172,6 +154,7 @@ impl Panel {
             pref_difficulty,
             load_handle,
             looping: None,
+            sections_open: false,
         };
         (panel, Task::batch([load_task, tex]))
     }
@@ -324,7 +307,9 @@ impl Panel {
             Msg::Key(_) => {}
             Msg::ToggleExpand => self.expanded = !self.expanded,
             Msg::Close => return (Task::none(), true),
+            Msg::ToggleSections => self.sections_open = !self.sections_open,
             Msg::Section(c) => {
+                self.sections_open = false;
                 let spans = self.sections();
                 if let (Some(&(start, end)), Some(p)) = (spans.get(c.i), self.player()) {
                     p.seek((start - SECTION_LEAD_MS).max(0.0));
@@ -382,21 +367,63 @@ impl Panel {
         spans.iter().rposition(|&(start, _)| start <= pos).or((!spans.is_empty()).then_some(0))
     }
 
+    /// Each section with its name as the chart gives it (colour tags and all), or "Section N".
+    fn section_choices(&self) -> Vec<SectionChoice> {
+        let Some(loaded) = self.loaded.as_ref() else { return Vec::new() };
+        let names = &loaded.parsed.section_names;
+        (0..self.sections().len())
+            .map(|i| SectionChoice { i, label: names.get(i).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| format!("Section {}", i + 1)) })
+            .collect()
+    }
+
+    /// The open section list: every name in its colours, the current one marked, scrolling
+    /// when there are more than fit. Drawn over the bottom of the highway.
+    fn section_list(&self, max_height: f32) -> Element<'_, Msg> {
+        let current = self.current_section();
+        let items = self.section_choices().into_iter().map(|c| {
+            let here = current == Some(c.i);
+            button(crate::rich::view_wrapped(&c.label, 12, iced::Font::DEFAULT, None))
+                .width(Length::Fill)
+                .padding([5, 10])
+                .style(crate::style::quiet_button(here))
+                .on_press(Msg::Section(c))
+                .into()
+        });
+        let list = iced::widget::scrollable(column(items).spacing(1).padding(iced::Padding { right: 10.0, ..Default::default() }));
+        container(container(list).max_height(max_height).padding(4).style(crate::style::panel_solid))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_bottom(Length::Fill)
+            .padding(8)
+            .into()
+    }
+
     /// The practice row: sections, loop, and speed.
     fn practice_row(&self) -> Option<Element<'_, Msg>> {
         let player = self.player()?;
-        let loaded = self.loaded.as_ref()?;
-        let names = &loaded.parsed.section_names;
-        let choices: Vec<SectionChoice> = (0..self.sections().len())
-            .map(|i| SectionChoice { i, label: names.get(i).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| format!("Section {}", i + 1)) })
-            .collect();
-        // In the closed list, a long name cut short; open, every name in full.
-        let current = self.current_section().and_then(|i| choices.get(i)).map(|c| SectionChoice { i: c.i, label: shorten(&c.label, SECTION_LABEL_CHARS) });
+        let choices = self.section_choices();
         let speed = SpeedChoice((player.speed() * 100.0).round() as u32);
         let speeds: Vec<SpeedChoice> = SPEEDS.iter().map(|&s| SpeedChoice(s)).collect();
         let mut r = row![].spacing(6).align_y(Alignment::Center);
         if !choices.is_empty() {
-            r = r.push(pick_list(choices, current, Msg::Section).placeholder("Sections").text_size(12).padding([4, 8]).width(Length::Fill));
+            // Section names can carry Clone Hero colour tags, which a plain dropdown would show as
+            // text; this one draws them (`rich`), cut off at its edge rather than wrapping.
+            let current = self.current_section().and_then(|i| choices.get(i));
+            let label: Element<'_, Msg> = match current {
+                Some(c) => crate::rich::view(&c.label, 12, iced::Font::DEFAULT, None),
+                None => text("Sections").size(12).style(crate::style::muted_text).into(),
+            };
+            r = r.push(
+                button(
+                    row![container(label).width(Length::Fill).clip(true), text(if self.sections_open { "▴" } else { "▾" }).size(11)]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                )
+                .padding([4, 8])
+                .width(Length::Fill)
+                .style(crate::style::quiet_button(self.sections_open))
+                .on_press(Msg::ToggleSections),
+            );
             let looping = self.looping.is_some();
             r = r.push(
                 button(text(if looping { "Looping" } else { "Loop" }).size(12))
@@ -443,9 +470,14 @@ impl Panel {
                 ..Default::default()
             }
         };
+        // The open section list sits on top; an empty layer stands in when it's closed, so the
+        // stack keeps its shape and the highway's state isn't reset.
+        let list: Element<'_, Msg> =
+            if self.sections_open { self.section_list(stage_height - 16.0) } else { iced::widget::space().width(0).height(0).into() };
         let stage = iced::widget::stack![
             container(stage).width(Length::Fill).height(Length::Fill).style(outline(Color::BLACK)),
             container(iced::widget::space()).width(Length::Fill).height(Length::Fill).style(outline(Color::TRANSPARENT)),
+            list,
         ]
         .width(Length::Fill)
         .height(stage_height);
