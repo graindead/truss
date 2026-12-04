@@ -429,7 +429,7 @@ impl Page {
             }
             Msg::Profile(m) => (self.profile.update(m).map(Msg::Profile), Out::None),
             Msg::Players(m) => {
-                let (t, page) = self.players.update(m, cx.account);
+                let (t, page) = self.players.update(m, cx.account, cx.theme);
                 (t.map(Msg::Players), page.map_or(Out::None, |p| Out::Open(p.into())))
             }
             Msg::Themes(m) => {

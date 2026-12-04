@@ -223,7 +223,8 @@ impl PlayersTool {
     }
 
     /// Returns a web page to open, if one was asked for.
-    pub fn update(&mut self, m: Msg, me: Option<u64>) -> (Task<Msg>, Option<String>) {
+    /// `theme` is the one in use: a card saved as a picture is drawn in its colours.
+    pub fn update(&mut self, m: Msg, me: Option<u64>, theme: &iced::Theme) -> (Task<Msg>, Option<String>) {
         let task = match m {
             Msg::Query(side, t) => {
                 let s = self.search(side);
@@ -331,14 +332,16 @@ impl PlayersTool {
                     Some((o, _)) => ("Save comparison card", format!("{} vs {}.png", safe(&l.name), safe(&o.name))),
                     None => ("Save player card", format!("{} - player card.png", safe(&l.name))),
                 };
+                // Worked out here, from the theme in use, before the save runs on its own.
+                let colors = card_png::Colors::from_theme(theme);
                 Task::perform(
                     async move {
                         let file = rfd::AsyncFileDialog::new().set_title(title).set_file_name(name).add_filter("PNG image", &["png"]).save_file().await?;
                         let path = file.path().to_path_buf();
                         let p = path.clone();
                         let draw = move || match versus {
-                            Some((o, ofc)) => card_png::save_versus(&l, &o, [fc, ofc], &p),
-                            None => card_png::save(&l, fc, &p),
+                            Some((o, ofc)) => card_png::save_versus(&l, &o, [fc, ofc], colors, &p),
+                            None => card_png::save(&l, fc, colors, &p),
                         };
                         Some(tokio::task::spawn_blocking(draw).await.map_err(|e| e.to_string()).and_then(|r| r).map(|_| path))
                     },
@@ -364,11 +367,11 @@ mod tests {
     use super::*;
 
     fn found(t: &mut PlayersTool, side: Side, name: &str, users: &[(u64, &str)]) {
-        let _ = t.update(Msg::Query(side, name.into()), None);
-        let _ = t.update(Msg::Find(side), None);
+        let _ = t.update(Msg::Query(side, name.into()), None, &crate::themes::kusha_theme());
+        let _ = t.update(Msg::Find(side), None, &crate::themes::kusha_theme());
         let n = t.search(side).number;
         let users = users.iter().map(|(i, u)| (*i, u.to_string())).collect();
-        let _ = t.update(Msg::Found(side, n, Ok(users)), None);
+        let _ = t.update(Msg::Found(side, n, Ok(users)), None, &crate::themes::kusha_theme());
     }
 
     #[test]
@@ -381,22 +384,22 @@ mod tests {
         found(&mut t, Side::Other, "some", &[(1, "SomeOne"), (2, "Someone Else")]);
         assert!(t.other.is_none() && t.find_other.picks.len() == 2);
         // Never compared with themselves.
-        let _ = t.update(Msg::Pick(Side::Other, 1), None);
+        let _ = t.update(Msg::Pick(Side::Other, 1), None, &crate::themes::kusha_theme());
         assert!(t.other.is_none() && t.find_other.note.is_some());
-        let _ = t.update(Msg::Pick(Side::Other, 2), None);
+        let _ = t.update(Msg::Pick(Side::Other, 2), None, &crate::themes::kusha_theme());
         assert_eq!(t.other.as_ref().map(|s| s.id), Some(2));
         // An older search's answer is dropped.
-        let _ = t.update(Msg::Found(Side::Main, 0, Ok(vec![(9, "x".into())])), None);
+        let _ = t.update(Msg::Found(Side::Main, 0, Ok(vec![(9, "x".into())])), None, &crate::themes::kusha_theme());
         assert!(t.find.picks.is_empty());
     }
 
     #[test]
     fn comparing_with_me() {
         let mut t = PlayersTool::default();
-        let _ = t.update(Msg::Pick(Side::Main, 5), Some(1));
-        let _ = t.update(Msg::WithMe, Some(1));
+        let _ = t.update(Msg::Pick(Side::Main, 5), Some(1), &crate::themes::kusha_theme());
+        let _ = t.update(Msg::WithMe, Some(1), &crate::themes::kusha_theme());
         assert_eq!((t.main.as_ref().map(|s| s.id), t.other.as_ref().map(|s| s.id)), (Some(1), Some(5)));
-        let _ = t.update(Msg::StopCompare, Some(1));
+        let _ = t.update(Msg::StopCompare, Some(1), &crate::themes::kusha_theme());
         assert!(t.other.is_none());
     }
 
@@ -405,10 +408,10 @@ mod tests {
         let slot = |id| Some(Slot { id, state: State::Loading(0, 0), _load: None, other_fc: false });
         let mut t = PlayersTool { main: slot(1), other: slot(5), ..Default::default() };
         let flags = |t: &PlayersTool| [&t.main, &t.other].map(|s| s.as_ref().is_some_and(|s| s.other_fc));
-        let _ = t.update(Msg::SwitchFc(Side::Other), Some(1));
+        let _ = t.update(Msg::SwitchFc(Side::Other), Some(1), &crate::themes::kusha_theme());
         assert_eq!(flags(&t), [false, true]);
-        let _ = t.update(Msg::SwitchFc(Side::Main), Some(1));
-        let _ = t.update(Msg::SwitchFc(Side::Other), Some(1));
+        let _ = t.update(Msg::SwitchFc(Side::Main), Some(1), &crate::themes::kusha_theme());
+        let _ = t.update(Msg::SwitchFc(Side::Other), Some(1), &crate::themes::kusha_theme());
         assert_eq!(flags(&t), [true, false]);
     }
 }

@@ -94,14 +94,17 @@ pub fn set_details(theme: &str, set: Vec<(Detail, Color)>) {
     }
 }
 
+/// The colour theme `t` gives a detail itself, if it isn't on Auto.
+pub fn own_detail(t: &Theme, d: Detail) -> Option<Color> {
+    let g = DETAILS.read().ok()?;
+    let (_, c) = g.1.iter().find(|(k, _)| *k == d)?;
+    (g.0 == t.to_string()).then_some(*c)
+}
+
 /// A detail's colour in theme `t`: the theme's own if it sets one, else Auto.
 pub fn detail(t: &Theme, d: Detail) -> Color {
-    if let Ok(g) = DETAILS.read()
-        && !g.1.is_empty()
-        && let Some((_, c)) = g.1.iter().find(|(k, _)| *k == d)
-        && g.0 == t.to_string()
-    {
-        return *c;
+    if let Some(c) = own_detail(t, d) {
+        return c;
     }
     match d {
         // Mixed from the theme's worked-out background and text, as before.
