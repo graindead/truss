@@ -3,6 +3,11 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.39
+
+- **Preview:** section names show in their Clone Hero colours in the section list, instead of
+  as raw `<color>` tags. Pick a section from the list that opens over the highway.
+
 ## v0.1.38
 
 - **Theme editor:** a new Details section lets a custom theme recolour the ✓ on charts you have,
