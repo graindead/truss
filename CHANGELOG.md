@@ -3,6 +3,15 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.40
+
+- **Player Stats:** refreshing a player you've looked up before is much faster: only their newest
+  scores are fetched, and the rest come from what Truss already has. A player's first look-up
+  is quicker too (shorter pauses between pages, still within the server's limits).
+- **Saved cards:** player and comparison cards are drawn in your theme's colours. On the
+  comparison card, "tied" only shows when there are ties, and each player's biggest lead gets
+  its own line so long song names fit.
+
 ## v0.1.39
 
 - **Preview:** section names show in their Clone Hero colours in the section list, instead of
