@@ -344,6 +344,10 @@ struct FstRescan {
     ended: Option<std::time::Instant>,
 }
 
+/// How long after a Delete button is armed its confirming click counts: a quicker one is the
+/// rest of a double-click, not a decision.
+const CONFIRM_GAP: std::time::Duration = std::time::Duration::from_millis(750);
+
 /// How long Browse's button says "Rescanned ✓" before it's "Rescan" again.
 const RESCANNED_SHOWN: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -455,6 +459,9 @@ struct App {
     lib_confirm_delete: Option<PathBuf>,
     /// Counts Delete buttons armed, so the 5-second disarm only undoes the latest one.
     delete_armed: u64,
+    /// When the latest one was armed: a confirming click sooner than `CONFIRM_GAP` after (the
+    /// rest of a double-click) is ignored.
+    armed_at: Option<std::time::Instant>,
     /// Every chart in the library folders (Library page and tools).
     catalog: Vec<Arc<library::LocalChart>>,
     /// Goes up each time the catalog is replaced (so pages know to work it out again).
@@ -981,6 +988,7 @@ impl App {
             lib_graph_inst: None,
             lib_confirm_delete: None,
             delete_armed: 0,
+            armed_at: None,
             catalog: Vec::new(),
             catalog_rev: 0,
             lyrics_map: HashMap::new(),
@@ -1138,6 +1146,12 @@ impl App {
             iced::time::every(std::time::Duration::from_secs(NEW_CHARTS_SECS)).map(|_| Message::CheckNewCharts),
             if matches!(self.screen, Screen::Library | Screen::Browse) && self.settings.fst_connect {
                 iced::time::every(std::time::Duration::from_secs(2)).map(|_| Message::FstCheck)
+            } else {
+                Subscription::none()
+            },
+            // While Library's Delete warning shows: its button wakes after a moment, and it times out.
+            if self.library_page.confirming() {
+                iced::time::every(std::time::Duration::from_millis(250)).map(|_| Message::LibraryPage(library_ui::Msg::Tick))
             } else {
                 Subscription::none()
             },
@@ -2417,6 +2431,9 @@ impl App {
                     self.confirm_delete = Some(chart.md5.clone());
                     return self.disarm_later();
                 }
+                if self.too_soon() {
+                    return Task::none();
+                }
                 self.confirm_delete = None;
                 let paths = self.library_paths(&chart);
                 let key = chart.library_key();
@@ -2702,6 +2719,9 @@ impl App {
                 if !self.fst_confirm_remove {
                     self.fst_confirm_remove = true;
                     return self.disarm_later();
+                }
+                if self.too_soon() {
+                    return Task::none();
                 }
                 self.fst_confirm_remove = false;
                 self.fst_installing = true;
@@ -3011,6 +3031,9 @@ impl App {
                 if self.lib_confirm_delete.as_ref() != Some(&path) {
                     self.lib_confirm_delete = Some(path);
                     return self.disarm_later();
+                }
+                if self.too_soon() {
+                    return Task::none();
                 }
                 self.lib_confirm_delete = None;
                 // Its files can't be moved while the preview is playing them.
@@ -4618,9 +4641,15 @@ impl App {
         }
     }
 
+    /// Whether a confirming click came too soon after arming to be a real second click.
+    fn too_soon(&self) -> bool {
+        self.armed_at.is_some_and(|t| t.elapsed() < CONFIRM_GAP)
+    }
+
     /// After a Delete button is armed: back to "Delete" in five seconds unless it's confirmed.
     fn disarm_later(&mut self) -> Task<Message> {
         self.delete_armed += 1;
+        self.armed_at = Some(std::time::Instant::now());
         let n = self.delete_armed;
         Task::perform(tokio::time::sleep(std::time::Duration::from_secs(5)), move |_| Message::DisarmDelete(n))
     }

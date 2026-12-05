@@ -87,6 +87,10 @@ pub struct LocalChart {
     /// scan reuses the chart without opening the folder.
     #[serde(default)]
     pub folder_stamp: u64,
+    /// The guitar difficulty the charter gave it in song.ini (`diff_guitar`, the dots in Clone
+    /// Hero: 0–6, sometimes higher), if any.
+    #[serde(default)]
+    pub diff_guitar: Option<u8>,
 }
 
 impl LocalChart {
@@ -349,7 +353,8 @@ fn now_secs() -> u64 {
 }
 /// Bumped when the way charts are read changes, so the next scan reads them all again.
 /// 2: a line like `[song] =` no longer starts a new section of song.ini.
-const CACHE_VERSION: u32 = 3;
+/// 4: charts keep the charter's guitar difficulty (read again once).
+const CACHE_VERSION: u32 = 4;
 
 /// A kept chart's stamp when an older version read it: matches no file, so it's read again.
 const STALE_STAMP: u64 = u64::MAX;
@@ -679,6 +684,7 @@ fn make_chart(path: PathBuf, pairs: &[(String, String)], a: Assets, modified: u6
         has_drums: has("diff_drums"),
         has_keys: has("diff_keys"),
         has_vocals: has("diff_vocals"),
+        diff_guitar: get("diff_guitar").trim().parse::<f64>().ok().filter(|d| *d >= 0.0).map(|d| d.min(255.0) as u8),
         folder_stamp: 0,
         modified,
         added,
@@ -935,6 +941,22 @@ mod tests {
         let ini = "[song]\r\n[song] = \r\nname = <color=#2e84c9>Summer</color>\r\nartist = Oakwood\r\ncharter = Whip\r\n";
         let c = make_chart(PathBuf::from("x"), &parse_ini(ini), assets_from_names(["notes.chart"].into_iter()), 0, 0);
         assert_eq!(c.key, "oakwood|summer|whip");
+    }
+
+    #[test]
+    fn keeps_the_charters_guitar_difficulty() {
+        let chart = |ini: &str| make_chart(PathBuf::from("x"), &parse_ini(ini), assets_from_names(["notes.chart"].into_iter()), 0, 0);
+        assert_eq!(chart("[song]
+name = A
+diff_guitar = 5
+").diff_guitar, Some(5));
+        assert_eq!(chart("[song]
+name = A
+diff_guitar = -1
+").diff_guitar, None, "-1 means none given");
+        assert_eq!(chart("[song]
+name = A
+").diff_guitar, None);
     }
 
     /// Times loading a saved library cache (TRUSS_TEST_CACHE = path to library.json).

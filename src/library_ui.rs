@@ -75,10 +75,26 @@ pub enum SortBy {
     Charter,
     Newest,
     Oldest,
+    /// By Fretwork tier (guitar, Expert), hardest first; unrated charts last.
+    Hardest,
+    Easiest,
+    /// By the guitar difficulty the charter gave it (song.ini), hardest first; none given last.
+    ListedHardest,
+    ListedEasiest,
 }
 
 impl SortBy {
-    const ALL: [SortBy; 5] = [SortBy::Artist, SortBy::Song, SortBy::Charter, SortBy::Newest, SortBy::Oldest];
+    const ALL: [SortBy; 9] = [
+        SortBy::Artist,
+        SortBy::Song,
+        SortBy::Charter,
+        SortBy::Newest,
+        SortBy::Oldest,
+        SortBy::Hardest,
+        SortBy::Easiest,
+        SortBy::ListedHardest,
+        SortBy::ListedEasiest,
+    ];
 
     /// How it's saved in the settings.
     fn key(self) -> &'static str {
@@ -88,6 +104,10 @@ impl SortBy {
             SortBy::Charter => "charter",
             SortBy::Newest => "newest",
             SortBy::Oldest => "oldest",
+            SortBy::Hardest => "hardest",
+            SortBy::Easiest => "easiest",
+            SortBy::ListedHardest => "listed-hardest",
+            SortBy::ListedEasiest => "listed-easiest",
         }
     }
 }
@@ -100,9 +120,17 @@ impl std::fmt::Display for SortBy {
             SortBy::Charter => "Charter A–Z",
             SortBy::Newest => "Recently added",
             SortBy::Oldest => "Oldest added",
+            SortBy::Hardest => "Hardest first (Fretwork)",
+            SortBy::Easiest => "Easiest first (Fretwork)",
+            SortBy::ListedHardest => "Hardest first (charter's difficulty)",
+            SortBy::ListedEasiest => "Easiest first (charter's difficulty)",
         })
     }
 }
+
+/// How long after Delete the warning's own button starts working, and how long it stays.
+const CONFIRM_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+const CONFIRM_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A chart's date added, as shown in the list.
 pub(crate) fn added_date(secs: u64) -> String {
@@ -124,7 +152,13 @@ pub enum Msg {
     Expand(usize),
     SelectAllShown,
     ClearSelection,
+    /// Asks to delete the selected charts (shows the warning; deletes nothing).
     Delete,
+    /// The warning's own button: the selected charts go to the Recycle Bin.
+    ConfirmDelete,
+    CancelDelete,
+    /// Four times a second while the warning shows (enables its button, and times it out).
+    Tick,
     Rescan,
     Open(PathBuf),
     Scrolled(scrollable::Viewport),
@@ -199,7 +233,10 @@ pub struct Page {
     selected: BTreeSet<PathBuf>,
     /// The chart whose details are open below its row.
     open: Option<PathBuf>,
-    confirm_delete: bool,
+    /// When Delete was pressed for the selected charts: the warning below the bar is showing,
+    /// and its own button deletes them (not before `CONFIRM_AFTER`; it goes away after
+    /// `CONFIRM_FOR`).
+    confirm_delete: Option<std::time::Instant>,
     confirm_videos: bool,
     list: VList,
     /// Indices into the catalog that pass the filters, in display order.
@@ -347,6 +384,21 @@ impl Page {
             Some(SortBy::Charter) => {
                 shown.sort_by_cached_key(|&i| (cat[i].charter.to_lowercase(), cat[i].artist.to_lowercase()))
             }
+            // By difficulty: Fretwork's tier, or the one the charter gave. Charts without one
+            // (not rated yet, none given, no guitar part) last. The catalog is artist-sorted and
+            // the sort is stable, so each level stays A–Z.
+            Some(s @ (SortBy::Hardest | SortBy::Easiest | SortBy::ListedHardest | SortBy::ListedEasiest)) => {
+                let level = |i: usize| match s {
+                    SortBy::Hardest | SortBy::Easiest => self.tiers.get(i).copied().flatten(),
+                    _ => cat[i].diff_guitar.map(u32::from),
+                };
+                let hardest = matches!(s, SortBy::Hardest | SortBy::ListedHardest);
+                shown.sort_by_key(|&i| match level(i) {
+                    Some(t) if hardest => (0, std::cmp::Reverse(t)),
+                    Some(t) => (0, std::cmp::Reverse(u32::MAX - t)),
+                    None => (1, std::cmp::Reverse(0)),
+                });
+            }
             // Duplicates sit next to each other.
             _ if self.filter == Some(Filter::Duplicates) => shown.sort_by_cached_key(|&i| cat[i].key.clone()),
             // Copies of a chart sit together.
@@ -361,9 +413,14 @@ impl Page {
         self.list.reset();
     }
 
+    /// Delete's warning is showing (the app ticks it four times a second).
+    pub fn confirming(&self) -> bool {
+        self.confirm_delete.is_some()
+    }
+
     pub fn update(&mut self, msg: Msg, cx: &Ctx) -> Out {
-        if !matches!(msg, Msg::Delete | Msg::Scrolled(_)) {
-            self.confirm_delete = false;
+        if !matches!(msg, Msg::Delete | Msg::ConfirmDelete | Msg::Tick | Msg::Scrolled(_)) {
+            self.confirm_delete = None;
         }
         if !matches!(msg, Msg::RemoveVideos | Msg::Scrolled(_)) {
             self.confirm_videos = false;
@@ -422,13 +479,24 @@ impl Page {
                 return Out::Expanded(Some(c.clone()));
             }
             Msg::ClearSelection => self.selected.clear(),
+            // Deleting what's selected takes two different buttons in two places, the second
+            // only after a moment, so no run of quick clicks (after Select all, say) can do it.
             Msg::Delete => {
-                if !self.confirm_delete {
-                    self.confirm_delete = true;
-                } else {
-                    self.confirm_delete = false;
+                if !self.selected.is_empty() {
+                    self.confirm_delete = Some(std::time::Instant::now());
+                }
+            }
+            Msg::ConfirmDelete => {
+                if self.confirm_delete.is_some_and(|t| t.elapsed() >= CONFIRM_AFTER) && !self.selected.is_empty() {
+                    self.confirm_delete = None;
                     let paths: Vec<PathBuf> = std::mem::take(&mut self.selected).into_iter().collect();
                     return Out::Delete(paths);
+                }
+            }
+            Msg::CancelDelete => self.confirm_delete = None,
+            Msg::Tick => {
+                if self.confirm_delete.is_some_and(|t| t.elapsed() >= CONFIRM_FOR) {
+                    self.confirm_delete = None;
                 }
             }
             Msg::Rescan => return Out::Rescan,
@@ -570,16 +638,12 @@ impl Page {
         ]
         .spacing(10)
         .align_y(Alignment::Center);
+        // Clear takes Select all's place; Delete is at the far end of the bar (below), never where
+        // Select all was a click ago.
         if !self.selected.is_empty() {
             let n = self.selected.len();
             bar = bar
-                .push(text(format!("{n} selected")).size(13).wrapping(text::Wrapping::None))
-                .push(
-                    button(text(if self.confirm_delete { format!("Confirm: delete {n}") } else { format!("Delete {n}") }).size(13).wrapping(text::Wrapping::None))
-                        .padding([6, 12])
-                        .style(move |t: &Theme, s| if self.confirm_delete { button::danger(t, s) } else { button::secondary(t, s) })
-                        .on_press(Msg::Delete),
-                )
+                .push(text(format!("{} selected", crate::thousands(n))).size(13).wrapping(text::Wrapping::None))
                 .push(button(text("Clear").size(13).wrapping(text::Wrapping::None)).padding([6, 12]).style(crate::style::secondary).on_press(Msg::ClearSelection));
         } else {
             bar = bar.push(
@@ -633,13 +697,49 @@ impl Page {
         if let Some((label, _)) = &cx.fst_rescan {
             bar = bar.push(text(label.clone()).size(12).wrapping(text::Wrapping::None));
         }
+        if !self.selected.is_empty() {
+            let n = crate::thousands(self.selected.len());
+            bar = bar.push(space().width(24)).push(
+                button(text(format!("Delete {n}…")).size(13).wrapping(text::Wrapping::None))
+                    .padding([6, 12])
+                    .style(crate::style::secondary)
+                    .on_press_maybe(self.confirm_delete.is_none().then_some(Msg::Delete)),
+            );
+        }
         let bar = bar.wrap().vertical_spacing(8);
+        // Delete's warning, on its own line: its button works only after a moment.
+        let warning: Option<Element<'_, Msg>> = self.confirm_delete.map(|t| {
+            let n = self.selected.len();
+            let ready = t.elapsed() >= CONFIRM_AFTER;
+            let what = if n == 1 { "1 chart".to_string() } else { format!("{} charts", crate::thousands(n)) };
+            container(
+                row![
+                    text(format!("Move {what} to the Recycle Bin? They'll be gone from Clone Hero until you restore them."))
+                        .size(13)
+                        .width(Length::Fill),
+                    button(text(if ready { format!("Delete {what}") } else { "Wait…".to_string() }).size(13).wrapping(text::Wrapping::None))
+                        .padding([6, 12])
+                        .style(button::danger)
+                        .on_press_maybe(ready.then_some(Msg::ConfirmDelete)),
+                    button(text("Cancel").size(13)).padding([6, 12]).style(crate::style::secondary).on_press(Msg::CancelDelete),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .style(|t: &Theme| container::Style {
+                background: Some(iced::Color { a: 0.12, ..t.extended_palette().danger.base.color }.into()),
+                border: iced::Border { color: t.extended_palette().danger.base.color, width: 1.0, radius: 8.0.into() },
+                ..Default::default()
+            })
+            .into()
+        });
         // What the last clean-up did, on its own line.
         let top: Element<'_, Msg> = match cx.notice.filter(|_| !cx.scanning) {
-            Some(n) => column![tiles, bar, text(n.to_string()).size(12).style(|t: &Theme| text::Style { color: Some(crate::style::muted(t)) })]
+            Some(n) => column![tiles, bar].push(warning).push(text(n.to_string()).size(12).style(|t: &Theme| text::Style { color: Some(crate::style::muted(t)) }))
                 .spacing(10)
                 .into(),
-            None => column![tiles, bar].spacing(10).into(),
+            None => column![tiles, bar].push(warning).spacing(10).into(),
         };
 
         // Header and rows share these widths, so every column lines up with its heading.
@@ -888,5 +988,26 @@ mod tests {
 
         assert!(matches!(p.update(Msg::SortPicked(SortBy::Artist), &cx), Out::Sorted(k) if k.is_empty()));
         assert_eq!(names(&p), ["One", "Two", "Three"]);
+
+        // Select all, then quick clicks on Delete and even on the warning's button: nothing is
+        // deleted. Only the warning's button, after its wait, deletes; Cancel and other clicks don't.
+        let deletes = |o: Out| matches!(o, Out::Delete(_));
+        assert!(!deletes(p.update(Msg::SelectAllShown, &cx)));
+        assert!(!deletes(p.update(Msg::Delete, &cx)));
+        assert!(!deletes(p.update(Msg::Delete, &cx)));
+        assert!(!deletes(p.update(Msg::ConfirmDelete, &cx)), "too soon after Delete");
+        assert!(p.confirming());
+        assert!(!deletes(p.update(Msg::CancelDelete, &cx)));
+        assert!(!p.confirming() && p.selected.len() == 3, "Cancel deletes nothing and keeps the selection");
+        p.update(Msg::Delete, &cx);
+        p.confirm_delete = Some(std::time::Instant::now() - CONFIRM_AFTER);
+        assert!(matches!(p.update(Msg::ConfirmDelete, &cx), Out::Delete(v) if v.len() == 3));
+        assert!(p.selected.is_empty() && !p.confirming());
+        // The warning goes away by itself.
+        p.update(Msg::SelectAllShown, &cx);
+        p.update(Msg::Delete, &cx);
+        p.confirm_delete = Some(std::time::Instant::now() - CONFIRM_FOR);
+        p.update(Msg::Tick, &cx);
+        assert!(!p.confirming());
     }
 }
