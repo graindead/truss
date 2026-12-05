@@ -32,7 +32,7 @@ pub struct Release {
     pub version: String,
     pub page_url: String,
     exe_url: String,
-    sha_url: String,
+    sha: Checksum,
     pub size: u64,
 }
 
@@ -52,6 +52,28 @@ struct GhAsset {
     name: String,
     browser_download_url: String,
     size: u64,
+    /// "sha256:<hex>", which GitHub works out for every file it holds (releases since mid-2025).
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+/// Where a release file's SHA-256 comes from.
+#[derive(Debug, Clone)]
+pub enum Checksum {
+    /// GitHub's own, from the release listing.
+    Known(String),
+    /// A `<file>.sha256` uploaded beside it (older releases).
+    File(String),
+}
+
+impl Checksum {
+    /// The SHA-256 as lowercase hex (reading the `.sha256` file if that's where it is).
+    pub async fn get(&self) -> Result<String, String> {
+        match self {
+            Checksum::Known(h) => Ok(h.clone()),
+            Checksum::File(url) => checksum(url).await,
+        }
+    }
 }
 
 /// "v1.2.3" / "1.2.3" -> (1, 2, 3). Anything after a '-' or '+' is ignored.
@@ -78,18 +100,18 @@ async fn check_against(current: &str) -> Result<Option<Release>, String> {
     if !is_newer(&l.version, current) {
         return Ok(None);
     }
-    Ok(Some(Release { version: l.version, page_url: l.page_url, exe_url: l.file_url, sha_url: l.sha_url, size: l.size }))
+    Ok(Some(Release { version: l.version, page_url: l.page_url, exe_url: l.file_url, sha: l.sha, size: l.size }))
 }
 
-/// A GitHub repository's latest published release: its version and one of its files, with that
-/// file's `.sha256` beside it (as Truss's and FST's releases have).
+/// A GitHub repository's latest published release: its version and one of its files, with where
+/// that file's SHA-256 comes from.
 #[derive(Debug, Clone)]
 pub struct Latest {
     /// Without a leading "v".
     pub version: String,
     pub page_url: String,
     pub file_url: String,
-    pub sha_url: String,
+    pub sha: Checksum,
     pub size: u64,
 }
 
@@ -113,14 +135,21 @@ pub async fn latest(repo: &str, file: &str) -> Result<Option<Latest>, String> {
         return Ok(None);
     }
     let asset = |n: &str| rel.assets.iter().find(|a| a.name.eq_ignore_ascii_case(n));
-    let (Some(f), Some(sha)) = (asset(file), asset(&format!("{file}.sha256"))) else {
+    let Some(f) = asset(file) else {
         return Err(format!("Release {} has no {file} yet (it may still be building).", rel.tag_name));
+    };
+    // GitHub's own checksum, else the .sha256 uploaded beside it; with neither it isn't trusted.
+    let known = f.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase).filter(|h| is_sha256(h));
+    let sha = match (known, asset(&format!("{file}.sha256"))) {
+        (Some(h), _) => Checksum::Known(h),
+        (None, Some(s)) => Checksum::File(s.browser_download_url.clone()),
+        (None, None) => return Err(format!("Release {} has no checksum for {file}, so it can't be checked.", rel.tag_name)),
     };
     Ok(Some(Latest {
         version: rel.tag_name.trim_start_matches(['v', 'V']).to_string(),
         page_url: rel.html_url.clone(),
         file_url: f.browser_download_url.clone(),
-        sha_url: sha.browser_download_url.clone(),
+        sha,
         size: f.size,
     }))
 }
@@ -134,10 +163,14 @@ pub async fn checksum(sha_url: &str) -> Result<String, String> {
         .await
         .map_err(|e| e.to_string())?;
     let want = want.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-    if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_sha256(&want) {
         return Err("The release's checksum file is malformed.".into());
     }
     Ok(want)
+}
+
+fn is_sha256(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Downloads `url` (at most `max` bytes) and checks it against `sha256`.
@@ -188,7 +221,7 @@ async fn install_inner(rel: &Release, tx: &mut Sender<InstallEvent>) -> Result<(
     // Next to the exe, so the swap is a rename on the same drive.
     let new = exe.with_extension("exe.new");
 
-    let want = checksum(&rel.sha_url).await?;
+    let want = rel.sha.get().await?;
 
     let resp = crate::api::send_ok(HTTP.get(&rel.exe_url).timeout(Duration::from_secs(30 * 60)))
         .await
