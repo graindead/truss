@@ -235,7 +235,7 @@ pub struct Latest {
 
 pub async fn latest() -> Result<Latest, String> {
     let release = crate::updater::latest(REPO, DLL).await?.ok_or("FST has no releases yet")?;
-    let sha256 = crate::updater::checksum(&release.sha_url).await?;
+    let sha256 = release.sha.get().await?;
     Ok(Latest { release, sha256 })
 }
 
@@ -278,6 +278,20 @@ pub async fn install(ch: PathBuf, latest: Latest) -> Result<String, String> {
     }
     let _ = std::fs::remove_file(&old);
     Ok(format!("{} FST v{}. It starts with Clone Hero.", if had { "Updated to" } else { "Installed" }, latest.release.version))
+}
+
+/// Removes FST from Clone Hero's folder `ch`: its dll (only if it is FST's), and its log and
+/// status files, to the Recycle Bin.
+pub async fn remove(ch: PathBuf) -> Result<String, String> {
+    if !matches!(installed(&ch), Installed::Fst { .. }) {
+        return Err("FST isn't installed there.".into());
+    }
+    if running_in(&ch) {
+        return Err("Close Clone Hero first (it holds FST's file while it runs).".into());
+    }
+    let files: Vec<PathBuf> = [DLL, "FST.log", "FST.status"].iter().map(|f| ch.join(f)).filter(|p| p.is_file()).collect();
+    crate::library::recycle(files).await.map_err(|e| format!("Couldn't remove FST: {e}"))?;
+    Ok("Removed FST (its files are in the Recycle Bin).".into())
 }
 
 #[cfg(test)]
@@ -347,6 +361,9 @@ mod live_install {
         // Installing again over itself works too (an update).
         println!("{}", rt.block_on(install(dir.clone(), latest)).unwrap());
         assert!(!dir.join("winhttp.dll.old").exists() && !dir.join("winhttp.dll.new").exists());
+        // And removing it (to the Recycle Bin).
+        println!("{}", rt.block_on(remove(dir.clone())).unwrap());
+        assert_eq!(installed(&dir), Installed::None);
     }
 }
 

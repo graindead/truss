@@ -496,6 +496,8 @@ struct App {
     /// Installing or updating FST, and how the last try went.
     fst_installing: bool,
     fst_install_result: Option<Result<String, String>>,
+    /// Remove FST was clicked once: the next click removes it.
+    fst_confirm_remove: bool,
     /// A download in the current batch worked (for "Rescan Clone Hero after downloads").
     batch_added: bool,
     /// Loose charts found to be in a pack too, waiting for the user to decide.
@@ -699,6 +701,8 @@ enum Message {
     FstLatest(Result<fst::Latest, String>),
     /// Settings > Directories: install or update FST in Clone Hero's folder.
     InstallFst,
+    /// Settings > Directories: remove FST (once to arm, again to remove).
+    RemoveFst,
     FstInstalled(Result<String, String>),
     OpenPreview(usize),
     Preview(preview_panel::Msg),
@@ -999,6 +1003,7 @@ impl App {
             fst_installed: None,
             fst_installing: false,
             fst_install_result: None,
+            fst_confirm_remove: false,
             batch_added: false,
             merge_offer: None,
             pack_dup_check: Vec::new(),
@@ -2692,6 +2697,17 @@ impl App {
                 self.fst_install_result = None;
                 Task::perform(fst::install(ch, latest), Message::FstInstalled)
             }
+            Message::RemoveFst => {
+                let Some(ch) = ch_sprites::find_install() else { return Task::none() };
+                if !self.fst_confirm_remove {
+                    self.fst_confirm_remove = true;
+                    return self.disarm_later();
+                }
+                self.fst_confirm_remove = false;
+                self.fst_installing = true;
+                self.fst_install_result = None;
+                Task::perform(fst::remove(ch), Message::FstInstalled)
+            }
             Message::FstInstalled(r) => {
                 self.fst_installing = false;
                 self.fst_install_result = Some(r);
@@ -2985,6 +3001,7 @@ impl App {
                 if n == self.delete_armed {
                     self.confirm_delete = None;
                     self.lib_confirm_delete = None;
+                    self.fst_confirm_remove = false;
                 }
                 Task::none()
             }
@@ -4197,6 +4214,16 @@ impl App {
         if let (Some(label), Some(_)) = (action, &latest) {
             let label = if self.fst_installing { "Installing…" } else { label };
             r = r.push(button(text(label).size(12)).padding([4, 10]).style(button::primary).on_press_maybe((!self.fst_installing).then_some(Message::InstallFst)));
+        }
+        if matches!(have, fst::Installed::Fst { .. }) {
+            // Like Delete: a second click confirms (back to "Remove" after 5 seconds).
+            let armed = self.fst_confirm_remove;
+            r = r.push(
+                button(text(if armed { "Confirm" } else { "Remove" }).size(12))
+                    .padding([4, 10])
+                    .style(move |t: &Theme, s| if armed { button::danger(t, s) } else { button::secondary(t, s) })
+                    .on_press_maybe((!self.fst_installing).then_some(Message::RemoveFst)),
+            );
         }
         r = r.push(button(text("Releases ↗").size(12)).padding([4, 10]).style(crate::style::subtle).on_press(Message::OpenUrl(fst::RELEASES.into())));
         r.into()
