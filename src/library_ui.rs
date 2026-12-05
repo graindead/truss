@@ -525,7 +525,7 @@ impl Page {
                 ],
             ),
             group(
-                "YOUR PLAY",
+                "YOUR SCORES",
                 vec![
                     pill("played", played(self.played), Filter::Played),
                     pill("full combos", played(self.full_combos), Filter::FullCombo),
@@ -620,7 +620,7 @@ impl Page {
                 .style(move |t: &Theme, s| if self.confirm_videos { button::danger(t, s) } else { button::secondary(t, s) })
                 .on_press_maybe((idle && videos > 0).then_some(Msg::RemoveVideos)),
             );
-        bar = bar.push(button(text("Rescan").size(13).wrapping(text::Wrapping::None)).padding([6, 12]).on_press(Msg::Rescan));
+        bar = bar.push(button(text("Refresh").size(13).wrapping(text::Wrapping::None)).padding([6, 12]).on_press(Msg::Rescan));
         if cx.fst {
             let busy = cx.fst_rescan.as_ref().is_some_and(|(_, busy)| *busy);
             bar = bar.push(

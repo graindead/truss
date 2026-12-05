@@ -162,6 +162,9 @@ pub struct AdvancedForm {
     fw_kicks: usize,
     fw_2x: (String, String),
     pub error: Option<String>,
+    /// Your level (a Fretwork tier, guitar), once Truss knows it from your scores and library;
+    /// the "my level" pill sets the tier range to it.
+    pub my_level: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +186,8 @@ pub enum Msg {
     FwKicks(Choice),
     /// Double-kick tier: (is it the max, text)
     Fw2x(bool, String),
+    /// The "my level" pill: the tier range set to your level (again: cleared).
+    MyLevel,
     Reset,
     Search,
     Close,
@@ -216,20 +221,26 @@ impl AdvancedForm {
                     Some(false) => None,
                 }
             }
-            Msg::Reset => *self = Self::default(),
+            Msg::MyLevel => {
+                if let Some(l) = self.my_level {
+                    self.set_level((!self.at_level(l)).then_some(l));
+                }
+            }
+            // Your level is still known after clearing the form.
+            Msg::Reset => *self = Self { my_level: self.my_level, ..Self::default() },
             Msg::Search | Msg::Close => {}
         }
     }
 
-    /// Sets (or with none, clears) the Fretwork tier: your level, and a step up.
-    pub fn set_level(&mut self, level: Option<u32>) {
+    /// Sets (or with none, clears) the Fretwork tier: your level, and a step up, on guitar.
+    fn set_level(&mut self, level: Option<u32>) {
         self.fw_instrument = 0;
         self.fw_min = level.map(|l| l.to_string()).unwrap_or_default();
         self.fw_max = level.map(|l| (l + 1).to_string()).unwrap_or_default();
     }
 
     /// Whether the Fretwork tier is set to this level.
-    pub fn at_level(&self, level: u32) -> bool {
+    fn at_level(&self, level: u32) -> bool {
         self.fw_instrument == 0 && self.fw_min == level.to_string() && self.fw_max == (level + 1).to_string()
     }
 
@@ -470,6 +481,26 @@ impl AdvancedForm {
                     input("Min", &self.fw_min).on_input(Msg::FwMin).width(Length::Fill),
                     text("–").size(13),
                     input("Max", &self.fw_max).on_input(Msg::FwMax).width(Length::Fill),
+                    // Fills the range with your level; greyed out (and says why) until it's known.
+                    iced::widget::tooltip(
+                        crate::style::pill_state(
+                            None,
+                            "my level",
+                            self.my_level.filter(|l| self.at_level(*l)).map(|_| true),
+                            self.my_level.map(|_| Msg::MyLevel),
+                        ),
+                        container(
+                            text(match self.my_level {
+                                Some(l) => format!("Your level: tier {l}–{} on guitar, from your scores", l + 1),
+                                None => "Truss works out your level from your Clone Hero scores and the charts in your library: load a leaderboard in Clone Hero while signed in, and play an Expert guitar chart you have.".into(),
+                            })
+                            .size(12),
+                        )
+                        .padding([6, 10])
+                        .max_width(300)
+                        .style(crate::style::panel_solid),
+                        iced::widget::tooltip::Position::Bottom,
+                    ),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center)

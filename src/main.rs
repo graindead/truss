@@ -340,6 +340,18 @@ struct FstRescan {
     asked: std::time::Instant,
     since: std::time::SystemTime,
     status: Option<PathBuf>,
+    /// When it finished (Browse's button says "Rescanned ✓" for a moment after).
+    ended: Option<std::time::Instant>,
+}
+
+/// How long Browse's button says "Rescanned ✓" before it's "Rescan" again.
+const RESCANNED_SHOWN: std::time::Duration = std::time::Duration::from_secs(3);
+
+impl FstRescan {
+    /// Finished well within the last few seconds.
+    fn just_done(&self) -> bool {
+        matches!(self.state, fst::Rescan::Done(_)) && self.ended.is_some_and(|t| t.elapsed() < RESCANNED_SHOWN)
+    }
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -439,6 +451,10 @@ struct App {
     lib_details: Option<LibDetails>,
     /// The instrument picked for the Library details' difficulty graph.
     lib_graph_inst: Option<String>,
+    /// The open Library chart's Delete was clicked once (its path): the next click deletes it.
+    lib_confirm_delete: Option<PathBuf>,
+    /// Counts Delete buttons armed, so the 5-second disarm only undoes the latest one.
+    delete_armed: u64,
     /// Every chart in the library folders (Library page and tools).
     catalog: Vec<Arc<library::LocalChart>>,
     /// Goes up each time the catalog is replaced (so pages know to work it out again).
@@ -454,8 +470,6 @@ struct App {
     /// how far rating them is.
     library_tiers: Option<Arc<library_fretwork::Tiers>>,
     tiers_for: u64,
-    /// My level was pressed before your level was known: search once it is.
-    level_wanted: bool,
     /// The chart being read for "More like this" (its md5).
     like_reading: Option<String>,
     tiers_progress: Option<(usize, usize)>,
@@ -475,6 +489,13 @@ struct App {
     /// The last rescan asked of Clone Hero: where it is, when it was asked (for the timeout),
     /// the time FST's answer must be newer than, and where that answer is written.
     fst_rescan: Option<FstRescan>,
+    /// FST's latest release, once checked (Settings > Directories).
+    fst_latest: Option<Result<fst::Latest, String>>,
+    /// What's in Clone Hero's folder (read when Settings opens and after installing).
+    fst_installed: Option<fst::Installed>,
+    /// Installing or updating FST, and how the last try went.
+    fst_installing: bool,
+    fst_install_result: Option<Result<String, String>>,
     /// A download in the current batch worked (for "Rescan Clone Hero after downloads").
     batch_added: bool,
     /// Loose charts found to be in a pack too, waiting for the user to decide.
@@ -579,6 +600,10 @@ enum Message {
     LibraryDetails(PathBuf, Arc<Chart>, Option<image::Handle>),
     /// Preview the library chart whose details are open.
     OpenLocalPreview,
+    /// The open Library chart's Delete button (once to arm, again to send it to the Recycle Bin).
+    DeleteLibraryChart,
+    /// Five seconds after a Delete button was armed (which one): back to Delete if not confirmed.
+    DisarmDelete(u64),
     /// The instrument shown in the Library details' difficulty graph.
     LibraryGraphInstrument(String),
     #[cfg(feature = "rhythmverse")]
@@ -632,8 +657,6 @@ enum Message {
     ToggleAdvanced,
     /// Search again (and ask RhythmVerse for new uploads), for charts uploaded since.
     RefreshResults,
-    /// Browse: only charts at your level (again: all of them).
-    MyLevel,
     MoreLikeThis(Arc<Chart>),
     /// The chart "More like this" was pressed on was read.
     LikeRead(Arc<Chart>, Result<trackhash::Computed, String>),
@@ -666,10 +689,17 @@ enum Message {
     ToggleDownloadNotices(bool),
     ToggleRescanAfterDownloads(bool),
     ToggleFstConnect(bool),
-    /// Every couple of seconds on the Library page: is Clone Hero running with FST?
+    /// Every couple of seconds on the Browse and Library pages: is Clone Hero running with FST?
     FstCheck,
     /// Every quarter second while a rescan asked of Clone Hero is under way.
     FstPoll,
+    /// Browse's Rescan button (in My level's place while Clone Hero runs with FST).
+    RescanCloneHero,
+    /// FST's latest release on GitHub (checked when Settings opens).
+    FstLatest(Result<fst::Latest, String>),
+    /// Settings > Directories: install or update FST in Clone Hero's folder.
+    InstallFst,
+    FstInstalled(Result<String, String>),
     OpenPreview(usize),
     Preview(preview_panel::Msg),
     OpenPath(PathBuf),
@@ -945,6 +975,8 @@ impl App {
             scan_full: false,
             lib_details: None,
             lib_graph_inst: None,
+            lib_confirm_delete: None,
+            delete_armed: 0,
             catalog: Vec::new(),
             catalog_rev: 0,
             lyrics_map: HashMap::new(),
@@ -954,7 +986,6 @@ impl App {
             log_accounts: Vec::new(),
             library_tiers: None,
             tiers_for: 0,
-            level_wanted: false,
             like_reading: None,
             tiers_progress: None,
             scores_error: None,
@@ -964,6 +995,10 @@ impl App {
             library_busy: false,
             fst_detected: false,
             fst_rescan: None,
+            fst_latest: None,
+            fst_installed: None,
+            fst_installing: false,
+            fst_install_result: None,
             batch_added: false,
             merge_offer: None,
             pack_dup_check: Vec::new(),
@@ -1096,12 +1131,13 @@ impl App {
                 Subscription::none()
             },
             iced::time::every(std::time::Duration::from_secs(NEW_CHARTS_SECS)).map(|_| Message::CheckNewCharts),
-            if self.screen == Screen::Library && self.settings.fst_connect {
+            if matches!(self.screen, Screen::Library | Screen::Browse) && self.settings.fst_connect {
                 iced::time::every(std::time::Duration::from_secs(2)).map(|_| Message::FstCheck)
             } else {
                 Subscription::none()
             },
-            if self.fst_rescan.as_ref().is_some_and(|r| !r.state.finished()) {
+            // While a rescan runs, and for a moment after (so "Rescanned ✓" goes back to "Rescan").
+            if self.fst_rescan.as_ref().is_some_and(|r| !r.state.finished() || r.just_done()) {
                 iced::time::every(fst::POLL).map(|_| Message::FstPoll)
             } else {
                 Subscription::none()
@@ -1215,6 +1251,8 @@ impl App {
         let mut lp = std::mem::take(&mut self.library_page);
         lp.refresh(&self.library_ctx());
         self.library_page = lp;
+        // Advanced search's "my level" pill.
+        self.advanced.my_level = self.library_page.level();
     }
 
     /// Starts the (cached) check for which charts have lyrics, once.
@@ -1240,34 +1278,6 @@ impl App {
                 accounts
             }
         }
-    }
-
-    /// Browse is showing charts at your level.
-    fn at_my_level(&self) -> bool {
-        self.active_advanced.is_some() && self.fw_like().is_none() && self.library_page.level().is_some_and(|l| self.advanced.at_level(l))
-    }
-
-    /// Searches at your level if My level was pressed and it's known by now (or says why not).
-    fn try_level(&mut self) -> Task<Message> {
-        if !self.level_wanted || self.library_scanning || self.tiers_progress.is_some() {
-            return Task::none();
-        }
-        if self.library_tiers.is_none() && !self.catalog.is_empty() {
-            return self.rate_library();
-        }
-        if let Some(l) = self.library_page.level() {
-            self.level_wanted = false;
-            self.advanced.set_level(Some(l));
-            return self.run_advanced(true);
-        }
-        if self.my_scores.is_none() && self.scores_error.is_none() {
-            return Task::none();
-        }
-        self.level_wanted = false;
-        self.advanced_open = true;
-        let why = self.scores_error.clone().filter(|_| self.my_scores.is_none());
-        self.advanced.error = Some(why.unwrap_or_else(|| "Play an Expert guitar chart in your library and Truss can find your level".into()));
-        Task::none()
     }
 
     /// Shows charts like `c` in Browse.
@@ -1475,8 +1485,19 @@ impl App {
                 .style(button::primary)
                 .on_press(if previewing.is_some() { Message::Preview(preview_panel::Msg::Close) } else { Message::OpenLocalPreview }),
             button(text("Open folder").size(14)).padding([8, 16]).style(style::secondary).on_press(Message::OpenPath(open_path)),
+            {
+                // Like Browse's: a second click confirms, and it goes to the Recycle Bin.
+                let armed = self.lib_confirm_delete.as_ref() == Some(&d.path);
+                button(text(if armed { "Confirm" } else { "Delete" }).size(14))
+                    .padding([8, 16])
+                    .style(move |t: &Theme, s| if armed { button::danger(t, s) } else { button::secondary(t, s) })
+                    .on_press(Message::DeleteLibraryChart)
+            },
         ]
-        .spacing(8);
+        .spacing(8)
+        .wrap()
+        .vertical_spacing(8);
+        let delete_note = (self.lib_confirm_delete.as_ref() == Some(&d.path)).then(|| text("Click again to move it to the Recycle Bin.").size(11));
         let middle = scrollable(
             column![
                 column![
@@ -1495,7 +1516,7 @@ impl App {
                 // One instrument per line, so the Fretwork tier always has room.
                 self.difficulty_rows(c, 0.0),
                 chart_tags(c),
-                buttons,
+                column![buttons].push(delete_note).spacing(4),
                 d.chart.as_ref().and_then(|c| self.like_button(c)),
             ]
             .spacing(10)
@@ -2077,19 +2098,6 @@ impl App {
                 let sync = Task::none();
                 Task::batch([show, self.search(false), sync])
             }
-            Message::MyLevel => {
-                let show = if self.screen != Screen::Browse { self.update(Message::ShowScreen(Screen::Browse)) } else { Task::none() };
-                if self.at_my_level() {
-                    self.advanced.set_level(None);
-                    return Task::batch([show, self.run_advanced(true)]);
-                }
-                self.level_wanted = !self.level_wanted;
-                if !self.level_wanted {
-                    return show;
-                }
-                let scores = self.fetch_scores();
-                Task::batch([show, scores, self.try_level()])
-            }
             Message::MoreLikeThis(c) => {
                 if let Some(leaderboard::Hashes::Done(Ok(cp))) = self.hashes.get(&c.md5) {
                     let ratings = cp.ratings.clone();
@@ -2125,6 +2133,10 @@ impl App {
             Message::ToggleAdvanced => {
                 self.advanced_open = !self.advanced_open;
                 self.screen = Screen::Browse;
+                // Opening it works out your level (for its "my level" pill) if that isn't known yet.
+                if self.advanced_open && self.advanced.my_level.is_none() {
+                    return Task::batch([self.fetch_scores(), self.rate_library()]);
+                }
                 Task::none()
             }
             Message::Advanced(advanced::Msg::Close) => {
@@ -2398,7 +2410,7 @@ impl App {
                 self.delete_error = None;
                 if self.confirm_delete.as_deref() != Some(chart.md5.as_str()) {
                     self.confirm_delete = Some(chart.md5.clone());
-                    return Task::none();
+                    return self.disarm_later();
                 }
                 self.confirm_delete = None;
                 let paths = self.library_paths(&chart);
@@ -2666,6 +2678,26 @@ impl App {
                 self.fst_detected = self.settings.fst_connect && fst::detected();
                 Task::none()
             }
+            Message::RescanCloneHero => {
+                self.ask_clone_hero_rescan();
+                Task::none()
+            }
+            Message::FstLatest(r) => {
+                self.fst_latest = Some(r);
+                Task::none()
+            }
+            Message::InstallFst => {
+                let (Some(ch), Some(Ok(latest))) = (ch_sprites::find_install(), self.fst_latest.clone()) else { return Task::none() };
+                self.fst_installing = true;
+                self.fst_install_result = None;
+                Task::perform(fst::install(ch, latest), Message::FstInstalled)
+            }
+            Message::FstInstalled(r) => {
+                self.fst_installing = false;
+                self.fst_install_result = Some(r);
+                self.fst_installed = ch_sprites::find_install().map(|ch| fst::installed(&ch));
+                Task::none()
+            }
             Message::FstPoll => {
                 let Some(r) = self.fst_rescan.as_mut().filter(|r| !r.state.finished()) else { return Task::none() };
                 let status = r.status.as_deref().and_then(|p| fst::read_status(p, r.since));
@@ -2675,6 +2707,9 @@ impl App {
                         fst::Rescan::Scanning => "Clone Hero is still scanning after a minute; it will finish on its own".into(),
                         _ => "Clone Hero didn't answer (is FST up to date?)".into(),
                     });
+                }
+                if r.state.finished() {
+                    r.ended = Some(std::time::Instant::now());
                 }
                 Task::none()
             }
@@ -2843,8 +2878,8 @@ impl App {
                     let packs = std::mem::take(&mut self.pack_dup_check);
                     self.find_pack_duplicates(Some(packs))
                 };
-                let rate = if self.screen == Screen::Library || self.library_tiers.is_some() || self.level_wanted { self.rate_library() } else { Task::none() };
-                let dup_check = Task::batch([dup_check, rate, self.try_level()]);
+                let rate = if self.screen == Screen::Library || self.library_tiers.is_some() { self.rate_library() } else { Task::none() };
+                let dup_check = Task::batch([dup_check, rate]);
                 if matches!(self.screen, Screen::Library | Screen::Tools) || !self.lyrics_map.is_empty() {
                     return Task::batch([dup_check, self.scan_lyrics()]);
                 }
@@ -2872,8 +2907,7 @@ impl App {
                 self.library_tiers = Some(t);
                 self.refresh_pages();
                 // Charts that arrived meanwhile.
-                let more = self.rate_library();
-                Task::batch([more, self.try_level()])
+                self.rate_library()
             }
             Message::PickAccount(c) => {
                 self.settings.ch_account = Some(c.id);
@@ -2894,7 +2928,7 @@ impl App {
                     Err(e) => self.scores_error = Some(e),
                 }
                 self.refresh_pages();
-                self.try_level()
+                Task::none()
             }
             Message::LibraryPage(m) => {
                 let mut page = std::mem::take(&mut self.library_page);
@@ -2946,6 +2980,33 @@ impl App {
                     }
                 };
                 Task::batch([task, scroll])
+            }
+            Message::DisarmDelete(n) => {
+                if n == self.delete_armed {
+                    self.confirm_delete = None;
+                    self.lib_confirm_delete = None;
+                }
+                Task::none()
+            }
+            Message::DeleteLibraryChart => {
+                let Some(d) = self.lib_details.as_ref() else { return Task::none() };
+                let path = d.path.clone();
+                if self.lib_confirm_delete.as_ref() != Some(&path) {
+                    self.lib_confirm_delete = Some(path);
+                    return self.disarm_later();
+                }
+                self.lib_confirm_delete = None;
+                // Its files can't be moved while the preview is playing them.
+                let md5 = d.chart.as_ref().map(|c| c.md5.clone());
+                let close = if self.preview.is_some() && self.preview.as_ref().map(|p| Some(p.md5.clone())) == Some(md5) {
+                    self.close_preview()
+                } else {
+                    Task::none()
+                };
+                // Only charts inside the library folders can be removed (to the Recycle Bin).
+                let roots = self.settings.scan_folders();
+                let ok: Vec<PathBuf> = [path].into_iter().filter(|p| library::is_deletable_chart(p, &roots)).collect();
+                Task::batch([close, Task::perform(library::recycle(ok), Message::LibraryDeleted)])
             }
             Message::LibraryDetails(path, chart, art) => {
                 let Some(d) = self.lib_details.as_mut().filter(|d| d.path == path) else { return Task::none() };
@@ -3238,6 +3299,12 @@ impl App {
                 }
                 if s == Screen::Packs {
                     tasks.push(self.packs_page.opened().map(Message::PacksPage));
+                }
+                if s == Screen::Settings {
+                    self.fst_installed = ch_sprites::find_install().map(|ch| fst::installed(&ch));
+                    if !matches!(self.fst_latest, Some(Ok(_))) && self.fst_installed.is_some() {
+                        tasks.push(Task::perform(fst::latest(), Message::FstLatest));
+                    }
                 }
                 if changed && s == Screen::Tools {
                     tasks.push(self.tools_page.shown(self.score_account()).map(Message::ToolsPage));
@@ -3541,25 +3608,28 @@ impl App {
         // Searches again for charts uploaded while Truss is open.
         // Always the same (a second press only starts the search again).
         let refresh = button(text("Refresh").size(13)).padding([6, 12]).style(style::quiet_button(false)).on_press(Message::RefreshResults);
-        let level: Element<'_, Message> = if self.fw_like().is_some() {
-            button(text("Similar ×").size(13)).padding([6, 12]).style(style::quiet_button(true)).on_press(Message::EndLike).into()
-        } else {
-            let label = match self.tiers_progress {
-                _ if !self.level_wanted => "My level".to_string(),
-                Some((done, total)) if total > 0 => format!("Finding level… {}%", done * 100 / total),
-                _ => "Finding level…".to_string(),
+        let level: Option<Element<'_, Message>> = if self.fw_like().is_some() {
+            Some(button(text("Similar ×").size(13)).padding([6, 12]).style(style::quiet_button(true)).on_press(Message::EndLike).into())
+        } else if self.fst_detected {
+            // Clone Hero is running with FST: rescan it from here (the Library page says more
+            // about how it went).
+            let busy = self.fst_rescan.as_ref().is_some_and(|r| !r.state.finished());
+            let label = match self.fst_rescan.as_ref().map(|r| &r.state) {
+                Some(fst::Rescan::Asked | fst::Rescan::Scanning) => "Rescanning…",
+                Some(fst::Rescan::Done(_)) if self.fst_rescan.as_ref().is_some_and(FstRescan::just_done) => "Rescanned ✓",
+                _ => "Rescan",
             };
-            button(text(label).size(13)).padding([6, 12]).style(style::quiet_button(self.level_wanted || self.at_my_level())).on_press(Message::MyLevel).into()
+            Some(button(text(label).size(13)).padding([6, 12]).style(style::quiet_button(busy)).on_press_maybe((!busy).then_some(Message::RescanCloneHero)).into())
+        } else {
+            // Nothing here otherwise ("my level" is a pill in Advanced search).
+            None
         };
-        let mut filters = row![
-            advanced,
-            refresh,
-            level,
-            pick(pick_list(self.instrument_opts.as_slice(), Some(&self.instrument), Message::InstrumentPicked)),
-            pick(pick_list(self.difficulty_opts.as_slice(), Some(&self.difficulty), Message::DifficultyPicked)),
-        ]
-        .spacing(14)
-        .align_y(Alignment::Center);
+        let mut filters = row![advanced, refresh]
+            .push(level)
+            .push(pick(pick_list(self.instrument_opts.as_slice(), Some(&self.instrument), Message::InstrumentPicked)))
+            .push(pick(pick_list(self.difficulty_opts.as_slice(), Some(&self.difficulty), Message::DifficultyPicked)))
+            .spacing(8)
+            .align_y(Alignment::Center);
         // Drums' own two: on the end of the filters, or in a row of their own when that would
         // squeeze the search box (the rest of the bar stays put).
         let mut drums_row = None;
@@ -3568,7 +3638,7 @@ impl App {
                 pick(pick_list(self.drum_type_opts.as_slice(), Some(&self.drum_type), Message::DrumTypePicked)),
                 pick(pick_list(self.reviewed_opts.as_slice(), Some(&self.drums_reviewed), Message::DrumsReviewedPicked)),
             ]
-            .spacing(14);
+            .spacing(8);
             if self.narrow_topbar() || self.win.width >= 1430.0 {
                 filters = filters.push(own);
             } else {
@@ -4081,6 +4151,57 @@ impl App {
         r.into()
     }
 
+    /// The FST mod in Clone Hero's folder: what's there, and Install / Update from its GitHub
+    /// releases. Nothing when Truss doesn't know where Clone Hero is.
+    fn fst_setting(&self) -> Element<'static, Message> {
+        let Some(have) = self.fst_installed.clone() else { return space().width(0).height(0).into() };
+        let latest = match &self.fst_latest {
+            Some(Ok(l)) => Some(l.clone()),
+            _ => None,
+        };
+        let current = match (&have, &latest) {
+            (fst::Installed::Fst { sha256, .. }, Some(l)) => *sha256 == l.sha256,
+            _ => false,
+        };
+        let status = match (&have, &self.fst_latest) {
+            (fst::Installed::Other, _) => "Clone Hero's folder has a winhttp.dll from another mod, so FST can't go alongside it.".to_string(),
+            (fst::Installed::Fst { .. }, Some(Ok(l))) if current => format!("Installed and up to date (v{})", l.release.version),
+            (fst::Installed::Fst { version, .. }, Some(Ok(l))) => {
+                format!("Installed{}; v{} is available", version.as_ref().map_or(String::new(), |v| format!(" (v{v})")), l.release.version)
+            }
+            (fst::Installed::Fst { version, .. }, _) => format!("Installed{}", version.as_ref().map_or(String::new(), |v| format!(" (v{v})"))),
+            (fst::Installed::None, _) => "Not installed".to_string(),
+        };
+        let mut info = column![
+            text("FST mod (Faster Scanning Thing)").size(13),
+            text(status).size(12),
+            text("Faster song scans, F9 to rescan, and Rescan from Truss. Clone Hero v1.1.0.6161 only.")
+                .size(11)
+                .style(|t: &Theme| text::Style { color: Some(style::muted(t)) }),
+        ]
+        .spacing(2);
+        if let Some(Err(e)) = &self.fst_latest {
+            info = info.push(text(format!("Couldn't check GitHub: {e}")).size(11).style(text::danger));
+        }
+        match &self.fst_install_result {
+            Some(Ok(m)) => info = info.push(text(m.clone()).size(11).style(text::success)),
+            Some(Err(e)) => info = info.push(text(e.clone()).size(11).style(text::danger)),
+            None => {}
+        }
+        let mut r = row![info.width(Length::Fill)].spacing(10).align_y(Alignment::Center);
+        let action = match have {
+            fst::Installed::None => Some("Install FST"),
+            fst::Installed::Fst { .. } if latest.is_some() && !current => Some("Update FST"),
+            _ => None,
+        };
+        if let (Some(label), Some(_)) = (action, &latest) {
+            let label = if self.fst_installing { "Installing…" } else { label };
+            r = r.push(button(text(label).size(12)).padding([4, 10]).style(button::primary).on_press_maybe((!self.fst_installing).then_some(Message::InstallFst)));
+        }
+        r = r.push(button(text("Releases ↗").size(12)).padding([4, 10]).style(crate::style::subtle).on_press(Message::OpenUrl(fst::RELEASES.into())));
+        r.into()
+    }
+
     /// The issue scanner's folders: the one it checks (`sheet` false), where its spreadsheet goes.
     fn issue_folder_setting(&self, sheet: bool) -> Element<'static, Message> {
         let (label, path) = if sheet {
@@ -4241,6 +4362,7 @@ impl App {
             .push(self.pack_folder_setting())
             .push(rule::horizontal(1).style(crate::style::rule))
             .push(self.ch_folder_setting())
+            .push(self.fst_setting())
             .push(rule::horizontal(1).style(crate::style::rule))
             .push(self.ch_account_setting());
         // The Issue scanner's folders, while it's switched on (it's hidden for now).
@@ -4446,7 +4568,6 @@ impl App {
             .collect()
     }
 
-    /// Records a finished download for the corner notices.
     /// Asks Clone Hero (through FST) to rescan its songs; the Library page shows how it goes.
     fn ask_clone_hero_rescan(&mut self) {
         let since = std::time::SystemTime::now();
@@ -4454,7 +4575,8 @@ impl App {
             Ok(()) => fst::Rescan::Asked,
             Err(e) => fst::Rescan::Failed(e),
         };
-        self.fst_rescan = Some(FstRescan { state, asked: std::time::Instant::now(), since, status: fst::status_path() });
+        let ended = state.finished().then(std::time::Instant::now);
+        self.fst_rescan = Some(FstRescan { state, asked: std::time::Instant::now(), since, status: fst::status_path(), ended });
     }
 
     /// Once the last download of a batch is done: with "Rescan Clone Hero after downloads" on
@@ -4469,6 +4591,14 @@ impl App {
         }
     }
 
+    /// After a Delete button is armed: back to "Delete" in five seconds unless it's confirmed.
+    fn disarm_later(&mut self) -> Task<Message> {
+        self.delete_armed += 1;
+        let n = self.delete_armed;
+        Task::perform(tokio::time::sleep(std::time::Duration::from_secs(5)), move |_| Message::DisarmDelete(n))
+    }
+
+    /// Records a finished download for the corner notices.
     fn note_download(&mut self, title: String, dest: Option<PathBuf>) {
         if !self.settings.download_notices {
             return;

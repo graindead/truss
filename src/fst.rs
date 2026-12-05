@@ -120,18 +120,18 @@ fn running_game_folders() -> Vec<PathBuf> {
         while ok {
             let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
             let name = String::from_utf16_lossy(&e.szExeFile[..len]);
-            if name.eq_ignore_ascii_case("Clone Hero.exe") {
-                if let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, e.th32ProcessID) {
-                    let mut buf = [0u16; 1024];
-                    let mut n = buf.len() as u32;
-                    if QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok() {
-                        let exe = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
-                        if let Some(dir) = exe.parent() {
-                            out.push(dir.to_path_buf());
-                        }
+            if name.eq_ignore_ascii_case("Clone Hero.exe")
+                && let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, e.th32ProcessID)
+            {
+                let mut buf = [0u16; 1024];
+                let mut n = buf.len() as u32;
+                if QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok() {
+                    let exe = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
+                    if let Some(dir) = exe.parent() {
+                        out.push(dir.to_path_buf());
                     }
-                    let _ = CloseHandle(p);
                 }
+                let _ = CloseHandle(p);
             }
             ok = Process32NextW(snap, &mut e).is_ok();
         }
@@ -188,9 +188,120 @@ pub fn advance(current: &Rescan, status: Option<&Status>) -> Rescan {
     }
 }
 
+// ---------------------------------------------------------------- installing and updating FST
+
+/// FST's GitHub repository; each release has `winhttp.dll` and `winhttp.dll.sha256`.
+pub const REPO: &str = "graindead/faster-scanning-thing";
+pub const RELEASES: &str = "https://github.com/graindead/faster-scanning-thing/releases";
+const DLL: &str = "winhttp.dll";
+/// FST is a few hundred KB; anything far bigger isn't it.
+const MAX_DLL: u64 = 16 << 20;
+
+/// What's in Clone Hero's folder.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Installed {
+    None,
+    /// FST, with its file's SHA-256 and the version it last reported (FST.status), if any.
+    Fst { sha256: String, version: Option<String> },
+    /// A `winhttp.dll` that isn't FST (another mod uses that name); left alone.
+    Other,
+}
+
+/// Whether `bytes` are FST's dll: it carries its name.
+fn is_fst(bytes: &[u8]) -> bool {
+    bytes.windows(21).any(|w| w == b"Faster Scanning Thing")
+}
+
+/// What `winhttp.dll` in Clone Hero's folder `ch` is.
+pub fn installed(ch: &Path) -> Installed {
+    let Ok(bytes) = std::fs::read(ch.join(DLL)) else { return Installed::None };
+    if !is_fst(&bytes) {
+        return Installed::Other;
+    }
+    let version = std::fs::read_to_string(ch.join("FST.status"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Status>(t.trim_start_matches('\u{feff}')).ok())
+        .map(|s| s.version)
+        .filter(|v| !v.is_empty());
+    Installed::Fst { sha256: crate::updater::sha256_hex(&bytes), version }
+}
+
+/// FST's latest release, and its dll's SHA-256.
+#[derive(Debug, Clone)]
+pub struct Latest {
+    pub release: crate::updater::Latest,
+    pub sha256: String,
+}
+
+pub async fn latest() -> Result<Latest, String> {
+    let release = crate::updater::latest(REPO, DLL).await?.ok_or("FST has no releases yet")?;
+    let sha256 = crate::updater::checksum(&release.sha_url).await?;
+    Ok(Latest { release, sha256 })
+}
+
+/// Whether a running Clone Hero is using the folder `ch` (its dll is locked while it runs).
+fn running_in(ch: &Path) -> bool {
+    let same = |a: &Path| a.canonicalize().ok() == ch.canonicalize().ok();
+    running_game_folders().iter().any(|d| same(d))
+}
+
+/// Installs or updates FST in Clone Hero's folder `ch`: downloads the release's dll, checks it
+/// against its SHA-256, and swaps it in (the old one is kept as `winhttp.dll.old` until the new
+/// one is in place). Never touches a `winhttp.dll` that isn't FST, or the Songs folder.
+pub async fn install(ch: PathBuf, latest: Latest) -> Result<String, String> {
+    if installed(&ch) == Installed::Other {
+        return Err("Clone Hero's folder has a winhttp.dll from another mod, so FST wasn't installed over it.".into());
+    }
+    if running_in(&ch) {
+        return Err("Close Clone Hero first (it holds FST's file while it runs).".into());
+    }
+    let bytes = crate::updater::download_checked(&latest.release.file_url, &latest.sha256, MAX_DLL).await?;
+    if !is_fst(&bytes) {
+        return Err("The downloaded file doesn't look like FST, so it wasn't installed.".into());
+    }
+    let (dll, new, old) = (ch.join(DLL), ch.join("winhttp.dll.new"), ch.join("winhttp.dll.old"));
+    std::fs::write(&new, &bytes).map_err(|e| format!("Couldn't write to Clone Hero's folder: {e}"))?;
+    let had = dll.is_file();
+    if had {
+        let _ = std::fs::remove_file(&old);
+        if let Err(e) = std::fs::rename(&dll, &old) {
+            let _ = std::fs::remove_file(&new);
+            return Err(format!("Couldn't replace FST's file (is Clone Hero still open?): {e}"));
+        }
+    }
+    if let Err(e) = std::fs::rename(&new, &dll) {
+        if had {
+            let _ = std::fs::rename(&old, &dll);
+        }
+        let _ = std::fs::remove_file(&new);
+        return Err(format!("Couldn't install FST: {e}"));
+    }
+    let _ = std::fs::remove_file(&old);
+    Ok(format!("{} FST v{}. It starts with Clone Hero.", if had { "Updated to" } else { "Installed" }, latest.release.version))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_fst_from_other_mods() {
+        let dir = std::env::temp_dir().join(format!("truss-fst-install-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(installed(&dir), Installed::None);
+        std::fs::write(dir.join(DLL), b"MZ...BepInEx doorstop...").unwrap();
+        assert_eq!(installed(&dir), Installed::Other, "another mod's winhttp.dll is never FST");
+        std::fs::write(dir.join(DLL), b"MZ...Faster Scanning Thing...").unwrap();
+        std::fs::write(dir.join("FST.status"), r#"{"state": "idle", "version": "1.6.0"}"#).unwrap();
+        match installed(&dir) {
+            Installed::Fst { sha256, version } => {
+                assert_eq!(sha256.len(), 64);
+                assert_eq!(version.as_deref(), Some("1.6.0"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn reads_fst_status() {
@@ -210,6 +321,32 @@ mod tests {
         std::fs::write(&p, "{\"state\": \"idle\"}").unwrap();
         assert_eq!(progress(read_status(&p, before).as_ref()), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Live install into a scratch folder (never Clone Hero's): `TRUSS_FST_INSTALL_DIR=<empty folder>
+/// cargo test fst::live_install -- --ignored --nocapture`. Downloads FST's latest release.
+#[cfg(test)]
+mod live_install {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn live_install() {
+        let dir = PathBuf::from(std::env::var("TRUSS_FST_INSTALL_DIR").expect("TRUSS_FST_INSTALL_DIR"));
+        // The app sets up TLS at start; a test has to do it itself.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let latest = rt.block_on(latest()).unwrap();
+        println!("latest: v{} ({})", latest.release.version, latest.sha256);
+        println!("{}", rt.block_on(install(dir.clone(), latest.clone())).unwrap());
+        match installed(&dir) {
+            Installed::Fst { sha256, .. } => assert_eq!(sha256, latest.sha256),
+            other => panic!("{other:?}"),
+        }
+        // Installing again over itself works too (an update).
+        println!("{}", rt.block_on(install(dir.clone(), latest)).unwrap());
+        assert!(!dir.join("winhttp.dll.old").exists() && !dir.join("winhttp.dll.new").exists());
     }
 }
 
