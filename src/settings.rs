@@ -28,6 +28,10 @@ pub struct Settings {
     pub download_videos: bool,
     /// Corner notices when downloads finish or fail.
     pub download_notices: bool,
+    /// Look for Clone Hero running with the FST mod, to offer "Rescan in Clone Hero".
+    pub fst_connect: bool,
+    /// When a batch of downloads finishes, ask Clone Hero to rescan (needs the FST mod).
+    pub rescan_ch_after_downloads: bool,
     /// Default instrument filter (API key, e.g. "guitar").
     pub instrument: Option<String>,
     /// Default difficulty filter (API key, e.g. "expert").
@@ -111,6 +115,8 @@ impl Default for Settings {
             show_fretwork: true,
             text_colors: true,
             download_notices: true,
+            fst_connect: true,
+            rescan_ch_after_downloads: false,
             // Frosted glass needs Windows' blur; elsewhere it would only be see-through.
             window_backdrop: if cfg!(windows) { "frosted" } else { "off" }.into(),
             glass_transparency: 0.5,

@@ -17,6 +17,7 @@ mod issues;
 mod leaderboard;
 mod leaderboard_ui;
 mod library;
+mod fst;
 mod library_tools;
 mod repair;
 mod library_ui;
@@ -333,6 +334,14 @@ struct LibDetails {
     art: Option<image::Handle>,
 }
 
+/// A rescan asked of Clone Hero through FST (see `fst`).
+struct FstRescan {
+    state: fst::Rescan,
+    asked: std::time::Instant,
+    since: std::time::SystemTime,
+    status: Option<PathBuf>,
+}
+
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum Screen {
     Browse,
@@ -460,6 +469,14 @@ struct App {
     library_notice: Option<String>,
     /// A library clean-up (duplicate search, video removal) is running.
     library_busy: bool,
+    /// Clone Hero is running with the FST mod, so it can be asked to rescan (checked every
+    /// couple of seconds while the Library page is open).
+    fst_detected: bool,
+    /// The last rescan asked of Clone Hero: where it is, when it was asked (for the timeout),
+    /// the time FST's answer must be newer than, and where that answer is written.
+    fst_rescan: Option<FstRescan>,
+    /// A download in the current batch worked (for "Rescan Clone Hero after downloads").
+    batch_added: bool,
     /// Loose charts found to be in a pack too, waiting for the user to decide.
     merge_offer: Option<MergeOffer>,
     /// Folders of packs just downloaded, checked for loose duplicates once the library is read.
@@ -647,6 +664,12 @@ enum Message {
     /// Once a second while a notice shows, to let it time out.
     NoticeTick,
     ToggleDownloadNotices(bool),
+    ToggleRescanAfterDownloads(bool),
+    ToggleFstConnect(bool),
+    /// Every couple of seconds on the Library page: is Clone Hero running with FST?
+    FstCheck,
+    /// Every quarter second while a rescan asked of Clone Hero is under way.
+    FstPoll,
     OpenPreview(usize),
     Preview(preview_panel::Msg),
     OpenPath(PathBuf),
@@ -939,6 +962,9 @@ impl App {
             library_error: None,
             library_notice: None,
             library_busy: false,
+            fst_detected: false,
+            fst_rescan: None,
+            batch_added: false,
             merge_offer: None,
             pack_dup_check: Vec::new(),
             library_page: library_ui::Page::with_sort(&settings.library_sort),
@@ -1070,6 +1096,16 @@ impl App {
                 Subscription::none()
             },
             iced::time::every(std::time::Duration::from_secs(NEW_CHARTS_SECS)).map(|_| Message::CheckNewCharts),
+            if self.screen == Screen::Library && self.settings.fst_connect {
+                iced::time::every(std::time::Duration::from_secs(2)).map(|_| Message::FstCheck)
+            } else {
+                Subscription::none()
+            },
+            if self.fst_rescan.as_ref().is_some_and(|r| !r.state.finished()) {
+                iced::time::every(fst::POLL).map(|_| Message::FstPoll)
+            } else {
+                Subscription::none()
+            },
         ]);
         // Testing: the results scroll themselves (to watch memory as they do).
         let tools = if std::env::var_os("TRUSS_AUTOSCROLL").is_some() {
@@ -1133,6 +1169,8 @@ impl App {
             tiers: self.library_tiers.as_deref(),
             rating: self.tiers_progress,
             roots: self.settings.scan_folders(),
+            fst: self.fst_detected,
+            fst_rescan: self.fst_rescan.as_ref().map(|r| (r.state.label(), !r.state.finished())),
         }
     }
 
@@ -2516,6 +2554,7 @@ impl App {
                                 _ => None,
                             };
                             let (key, replace, title, is_pack) = (d.chart.library_key(), d.replace.clone(), d.title.clone(), d.pack.is_some());
+                            self.batch_added |= dest.is_some();
                             if is_pack {
                                 // A pack adds many charts: read the library again, then look for
                                 // loose copies of its charts.
@@ -2524,15 +2563,21 @@ impl App {
                                 }
                                 self.note_download(title, dest.clone());
                                 if dest.is_some() {
-                                    return Task::batch([self.scan_library(), self.pump_downloads()]);
+                                    let task = Task::batch([self.scan_library(), self.pump_downloads()]);
+                                    self.rescan_after_batch();
+                                    return task;
                                 }
-                                return self.pump_downloads();
+                                let task = self.pump_downloads();
+                                self.rescan_after_batch();
+                                return task;
                             }
                             if let Some(dest) = &dest {
                                 self.apply_library_change((key, Some(dest.clone()), replace));
                             }
                             self.note_download(title, dest);
-                            return self.pump_downloads();
+                            let task = self.pump_downloads();
+                            self.rescan_after_batch();
+                            return task;
                         }
                     }
                 }
@@ -2600,6 +2645,36 @@ impl App {
                 let busy = self.downloads.iter().any(|d| matches!(d.status, DlStatus::Active { .. } | DlStatus::Queued));
                 if !busy && self.notices.done_at.is_some_and(|t| t.elapsed().as_secs() >= NOTICE_SECS) {
                     self.notices.done = 0;
+                }
+                Task::none()
+            }
+            Message::ToggleRescanAfterDownloads(b) => {
+                self.settings.rescan_ch_after_downloads = b;
+                self.save_settings()
+            }
+            Message::ToggleFstConnect(b) => {
+                self.settings.fst_connect = b;
+                if !b {
+                    self.fst_detected = false;
+                    self.fst_rescan = None;
+                } else {
+                    self.fst_detected = fst::detected();
+                }
+                self.save_settings()
+            }
+            Message::FstCheck => {
+                self.fst_detected = self.settings.fst_connect && fst::detected();
+                Task::none()
+            }
+            Message::FstPoll => {
+                let Some(r) = self.fst_rescan.as_mut().filter(|r| !r.state.finished()) else { return Task::none() };
+                let status = r.status.as_deref().and_then(|p| fst::read_status(p, r.since));
+                r.state = fst::advance(&r.state, status.as_ref());
+                if !r.state.finished() && r.asked.elapsed() > fst::TIMEOUT {
+                    r.state = fst::Rescan::Failed(match r.state {
+                        fst::Rescan::Scanning => "Clone Hero is still scanning after a minute; it will finish on its own".into(),
+                        _ => "Clone Hero didn't answer (is FST up to date?)".into(),
+                    });
                 }
                 Task::none()
             }
@@ -2844,6 +2919,10 @@ impl App {
                     }
                     library_ui::Out::Open(p) => {
                         let _ = open::that_detached(p);
+                        Task::none()
+                    }
+                    library_ui::Out::RescanCloneHero => {
+                        self.ask_clone_hero_rescan();
                         Task::none()
                     }
                     library_ui::Out::Expanded(c) => self.open_library_details(c),
@@ -4213,6 +4292,12 @@ impl App {
                     toggler(self.settings.download_notices)
                         .label("Show a notice when downloads finish or fail (a batch shares one notice)")
                         .on_toggle(Message::ToggleDownloadNotices),
+                    toggler(self.settings.fst_connect)
+                        .label("Connect to Clone Hero through the FST mod (a \"Rescan in Clone Hero\" button on the Library page while it's running)")
+                        .on_toggle(Message::ToggleFstConnect),
+                    toggler(self.settings.rescan_ch_after_downloads && self.settings.fst_connect)
+                        .label("Rescan Clone Hero after downloads (needs Clone Hero running with the FST mod)")
+                        .on_toggle_maybe(self.settings.fst_connect.then_some(Message::ToggleRescanAfterDownloads)),
                 ]
                 .spacing(10)
                 .into(),
@@ -4362,6 +4447,28 @@ impl App {
     }
 
     /// Records a finished download for the corner notices.
+    /// Asks Clone Hero (through FST) to rescan its songs; the Library page shows how it goes.
+    fn ask_clone_hero_rescan(&mut self) {
+        let since = std::time::SystemTime::now();
+        let state = match fst::request() {
+            Ok(()) => fst::Rescan::Asked,
+            Err(e) => fst::Rescan::Failed(e),
+        };
+        self.fst_rescan = Some(FstRescan { state, asked: std::time::Instant::now(), since, status: fst::status_path() });
+    }
+
+    /// Once the last download of a batch is done: with "Rescan Clone Hero after downloads" on
+    /// and Clone Hero running with FST, asks it to rescan (if anything was added).
+    fn rescan_after_batch(&mut self) {
+        if self.downloads.iter().any(|d| matches!(d.status, DlStatus::Active { .. } | DlStatus::Queued)) {
+            return;
+        }
+        let added = std::mem::take(&mut self.batch_added);
+        if added && self.settings.fst_connect && self.settings.rescan_ch_after_downloads && fst::detected() {
+            self.ask_clone_hero_rescan();
+        }
+    }
+
     fn note_download(&mut self, title: String, dest: Option<PathBuf>) {
         if !self.settings.download_notices {
             return;
