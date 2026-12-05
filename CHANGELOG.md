@@ -3,6 +3,12 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.43
+
+- **FST in Settings:** installing or updating FST works again with its newest releases. Truss now
+  checks the download against GitHub's own checksum for the file. FST can also be **removed**
+  there (its files go to the Recycle Bin; click twice to confirm, with Clone Hero closed).
+
 ## v0.1.42
 
 - **Browse:** "My level" is gone. While Clone Hero runs with FST, a **Rescan** button takes its
