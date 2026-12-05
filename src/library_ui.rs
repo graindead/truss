@@ -136,6 +136,8 @@ pub enum Msg {
     RemoveCopies,
     /// The Near FC limit was typed.
     NearFc(String),
+    /// Ask Clone Hero (through FST) to rescan its songs.
+    RescanCloneHero,
 }
 
 /// Requests for the app.
@@ -152,6 +154,7 @@ pub enum Out {
     Expanded(Option<Arc<LocalChart>>),
     FindPackDuplicates,
     RemoveVideos,
+    RescanCloneHero,
 }
 
 /// What the page reads from the app.
@@ -179,6 +182,10 @@ pub struct Ctx<'a> {
     pub rating: Option<(usize, usize)>,
     /// The library folders (charts directly in one are loose; deeper ones are in packs).
     pub roots: Vec<PathBuf>,
+    /// Clone Hero is running with FST (so "Rescan in Clone Hero" can be offered).
+    pub fst: bool,
+    /// The last rescan asked of Clone Hero: what to show, and whether it's still under way.
+    pub fst_rescan: Option<(String, bool)>,
 }
 
 
@@ -425,6 +432,7 @@ impl Page {
                 }
             }
             Msg::Rescan => return Out::Rescan,
+            Msg::RescanCloneHero => return Out::RescanCloneHero,
             Msg::FindPackDuplicates => return Out::FindPackDuplicates,
             Msg::RemoveVideos => {
                 if !self.confirm_videos {
@@ -613,6 +621,18 @@ impl Page {
                 .on_press_maybe((idle && videos > 0).then_some(Msg::RemoveVideos)),
             );
         bar = bar.push(button(text("Rescan").size(13).wrapping(text::Wrapping::None)).padding([6, 12]).on_press(Msg::Rescan));
+        if cx.fst {
+            let busy = cx.fst_rescan.as_ref().is_some_and(|(_, busy)| *busy);
+            bar = bar.push(
+                button(text("Rescan in Clone Hero").size(13).wrapping(text::Wrapping::None))
+                    .padding([6, 12])
+                    .style(crate::style::secondary)
+                    .on_press_maybe((!busy).then_some(Msg::RescanCloneHero)),
+            );
+        }
+        if let Some((label, _)) = &cx.fst_rescan {
+            bar = bar.push(text(label.clone()).size(12).wrapping(text::Wrapping::None));
+        }
         let bar = bar.wrap().vertical_spacing(8);
         // What the last clean-up did, on its own line.
         let top: Element<'_, Msg> = match cx.notice.filter(|_| !cx.scanning) {
@@ -853,6 +873,8 @@ mod tests {
             tiers: None,
             rating: None,
             roots: Vec::new(),
+            fst: false,
+            fst_rescan: None,
         };
         let names = |p: &Page| p.shown.iter().map(|&i| cat[i].name.clone()).collect::<Vec<_>>();
 

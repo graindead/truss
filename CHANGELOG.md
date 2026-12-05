@@ -3,6 +3,18 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.41
+
+- **Rescan in Clone Hero:** with Clone Hero running with the [FST mod](https://github.com/graindead/faster-scanning-thing) (v1.6.0 or later), the
+  Library page has a "Rescan in Clone Hero" button. Clone Hero rescans as if you'd pressed F9,
+  and Truss shows "Clone Hero is scanning…", how long it took, or why it didn't (for example
+  "Go to the main menu or song select"). Clone Hero doesn't need to be in front. Works in an
+  online lobby too, where FST also sends your updated song list to the server.
+- **Settings > Downloads:** "Connect to Clone Hero through the FST mod" (on by default) turns all
+  of this off when you'd rather Truss didn't look for it.
+- **Settings > Downloads:** "Rescan Clone Hero after downloads" (off by default) asks for that
+  rescan when a batch of downloads finishes.
+
 ## v0.1.40
 
 - **Player Stats:** refreshing a player you've looked up before is much faster: only their newest
