@@ -3,6 +3,16 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.44
+
+- **Safer deleting in Library:** after "Select all shown", the button under your mouse is now
+  Clear, not Delete. Deleting the selected charts opens a warning with its own Delete button,
+  which only works after a couple of seconds (Cancel, any other click, or 10 seconds dismiss it),
+  so quick clicks can't delete your songs. Every other Delete button ignores a second click
+  that comes too fast to be on purpose.
+- **Library sorting:** hardest or easiest first, by Fretwork's tier or by the difficulty the
+  charter gave (song.ini). The first library scan after updating reads every chart once.
+
 ## v0.1.43
 
 - **FST in Settings:** installing or updating FST works again with its newest releases. Truss now
