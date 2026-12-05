@@ -13,7 +13,6 @@ use std::time::Duration;
 
 const REPO: &str = "graindead/truss";
 const EXE_ASSET: &str = "truss.exe";
-const SHA_ASSET: &str = "truss.exe.sha256";
 
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -75,8 +74,29 @@ pub async fn check() -> Result<Option<Release>, String> {
 
 /// The same, as if this were version `current`.
 async fn check_against(current: &str) -> Result<Option<Release>, String> {
+    let Some(l) = latest(REPO, EXE_ASSET).await? else { return Ok(None) };
+    if !is_newer(&l.version, current) {
+        return Ok(None);
+    }
+    Ok(Some(Release { version: l.version, page_url: l.page_url, exe_url: l.file_url, sha_url: l.sha_url, size: l.size }))
+}
+
+/// A GitHub repository's latest published release: its version and one of its files, with that
+/// file's `.sha256` beside it (as Truss's and FST's releases have).
+#[derive(Debug, Clone)]
+pub struct Latest {
+    /// Without a leading "v".
+    pub version: String,
+    pub page_url: String,
+    pub file_url: String,
+    pub sha_url: String,
+    pub size: u64,
+}
+
+/// The latest release of `repo` ("owner/name") and its `file`; None if it has no releases.
+pub async fn latest(repo: &str, file: &str) -> Result<Option<Latest>, String> {
     let r = HTTP
-        .get(format!("https://api.github.com/repos/{REPO}/releases/latest"))
+        .get(format!("https://api.github.com/repos/{repo}/releases/latest"))
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(20))
         .send()
@@ -89,20 +109,58 @@ async fn check_against(current: &str) -> Result<Option<Release>, String> {
         return Err(format!("GitHub returned {}", r.status()));
     }
     let rel: GhRelease = r.json().await.map_err(|e| format!("Unexpected answer from GitHub: {e}"))?;
-    if rel.draft || rel.prerelease || !is_newer(&rel.tag_name, current) {
+    if rel.draft || rel.prerelease {
         return Ok(None);
     }
     let asset = |n: &str| rel.assets.iter().find(|a| a.name.eq_ignore_ascii_case(n));
-    let (Some(exe), Some(sha)) = (asset(EXE_ASSET), asset(SHA_ASSET)) else {
-        return Err(format!("Release {} has no {EXE_ASSET} yet (it may still be building).", rel.tag_name));
+    let (Some(f), Some(sha)) = (asset(file), asset(&format!("{file}.sha256"))) else {
+        return Err(format!("Release {} has no {file} yet (it may still be building).", rel.tag_name));
     };
-    Ok(Some(Release {
+    Ok(Some(Latest {
         version: rel.tag_name.trim_start_matches(['v', 'V']).to_string(),
         page_url: rel.html_url.clone(),
-        exe_url: exe.browser_download_url.clone(),
+        file_url: f.browser_download_url.clone(),
         sha_url: sha.browser_download_url.clone(),
-        size: exe.size,
+        size: f.size,
     }))
+}
+
+/// A release file's SHA-256 (lowercase hex), from its `.sha256` file.
+pub async fn checksum(sha_url: &str) -> Result<String, String> {
+    let want = crate::api::send_ok(HTTP.get(sha_url).timeout(Duration::from_secs(30)))
+        .await
+        .map_err(|e| format!("Couldn't get the checksum: {e}"))?
+        .text()
+        .await
+        .map_err(|e| e.to_string())?;
+    let want = want.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("The release's checksum file is malformed.".into());
+    }
+    Ok(want)
+}
+
+/// Downloads `url` (at most `max` bytes) and checks it against `sha256`.
+pub async fn download_checked(url: &str, sha256: &str, max: u64) -> Result<Vec<u8>, String> {
+    let resp = crate::api::send_ok(HTTP.get(url).timeout(Duration::from_secs(120))).await.map_err(|e| format!("Download failed: {e}"))?;
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("Connection lost: {e}"))?;
+        if out.len() as u64 + chunk.len() as u64 > max {
+            return Err("The download is much bigger than expected, so it wasn't installed.".into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    if sha256_hex(&out) != sha256 {
+        return Err("The download didn't match the release's checksum, so it wasn't installed.".into());
+    }
+    Ok(out)
+}
+
+/// SHA-256 as lowercase hex.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[derive(Debug, Clone)]
@@ -130,16 +188,7 @@ async fn install_inner(rel: &Release, tx: &mut Sender<InstallEvent>) -> Result<(
     // Next to the exe, so the swap is a rename on the same drive.
     let new = exe.with_extension("exe.new");
 
-    let want = crate::api::send_ok(HTTP.get(&rel.sha_url).timeout(Duration::from_secs(30)))
-        .await
-        .map_err(|e| format!("Couldn't get the checksum: {e}"))?
-        .text()
-        .await
-        .map_err(|e| e.to_string())?;
-    let want = want.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-    if want.len() != 64 {
-        return Err("The release's checksum file is malformed.".into());
-    }
+    let want = checksum(&rel.sha_url).await?;
 
     let resp = crate::api::send_ok(HTTP.get(&rel.exe_url).timeout(Duration::from_secs(30 * 60)))
         .await
