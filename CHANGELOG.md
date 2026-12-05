@@ -3,6 +3,18 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.42
+
+- **Browse:** "My level" is gone. While Clone Hero runs with FST, a **Rescan** button takes its
+  place (it says "Rescanned ✓" for a moment after). The buttons along the top sit closer together.
+- **Advanced search:** a "my level" pill beside the Fretwork difficulty tier fills in your level.
+- **Settings > Directories:** install or update FST from its GitHub releases. The download is
+  checked against the release's checksum, Truss never replaces another mod's `winhttp.dll`, and
+  Clone Hero needs to be closed while it's installed.
+- **Library:** the open chart has its own Delete (to the Recycle Bin, after a second click).
+  "Rescan" is now "Refresh", and "Your play" is now "Your scores".
+- **Delete buttons** on Browse and Library go back from "Confirm" after 5 seconds.
+
 ## v0.1.41
 
 - **Rescan in Clone Hero:** with Clone Hero running with the [FST mod](https://github.com/graindead/faster-scanning-thing) (v1.6.0 or later), the
