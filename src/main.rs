@@ -3,6 +3,7 @@
 mod advanced;
 mod api;
 mod title_bar;
+mod drop_install;
 mod art_cache;
 mod rich;
 mod audio;
@@ -459,6 +460,12 @@ struct App {
     lib_confirm_delete: Option<PathBuf>,
     /// Counts Delete buttons armed, so the 5-second disarm only undoes the latest one.
     delete_armed: u64,
+    /// Files are being dragged over the window.
+    drop_hover: bool,
+    /// Dropped files still being installed.
+    drops_running: usize,
+    /// How the last dropped file went: worked, and what to say.
+    drop_notice: Option<(bool, String)>,
     /// When the latest one was armed: a confirming click sooner than `CONFIRM_GAP` after (the
     /// rest of a double-click) is ignored.
     armed_at: Option<std::time::Instant>,
@@ -693,6 +700,14 @@ enum Message {
     RetryAllFailed,
     /// Closes a notice: true the "failed" one, false the "done" one.
     DismissNotice(bool),
+    /// Files are being dragged over the window (or have left it): show "Drop to install".
+    FileHovered,
+    FilesHoveredLeft,
+    /// A chart archive, .sng or chart folder dropped on the window: install it.
+    FileDropped(PathBuf),
+    /// How installing a dropped file went: its name, and the charts' new paths.
+    DropInstalled(String, Result<drop_install::Installed, String>),
+    DismissDropNotice,
     /// Once a second while a notice shows, to let it time out.
     NoticeTick,
     ToggleDownloadNotices(bool),
@@ -988,6 +1003,9 @@ impl App {
             lib_graph_inst: None,
             lib_confirm_delete: None,
             delete_armed: 0,
+            drop_hover: false,
+            drops_running: 0,
+            drop_notice: None,
             armed_at: None,
             catalog: Vec::new(),
             catalog_rev: 0,
@@ -1133,6 +1151,10 @@ impl App {
         let modifiers = iced::event::listen_with(|e, _, _| match e {
             iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(m)) => Some(Message::ModifiersChanged(m)),
             iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
+            // Chart files dragged onto the window (drop_install.rs).
+            iced::Event::Window(iced::window::Event::FileHovered(_)) => Some(Message::FileHovered),
+            iced::Event::Window(iced::window::Event::FilesHoveredLeft) => Some(Message::FilesHoveredLeft),
+            iced::Event::Window(iced::window::Event::FileDropped(p)) => Some(Message::FileDropped(p)),
             _ => None,
         });
         let tools = Subscription::batch([
@@ -2666,6 +2688,52 @@ impl App {
                 }
                 self.notices.failed = 0;
                 self.pump_downloads()
+            }
+            Message::FileHovered => {
+                self.drop_hover = true;
+                Task::none()
+            }
+            Message::FilesHoveredLeft => {
+                self.drop_hover = false;
+                Task::none()
+            }
+            Message::FileDropped(path) => {
+                self.drop_hover = false;
+                let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().to_string());
+                let Some(library) = self.settings.library_path.clone() else {
+                    self.drop_notice = Some((false, format!("Couldn't install {name}: choose your Songs folder in Settings first.")));
+                    return Task::none();
+                };
+                self.drops_running += 1;
+                self.drop_notice = Some((true, format!("Installing {name}…")));
+                let keep_video = self.settings.download_videos;
+                // Packs go where the Packs page puts them.
+                let packs = self.settings.pack_folder().unwrap_or_else(|| library.clone());
+                Task::perform(drop_install::install(path, library, packs, keep_video), move |r| Message::DropInstalled(name.clone(), r))
+            }
+            Message::DropInstalled(name, r) => {
+                self.drops_running = self.drops_running.saturating_sub(1);
+                match r {
+                    Ok(done) => {
+                        let file_name = |p: &std::path::Path| p.file_name().map_or(name.clone(), |n| n.to_string_lossy().to_string());
+                        let what = match done {
+                            drop_install::Installed::Charts(c) if c.len() == 1 => file_name(&c[0]),
+                            drop_install::Installed::Charts(c) => format!("{} charts from {name}", c.len()),
+                            drop_install::Installed::Pack(dir, n) => format!("the pack {} ({n} charts)", file_name(&dir)),
+                        };
+                        self.drop_notice = Some((true, format!("Installed {what}")));
+                        // The library and Browse's ✓ marks pick them up.
+                        self.scan_library()
+                    }
+                    Err(e) => {
+                        self.drop_notice = Some((false, e));
+                        Task::none()
+                    }
+                }
+            }
+            Message::DismissDropNotice => {
+                self.drop_notice = None;
+                Task::none()
             }
             Message::DismissNotice(failed) => {
                 if failed {
@@ -4726,6 +4794,30 @@ impl App {
 
     /// The bottom-right corner: the downloads button, its list, and the download notices.
     fn view_corner(&self) -> Option<Element<'_, Message>> {
+        // Files dragged over the window: say what dropping them does.
+        if self.drop_hover {
+            let card = container(
+                column![
+                    text("Drop to install").size(22).font(BOLD),
+                    text("Charts (.zip, .7z, .rar, .sng or a folder) go into your Songs folder; packs go into your pack folder, laid out as they are.").size(13),
+                ]
+                .spacing(6)
+                .align_x(Alignment::Center),
+            )
+            .padding([24, 32])
+            .style(|t: &Theme| container::Style {
+                background: Some(style::raised(t).into()),
+                text_color: Some(style::fg(t)),
+                border: Border { color: style::accent(t), width: 2.0, radius: 14.0.into() },
+                ..Default::default()
+            });
+            return Some(
+                container(card)
+                    .center(Length::Fill)
+                    .style(|_: &Theme| container::Style { background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.45).into()), ..Default::default() })
+                    .into(),
+            );
+        }
         let pill = self.downloads_pill();
         let notices = self.notice_cards();
         if pill.is_none() && notices.is_empty() {
@@ -4911,6 +5003,29 @@ impl App {
                 .into()
         };
         let mut out = Vec::new();
+        if let Some((ok, msg)) = &self.drop_notice {
+            let body = text(msg.clone()).size(13).style(if *ok { text::default } else { text::danger });
+            let mut r = row![body].spacing(8).align_y(Alignment::Center);
+            r = r.push(button(text("✕").size(11)).style(crate::style::subtle).padding([3, 7]).on_press(Message::DismissDropNotice));
+            let failed = !*ok;
+            out.push(
+                container(r)
+                    .padding([8, 12])
+                    .max_width(460)
+                    .style(move |t: &Theme| container::Style {
+                        background: Some(style::raised(t).into()),
+                        text_color: Some(style::fg(t)),
+                        border: Border {
+                            color: if failed { t.extended_palette().danger.base.color } else { style::hairline(t) },
+                            width: 1.0,
+                            radius: 10.0.into(),
+                        },
+                        shadow: iced::Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.4), offset: iced::Vector::new(0.0, 4.0), blur_radius: 12.0 },
+                        ..Default::default()
+                    })
+                    .into(),
+            );
+        }
         let n = &self.notices;
         if n.failed > 0 {
             let msg = if n.failed == 1 { "1 download failed".to_string() } else { format!("{} downloads failed", n.failed) };
