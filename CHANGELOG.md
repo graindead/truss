@@ -3,6 +3,14 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.45
+
+- **Drop to install:** drag a chart onto the Truss window to install it, for charts shared
+  privately. A .zip, .7z or .rar with one chart goes into your Songs folder; one with several is
+  a pack and goes into your pack folder, laid out exactly as its author made it (tier folders
+  and all). .sng files and chart folders work too. Nothing is overwritten (a "(2)" is added to a
+  name that's taken), and the file you dropped is left as it was.
+
 ## v0.1.44
 
 - **Safer deleting in Library:** after "Select all shown", the button under your mouse is now
