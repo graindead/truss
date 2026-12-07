@@ -330,6 +330,49 @@ fn form(runs: &[Run]) -> Value {
     })
 }
 
+/// Skill points per instrument (see skill.rs), best instrument first, with each one's top runs.
+fn skill(runs: &[Run]) -> Value {
+    let mut by: BTreeMap<&str, Vec<(f64, &Run)>> = BTreeMap::new();
+    for r in runs.iter().filter(|r| r.at_least()) {
+        if let (Some(m), Some(acc)) = (r.rating, r.acc) {
+            let drums = INSTRUMENTS.get(m.rating.instrument as usize) == Some(&"drums");
+            let p = super::skill::points(super::skill::Play {
+                level: crate::fretwork::level_for(drums, r.d),
+                notes: r.s.note_count,
+                // A full combo has none, whatever the counts say.
+                misses: if r.s.is_fc { 0 } else { r.missed() + r.s.excess_hits },
+                accuracy: acc,
+                precision: r.s.modifiers.iter().any(|m| m == "precisionMode"),
+            });
+            by.entry(&r.s.instrument).or_default().push((p, r));
+        }
+    }
+    let mut instruments: Vec<(f64, Value)> = by
+        .into_iter()
+        .map(|(i, mut v)| {
+            v.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let total = super::skill::total(v.iter().map(|(p, _)| *p));
+            let top: Vec<Value> = v
+                .iter()
+                .take(10)
+                .map(|(p, r)| {
+                    let mut row = r.row();
+                    row["points"] = json!(p);
+                    row
+                })
+                .collect();
+            (total, json!({ "instrument": i, "total": total, "runs": v.len(), "top": top }))
+        })
+        .collect();
+    instruments.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let best = instruments.first().filter(|(t, _)| *t > 0.0);
+    json!({
+        "version": super::skill::VERSION,
+        "best": best.map(|(t, _)| *t), "bestInstrument": best.map(|(_, v)| v["instrument"].clone()),
+        "instruments": instruments.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+    })
+}
+
 pub fn build(p: &Player, ratings: &Ratings) -> Value {
     let mut misses: HashMap<Miss, u32> = HashMap::new();
     let (mut by_hash, mut by_name) = (0, 0);
@@ -434,7 +477,7 @@ pub fn build(p: &Player, ratings: &Ratings) -> Value {
         "bestPasses": top(passes, 10),
         "nearFcs": top(near, 10), "nearFcCount": near_count, "nearFcLimit": NEAR_FC,
         "longestFcs": top(longest, 5),
-        "tiers": tiers(&runs), "suits": suits(&runs), "form": form(&runs),
+        "tiers": tiers(&runs), "suits": suits(&runs), "form": form(&runs), "skill": skill(&runs),
         "ratedInstrument": pr.top_instruments.first().and_then(|i| rated_instrument(&i.instrument)).is_some(),
     })
 }
@@ -548,6 +591,54 @@ mod tests {
         let one = super::super::view::hardest_fc(&v, true);
         assert_eq!((one.0.unwrap()["name"].as_str(), one.1), (Some("six"), "HARDEST FC"));
         assert_eq!(super::super::view::hardest_fc(&v, false).1, "HARDEST FC");
+    }
+
+    #[test]
+    fn skill_counts_honest_runs_per_instrument() {
+        let rs = Ratings::new(vec![rating("hard", 30.0, 1.0), rating("easy", 8.0, 1.0), rating("mod", 60.0, 1.0)]);
+        let mut modded = score("mod", 10, 10);
+        modded.modifiers = vec!["allTaps".into()];
+        let mut slow = score("hard", 10, 10);
+        slow.speed = 50;
+        let v = build(&player(vec![score("hard", 98, 100), score("easy", 10, 10), modded, score("unrated", 10, 10)]), &rs);
+        let k = &v["skill"];
+        assert_eq!(k["bestInstrument"], "guitar");
+        let g = &k["instruments"][0];
+        assert_eq!(g["runs"], 2); // not the modded run, not the unrated one
+        let pts: Vec<f64> = g["top"].as_array().unwrap().iter().map(|r| r["points"].as_f64().unwrap()).collect();
+        assert!((k["best"].as_f64().unwrap() - super::super::skill::total(pts.clone())).abs() < 1e-9);
+        assert!(pts.windows(2).all(|w| w[0] >= w[1]));
+        // Slower than charted counts for nothing.
+        let v = build(&player(vec![slow]), &rs);
+        assert!(v["skill"]["best"].is_null());
+    }
+
+    /// Not a check: prints skill points for kept players, to judge the formula by.
+    /// `TRUSS_PP_STUDY=<folder of player .json> cargo test --profile quick pp_study -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn pp_study() {
+        let dir = std::env::var("TRUSS_PP_STUDY").expect("TRUSS_PP_STUDY");
+        let rs = Ratings::bundled();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let Ok(p) = serde_json::from_slice::<Player>(&std::fs::read(e.path()).unwrap()) else { continue };
+            let v = build(&p, &rs);
+            let rank = v["player"]["ranks"]["totalScore"].as_u64().unwrap_or(0);
+            println!("
+== {} (score rank #{rank}, {} scores)", v["player"]["username"], p.scores.len());
+            for i in v["skill"]["instruments"].as_array().unwrap() {
+                println!("  {:<10} {:>8.0} pp from {} runs", i["instrument"].as_str().unwrap(), i["total"].as_f64().unwrap(), i["runs"]);
+            }
+            if let Some(i) = v["skill"]["instruments"].get(0) {
+                for r in i["top"].as_array().unwrap().iter().take(6) {
+                    println!(
+                        "    {:>7.1}  tier {:>2}  d {:>5.1}  {:>6.2}%  miss {:>3}  notes {:>5}  sp {:>3}  {}",
+                        r["points"].as_f64().unwrap(), r["tier"], r["d"].as_f64().unwrap_or(0.0), r["accuracy"].as_f64().unwrap_or(0.0),
+                        r["missed"], r["notes"], r["speed"], r["name"].as_str().unwrap()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

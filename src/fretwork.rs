@@ -123,9 +123,25 @@ fn calc_tier(d: f64, base: f64, inc: f64) -> u32 {
     if d < base { 0 } else { ((d / base).ln() / inc).floor() as u32 + 1 }
 }
 
+/// Where each scale's tier 1 starts, and the log step from one tier to the next.
+const FRETS_SCALE: (f64, f64) = (7.101, 0.1792);
+const DRUMS_SCALE: (f64, f64) = (10.115, 0.1516);
+
+fn scale(drums: bool) -> (f64, f64) {
+    if drums { DRUMS_SCALE } else { FRETS_SCALE }
+}
+
 /// The open-ended tier for a score (drums have their own scale).
 pub(crate) fn tier_for(drums: bool, d: f64) -> u32 {
-    if drums { calc_tier(d, 10.115, 0.1516) } else { calc_tier(d, 7.101, 0.1792) }
+    let (base, inc) = scale(drums);
+    calc_tier(d, base, inc)
+}
+
+/// The tier as a continuous number (5.5 is halfway through tier 5), so drums and frets can be
+/// compared. Below tier 1 it keeps falling, and goes under 0 for the easiest charts.
+pub(crate) fn level_for(drums: bool, d: f64) -> f64 {
+    let (base, inc) = scale(drums);
+    if d <= 0.0 { 0.0 } else { (d / base).ln() / inc + 1.0 }
 }
 
 /// How a chart's score grows with speed: d x speed^SPEED_POWER. In theory 1 - S_STAM (0.8):
