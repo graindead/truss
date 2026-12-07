@@ -4,6 +4,7 @@
 mod card_png;
 mod fetch;
 mod ratings;
+mod skill;
 mod stats;
 mod versus;
 mod view;

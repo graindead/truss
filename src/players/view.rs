@@ -208,13 +208,18 @@ fn card<'a>(l: &'a Loaded, across: usize, side: Side, other_fc: bool) -> El<'a> 
     let since = word(s, "/player/since");
     let since = chrono::NaiveDate::parse_from_str(since, "%Y-%m-%d").map(|d| d.format("member since %B %Y").to_string()).unwrap_or_default();
     let main = list(s, "/player/instruments").first().map(|i| format!("{} player", instrument(word(i, "/instrument")))).unwrap_or_default();
-    let about = [main, since].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("  ·  ");
+    // On two lines, as next to skill points and the rank there's no room for one (comparing).
+    let about = column![line(main, 13).style(muted), line(since, 13).style(muted)].spacing(1);
     let mut head = row![
         picture,
-        cell(column![line(l.name.clone(), 28).font(crate::BOLD), line(about, 13).style(muted)].spacing(4), Length::Fill),
+        cell(column![line(l.name.clone(), 28).font(crate::BOLD), about].spacing(4), Length::Fill),
     ]
     .spacing(16)
     .align_y(Alignment::Center);
+    if let Some(p) = num(s, "/skill/best") {
+        let label = format!("SKILL  ·  {}", instrument(word(s, "/skill/bestInstrument")).to_uppercase());
+        head = head.push(column![line(label, 11).style(muted), line(skill_points(p), 28).font(crate::BOLD).style(accent)].align_x(Alignment::End));
+    }
     if let Some(r) = num(s, "/player/ranks/totalScore") {
         head = head.push(
             column![line("SCORE RANK", 11).style(muted), line(format!("#{}", thousands(r)), 28).font(crate::BOLD).style(accent)].align_x(Alignment::End),
@@ -265,6 +270,34 @@ fn card<'a>(l: &'a Loaded, across: usize, side: Side, other_fc: bool) -> El<'a> 
     let top = panel(column![label("TOP ARTISTS"), top].spacing(8));
     let foot: El = if across >= 4 { row![hardest, top].spacing(8).into() } else { column![hardest, top].spacing(8).into() };
     column![head, grid, foot].spacing(8).width(Length::Fill).into()
+}
+
+/// Skill points as shown: whole points.
+pub(super) fn skill_points(p: f64) -> String {
+    format!("{} pp", thousands(p.round()))
+}
+
+/// Each instrument's skill points, and the best instrument's top runs.
+fn skill(s: &Value) -> El<'_> {
+    let all = list(s, "/skill/instruments");
+    let Some(best) = all.first() else {
+        return note("No rated runs to count yet.");
+    };
+    let mut totals = Vec::new();
+    for i in all.iter().take(4) {
+        let label = format!("{}, {}", instrument(word(i, "/instrument")), plural(num(i, "/runs").unwrap_or(0.0), "run"));
+        totals.push(tile(num(i, "/total").map_or(String::new(), skill_points), label));
+    }
+    let pts = |r: &Value| show(num(r, "/points"), |p| format!("{p:.1}"));
+    let acc = |r: &Value| pct1(num(r, "/accuracy"));
+    let fc = |r: &Value| if r.pointer("/fc").and_then(Value::as_bool) == Some(true) { "FC".to_string() } else { String::new() };
+    column![
+        tiles(4, totals),
+        line(format!("Top runs on {}", instrument(word(best, "/instrument")).to_lowercase()), 12).style(muted),
+        run_table(list(best, "/top"), &[("Accuracy", acc), ("", fc), ("Points", pts)]),
+    ]
+    .spacing(8)
+    .into()
 }
 
 /// The card's eight numbers, (number, what it is), as on screen and in the saved card.
@@ -568,6 +601,15 @@ fn details(l: &Loaded) -> El<'_> {
         ),
         section("How much is rated", rated, space()),
         section(
+            "Skill points",
+            format!(
+                "Built like osu!'s pp. Each run earns points for how hard the chart is (growing with its tier cubed, more for long charts), cut for each miss or overhit (less on long charts), plus points for accuracy (more with Precision Mode). The total adds the best runs with each worth {}% of the one before, so a few great runs beat many easy ones, plus a small bonus for how many runs count. Rated Expert charts only, normal speed or faster, no modifiers that make the notes easier. Each instrument is counted on its own. Formula {}.",
+                (super::skill::DECAY * 100.0).round(),
+                word(s, "/skill/version"),
+            ),
+            skill(s)
+        ),
+        section(
             "Hardest FCs",
             format!("Rated charts only, normal speed or faster, without modifiers that make the notes easier. Sped-up runs count as harder: their tier is estimated at the speed played. \u{201c}Harder than\u{201d} is the share of rated charts on that instrument with a lower Fretwork score.{unrated}"),
             run_table(list(s, "/hardestFcs"), &[("Harder than", harder), ("Notes", notes), ("Date", date)])
@@ -640,7 +682,9 @@ fn table<'a>(a: &Loaded, b: &Loaded) -> El<'a> {
     let bigs: fn(Option<f64>) -> String = |n| show(n, big);
     let rank: fn(Option<f64>) -> String = |n| show(n, |n| format!("#{}", thousands(n)));
     let tier: fn(Option<f64>) -> String = |n| show(n, |n| format!("tier {n:.0}"));
-    let rows: [Row; 13] = [
+    let pp: fn(Option<f64>) -> String = |n| show(n, skill_points);
+    let rows: [Row; 14] = [
+        ("Skill points", "/skill/best", pp, 1),
         ("Score rank", "/player/ranks/totalScore", rank, -1),
         ("Total score", "/player/stats/totalScore", bigs, 1),
         ("Average accuracy", "/overall/simple", pct, 1),
