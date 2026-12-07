@@ -3,6 +3,16 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.46
+
+- **Skill points (pp):** player pages now show a skill number in the style of osu!'s pp, next to
+  the score rank. Each rated Expert run earns points for how hard the chart is (Fretwork's tier)
+  and how well it was played: misses cost points (less on long charts), long medleys and full
+  albums earn more, and Precision Mode counts as a stricter hit window. A player's total adds
+  their best runs, each worth 95% of the one before, so a few great runs beat many easy ones.
+  Each instrument has its own total; the new Skill points section lists them with each one's top
+  runs, and comparing two players shows both side by side. Unrated charts earn nothing yet.
+
 ## v0.1.45
 
 - **Drop to install:** drag a chart onto the Truss window to install it, for charts shared
