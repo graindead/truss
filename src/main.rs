@@ -3606,7 +3606,7 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let page = column![self.title_bar.view().map(Message::TitleBar), self.view_page()].into();
+        let page = column![self.title_bar.view(self.view_tabs(), Message::TitleBar), self.view_page()].into();
         self.title_bar.frame(page, Message::TitleBar)
     }
 
@@ -3661,6 +3661,31 @@ impl App {
         iced::widget::stack![base, self.view_corner().unwrap_or_else(none)].into()
     }
 
+    /// The page tabs, in the title bar (nothing while first-run setup is showing).
+    fn view_tabs(&self) -> Element<'_, Message> {
+        if self.setup_open {
+            return space().width(0).height(0).into();
+        }
+        let tab = |label: &'static str, screen: Screen| -> Element<'_, Message> {
+            let active = self.screen == screen;
+            button(container(text(label).size(13)).center_y(Length::Fill))
+                .height(Length::Fill)
+                .padding([0, 16])
+                .style(style::tab_button(active))
+                .on_press(Message::ShowScreen(screen))
+                .into()
+        };
+        row![
+            tab("Browse", Screen::Browse),
+            tab("Packs", Screen::Packs),
+            tab("Library", Screen::Library),
+            tab("Tools", Screen::Tools),
+            tab("Settings", Screen::Settings),
+        ]
+        .height(Length::Fill)
+        .into()
+    }
+
     fn view_topbar(&self) -> Element<'_, Message> {
         let like;
         let placeholder = if let Some(l) = self.fw_like() {
@@ -3680,19 +3705,6 @@ impl App {
             .size(14)
             .style(style::search_input);
 
-        // Text tabs; the current page gets a thin accent line under it.
-        let nav = |label: &'static str, screen: Screen| -> Element<'_, Message> {
-            let active = self.screen == screen;
-            column![
-                button(text(label).size(14)).padding([6, 2]).style(style::nav_button(active)).on_press(Message::ShowScreen(screen)),
-                container(space()).height(2).width(Length::Fill).style(move |t: &Theme| container::Style {
-                    background: active.then(|| style::accent(t).into()),
-                    ..Default::default()
-                }),
-            ]
-            .width(Length::Shrink)
-            .into()
-        };
         fn pick<'a>(p: iced::widget::PickList<'a, Opt, &'a [Opt], &'a Opt, Message>) -> iced::widget::PickList<'a, Opt, &'a [Opt], &'a Opt, Message> {
             p.padding([6, 10]).text_size(13).style(style::quiet_pick_list)
         }
@@ -3702,14 +3714,7 @@ impl App {
             let highlighted = self.advanced_open || self.active_advanced.is_some();
             button(text(label).size(13)).padding([6, 12]).style(style::quiet_button(highlighted)).on_press(Message::ToggleAdvanced)
         };
-        let bar = row![
-            nav("Browse", Screen::Browse),
-            nav("Packs", Screen::Packs),
-            nav("Library", Screen::Library),
-            nav("Tools", Screen::Tools),
-            nav("Settings", Screen::Settings),
-            search,
-        ]
+        let bar = row![search]
         .push(self.update_button())
         .spacing(14)
         .align_y(Alignment::Center);
@@ -3775,7 +3780,7 @@ impl App {
 
     /// Put the search filters on their own row so the search box keeps its room.
     fn narrow_topbar(&self) -> bool {
-        self.win.width < 1180.0
+        self.win.width < 860.0
     }
 
     fn view_browse(&self) -> Element<'_, Message> {
