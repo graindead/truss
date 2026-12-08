@@ -3,10 +3,10 @@
 //! paints its own title bar solid). Drag it to move the window, double-click it to maximize.
 
 use iced::widget::{button, column, container, image, mouse_area, row, space, stack, text};
-use iced::{Alignment, Background, Color, Element, Font, Length, Task, Theme, window};
+use iced::{Background, Color, Element, Font, Length, Task, Theme, window};
 
-/// Height of the bar, in logical pixels.
-const HEIGHT: f32 = 32.0;
+/// Height of the bar, in logical pixels (room for the page tabs, which sit in it).
+const HEIGHT: f32 = 40.0;
 /// Windows' own icon font (Windows 10 and 11), for the caption button glyphs.
 const GLYPHS: Font = Font::with_name("Segoe MDL2 Assets");
 
@@ -59,27 +59,27 @@ impl TitleBar {
         window::oldest().and_then(window::is_maximized).map(Msg::Maximized)
     }
 
-    pub fn view(&self) -> Element<'_, Msg> {
-        let mut title = row![].spacing(8).align_y(Alignment::Center).padding([0, 12]);
-        if let Some(icon) = &self.icon {
-            title = title.push(image(icon.clone()).width(16).height(16));
-        }
-        title = title.push(text("Truss").size(12).style(|t: &Theme| text::Style { color: Some(muted(t)) }));
-        // The empty part of the bar is what moves the window.
-        let grip = mouse_area(container(title).width(Length::Fill).height(Length::Fill).align_y(Alignment::Center))
-            .on_press(Msg::Drag)
-            .on_double_click(Msg::ToggleMaximize);
+    /// The bar, with the app's page tabs (`tabs`) after the icon, as in Bridge.
+    pub fn view<'a, M: 'a>(&'a self, tabs: Element<'a, M>, wrap: fn(Msg) -> M) -> Element<'a, M> {
+        // The icon and the empty part of the bar are what move the window.
+        let drag = |e: Element<'a, Msg>| -> Element<'a, M> {
+            Element::from(mouse_area(e).on_press(Msg::Drag).on_double_click(Msg::ToggleMaximize)).map(wrap)
+        };
+        let icon: Element<'a, Msg> = match &self.icon {
+            Some(icon) => container(image(icon.clone()).width(16).height(16)).padding([0, 14]).center_y(Length::Fill).into(),
+            None => space().width(14).into(),
+        };
+        let gap: Element<'a, Msg> = container(space()).width(Length::Fill).height(Length::Fill).into();
 
         // Segoe MDL2 glyphs: ChromeMinimize, ChromeMaximize / ChromeRestore, ChromeClose.
         let max_glyph = if self.maximized { '\u{E923}' } else { '\u{E922}' };
-        row![
-            grip,
+        let captions: Element<'a, Msg> = row![
             caption('\u{E921}', Msg::Minimize, false),
             caption(max_glyph, Msg::ToggleMaximize, false),
             caption('\u{E8BB}', Msg::Close, true),
         ]
-        .height(HEIGHT)
-        .into()
+        .into();
+        row![drag(icon), tabs, drag(gap), captions.map(wrap)].height(HEIGHT).into()
     }
 }
 
