@@ -3,6 +3,13 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.47
+
+- **Tabs in the title bar:** Browse, Packs, Library, Tools and Settings now sit in the title bar,
+  like Bridge, so the search box gets the whole row below them.
+- **Overstrums:** a player's Near-FCs say overstrums for guitar and the like, and overhits for
+  drums (they said overhits for everything).
+
 ## v0.1.46
 
 - **Skill points (pp):** player pages now show a skill number in the style of osu!'s pp, next to
