@@ -585,6 +585,16 @@ fn details(l: &Loaded) -> El<'_> {
     let harder = |r: &Value| pct1(num(r, "/harderThan"));
     let missed = |r: &Value| count(num(r, "/missed"));
     let over = |r: &Value| count(num(r, "/excess"));
+    // Extra notes played: overstrums on frets, overhits on drums (Clone Hero's own words).
+    let drums = |r: &Value| word(r, "/instrument").contains("drums");
+    let near = list(s, "/nearFcs");
+    let (over_head, over_word) = if !near.is_empty() && near.iter().all(drums) {
+        ("Overhits", "overhits")
+    } else if near.iter().any(drums) {
+        ("Overs", "overstrums or overhits")
+    } else {
+        ("Overstrums", "overstrums")
+    };
     let tiers = list(s, "/tiers");
     let mut by_tier = column![].spacing(8);
     for t in tiers {
@@ -603,7 +613,7 @@ fn details(l: &Loaded) -> El<'_> {
         section(
             "Skill points",
             format!(
-                "Built like osu!'s pp. Each run earns points for how hard the chart is (growing with its tier cubed, more for long charts), cut for each miss or overhit (less on long charts), plus points for accuracy (more with Precision Mode). The total adds the best runs with each worth {}% of the one before, so a few great runs beat many easy ones, plus a small bonus for how many runs count. Rated Expert charts only, normal speed or faster, no modifiers that make the notes easier. Each instrument is counted on its own. Formula {}.",
+                "Built like osu!'s pp. Each run earns points for how hard the chart is (growing with its tier cubed, more for long charts), cut for each miss, overstrum or overhit (less on long charts), plus points for accuracy (more with Precision Mode). The total adds the best runs with each worth {}% of the one before, so a few great runs beat many easy ones, plus a small bonus for how many runs count. Rated Expert charts only, normal speed or faster, no modifiers that make the notes easier. Each instrument is counted on its own. Formula {}.",
                 (super::skill::DECAY * 100.0).round(),
                 word(s, "/skill/version"),
             ),
@@ -622,11 +632,11 @@ fn details(l: &Loaded) -> El<'_> {
         section(
             "Near-FCs",
             format!(
-                "Never full-comboed, with {} or fewer misses and overhits together ({} in all). Closest first.",
+                "Never full-comboed, with {} or fewer misses and {over_word} together ({} in all). Closest first.",
                 count(num(s, "/nearFcLimit")),
                 count(num(s, "/nearFcCount"))
             ),
-            run_table(list(s, "/nearFcs"), &[("Missed", missed), ("Overhits", over), ("Accuracy", acc)])
+            run_table(list(s, "/nearFcs"), &[("Missed", missed), (over_head, over), ("Accuracy", acc)])
         ),
         section("Longest FCs", "By number of notes, rated or not.", run_table(list(s, "/longestFcs"), &[("Notes", notes), ("Date", date)])),
         section("Accuracy by tier", "Normal speed, no modifiers, Expert, rated charts only. Tiers keep going past 6.", by_tier),
