@@ -45,6 +45,9 @@ struct GhRelease {
     #[serde(default)]
     prerelease: bool,
     assets: Vec<GhAsset>,
+    /// The release notes (markdown).
+    #[serde(default)]
+    body: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -134,6 +137,32 @@ pub async fn latest(repo: &str, file: &str) -> Result<Option<Latest>, String> {
     if rel.draft || rel.prerelease {
         return Ok(None);
     }
+    release_file(&rel, file).map(Some)
+}
+
+/// Every published release of `repo` (newest first, at most 50) that has `file` with a checksum,
+/// with its release notes. Drafts, pre-releases and releases still building are left out.
+pub async fn releases(repo: &str, file: &str) -> Result<Vec<(Latest, String)>, String> {
+    let r = HTTP
+        .get(format!("https://api.github.com/repos/{repo}/releases?per_page=50"))
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("Couldn't reach GitHub: {e}"))?;
+    if !r.status().is_success() {
+        return Err(format!("GitHub returned {}", r.status()));
+    }
+    let all: Vec<GhRelease> = r.json().await.map_err(|e| format!("Unexpected answer from GitHub: {e}"))?;
+    Ok(all
+        .iter()
+        .filter(|r| !r.draft && !r.prerelease)
+        .filter_map(|r| Some((release_file(r, file).ok()?, r.body.clone().unwrap_or_default())))
+        .collect())
+}
+
+/// A release's `file`: where it is and how to check it.
+fn release_file(rel: &GhRelease, file: &str) -> Result<Latest, String> {
     let asset = |n: &str| rel.assets.iter().find(|a| a.name.eq_ignore_ascii_case(n));
     let Some(f) = asset(file) else {
         return Err(format!("Release {} has no {file} yet (it may still be building).", rel.tag_name));
@@ -145,13 +174,13 @@ pub async fn latest(repo: &str, file: &str) -> Result<Option<Latest>, String> {
         (None, Some(s)) => Checksum::File(s.browser_download_url.clone()),
         (None, None) => return Err(format!("Release {} has no checksum for {file}, so it can't be checked.", rel.tag_name)),
     };
-    Ok(Some(Latest {
+    Ok(Latest {
         version: rel.tag_name.trim_start_matches(['v', 'V']).to_string(),
         page_url: rel.html_url.clone(),
         file_url: f.browser_download_url.clone(),
         sha,
         size: f.size,
-    }))
+    })
 }
 
 /// A release file's SHA-256 (lowercase hex), from its `.sha256` file.
