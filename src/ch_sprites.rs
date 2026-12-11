@@ -136,11 +136,14 @@ fn game_names() -> Vec<(String, Vec<String>, bool)> {
         ("drums/drumNote_Tom_Regular_Base", "head"),
         ("drums/drumNote_Tom_Regular_Body", "body"),
         ("drums/drumNote_Tom_SP_Body1", "body0001"),
-        ("drums/drumNote_Tom_Shine4", "shine04"),
+        // The game has two sets of frames named shine00-15, a tom's (ring-shaped) and a
+        // cymbal's (flat, with a streak off one side), and which comes first differs from frame
+        // to frame: shine04#2 is a tom's, shine11#2 a cymbal's.
+        ("drums/drumNote_Tom_Shine4", "shine04#2"),
         ("drums/drumNote_Cymbal_Regular_Base", "cap"),
         ("drums/drumNote_Cymbal_Regular_Body", "body#2"),
         ("drums/drumNote_Cymbal_SP_Glow1", "starcym_01"),
-        ("drums/drumNote_Cymbal_Shine12", "shine11"),
+        ("drums/drumNote_Cymbal_Shine12", "shine11#2"),
         ("drums/drumNote_Kick_Base", "kickbase"),
         ("drums/drumNote_Kick_Body", "Kickbody"),
         ("drums/drumNote_Kick_Shine8", "Kickshine08"),
@@ -369,7 +372,7 @@ fn from_game(install: &std::path::Path) -> Result<(HashMap<String, RgbaImage>, H
 // ---------- The game's pictures, read once and kept ----------
 
 /// Bumped when what's read from the game (or how it's prepared) changes, so it's read again.
-const GAME_CACHE_VERSION: u32 = 1;
+const GAME_CACHE_VERSION: u32 = 2;
 
 fn game_cache_dir() -> Option<PathBuf> {
     crate::settings::cache_dir().map(|d| d.join("ch-game"))
@@ -697,14 +700,14 @@ pub struct Built {
 
 /// A row across one of the game's sustain pictures: what a sustain looks like across its
 /// width, all along it (three rows of it, so smooth sampling never reaches past it).
-fn cross_section(img: &RgbaImage, at: f32) -> RgbaImage {
+pub(crate) fn cross_section(img: &RgbaImage, at: f32) -> RgbaImage {
     let y = ((img.height() as f32 * at) as u32).min(img.height() - 1);
     let row = image::imageops::crop_imm(img, 0, y, img.width(), 1).to_image();
     RgbaImage::from_fn(img.width(), 3, |x, _| *row.get_pixel(x, 0))
 }
 
 /// The top of a sustain picture, `rows` tall: its rounded end (the picture's top border).
-fn sustain_end(img: &RgbaImage, rows: u32) -> RgbaImage {
+pub(crate) fn sustain_end(img: &RgbaImage, rows: u32) -> RgbaImage {
     image::imageops::crop_imm(img, 0, 0, img.width(), rows.min(img.height())).to_image()
 }
 
@@ -1355,3 +1358,4 @@ mod tests {
         assert!(g.notes.iter().any(|n| n.ty == nt::OPEN) && d.notes.iter().any(|n| n.ty == nt::KICK));
     }
 }
+
