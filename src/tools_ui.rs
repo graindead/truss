@@ -1,5 +1,5 @@
-//! The Tools page: Player Stats, Pathing (Star Power paths), the Profile Editor, Color Profiles,
-//! the Scene Switcher, Themes and Repair bad songs (and the Issue scanner, hidden for now).
+//! The Tools page: Pathing (Star Power paths), the Profile Editor, Color Profiles, the Scene
+//! Switcher, Themes and Repair bad songs (and the Issue scanner, hidden for now).
 
 use crate::vlist::VList;
 use futures::{SinkExt, channel::mpsc::Sender};
@@ -15,13 +15,12 @@ pub(crate) const ISSUE_SCANNER_ENABLED: bool = false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
+    #[default]
     Paths,
     Scenes,
     Themes,
     Colors,
     Repair,
-    #[default]
-    Players,
     Profile,
     Issues,
 }
@@ -404,7 +403,6 @@ impl Page {
                 self.tab = t;
                 let task = match t {
                     Tab::Colors => self.colors.opened().map(Msg::Colors),
-                    Tab::Players => self.players.opened(cx.account).map(Msg::Players),
                     Tab::Profile => {
                         self.profile.opened();
                         Task::none()
@@ -454,12 +452,21 @@ impl Page {
     /// The Tools page was opened again: the colour editor, if it's the tab shown, gets its
     /// pictures back.
     /// (Also when the page is first opened: the tab it starts on loads what it shows.)
-    pub fn shown(&mut self, account: Option<u64>) -> Task<Msg> {
+    pub fn shown(&mut self) -> Task<Msg> {
         match self.tab {
             Tab::Colors => self.colors.opened().map(Msg::Colors),
-            Tab::Players => self.players.opened(account).map(Msg::Players),
             _ => Task::none(),
         }
+    }
+
+    /// Player stats, which have a top tab of their own (Stats) but keep their state here.
+    pub fn stats_view<'a>(&'a self, cx: &Ctx<'a>) -> Element<'a, Msg> {
+        self.players.view(cx.account).map(Msg::Players)
+    }
+
+    /// The Stats tab was opened: the player page loads the account's stats.
+    pub fn stats_shown(&mut self, account: Option<u64>) -> Task<Msg> {
+        self.players.opened(account).map(Msg::Players)
     }
 
     pub fn subscription(&self, preview_fps: u32) -> Subscription<Msg> {
@@ -473,7 +480,6 @@ impl Page {
     pub fn view<'a>(&'a self, cx: &Ctx<'a>) -> Element<'a, Msg> {
         let tab = |label: &'static str, t: Tab| crate::style::tab(label, self.tab == t, 14, Msg::Tab(t));
         let mut tab_row = row![
-            tab("Player Stats", Tab::Players),
             tab("Pathing", Tab::Paths),
             tab("Profile Editor", Tab::Profile),
             tab("Color Profiles", Tab::Colors),
@@ -492,7 +498,6 @@ impl Page {
             Tab::Themes => self.themes.view(&cx.settings.custom_themes, cx.theme, cx.glass_window).map(Msg::Themes),
             Tab::Colors => self.colors.view(cx.settings).map(Msg::Colors),
             Tab::Repair => self.repair.view(cx.settings).map(Msg::Repair),
-            Tab::Players => self.players.view(cx.account).map(Msg::Players),
             Tab::Profile => self.profile.view().map(Msg::Profile),
         };
         column![tabs, rule::horizontal(1).style(crate::style::rule), body].height(Length::Fill).into()

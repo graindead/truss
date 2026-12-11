@@ -365,6 +365,8 @@ enum Screen {
     Packs,
     Library,
     Tools,
+    /// Player stats (kept with the Tools page's state, shown as a tab of their own).
+    Stats,
     Settings,
 }
 
@@ -3440,7 +3442,10 @@ impl App {
                     }
                 }
                 if changed && s == Screen::Tools {
-                    tasks.push(self.tools_page.shown(self.score_account()).map(Message::ToolsPage));
+                    tasks.push(self.tools_page.shown().map(Message::ToolsPage));
+                }
+                if changed && s == Screen::Stats {
+                    tasks.push(self.tools_page.stats_shown(self.score_account()).map(Message::ToolsPage));
                 }
                 if s == Screen::Library {
                     tasks.push(self.fetch_scores());
@@ -3644,6 +3649,7 @@ impl App {
             Screen::Settings => self.view_settings(),
             Screen::Library => self.library_page.view(&self.library_ctx(), self.library_details_view().map(|d| (self.library_details_height(), d))),
             Screen::Tools => self.tools_page.view(&self.tools_ctx()).map(Message::ToolsPage),
+            Screen::Stats => self.tools_page.stats_view(&self.tools_ctx()).map(Message::ToolsPage),
             Screen::Packs => {
                 let status = self.pack_states();
                 let downloads: Vec<packs::DlRow> = self
@@ -3705,6 +3711,7 @@ impl App {
             tab("Packs", Screen::Packs),
             tab("Library", Screen::Library),
             tab("Tools", Screen::Tools),
+            tab("Stats", Screen::Stats),
             tab("Settings", Screen::Settings),
         ]
         .height(Length::Fill)
