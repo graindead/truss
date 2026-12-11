@@ -3,6 +3,15 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.48
+
+- **FST versions:** Settings now lists every FST release, each with the Clone Hero build it works
+  with, and shows which build your game is. Install or switch to any version, older ones too, so
+  you don't have to update Clone Hero to keep using FST. If the installed FST is for a different
+  build, Settings says so and names the one to pick.
+- **Color profile editor:** sustains are drawn with Clone Hero's own sustain art, and drum toms
+  no longer show a stray streak (toms and cymbals had each other's shine).
+
 ## v0.1.47
 
 - **Tabs in the title bar:** Browse, Packs, Library, Tools and Settings now sit in the title bar,
