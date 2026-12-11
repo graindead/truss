@@ -503,8 +503,11 @@ struct App {
     /// The last rescan asked of Clone Hero: where it is, when it was asked (for the timeout),
     /// the time FST's answer must be newer than, and where that answer is written.
     fst_rescan: Option<FstRescan>,
-    /// FST's latest release, once checked (Settings > Directories).
-    fst_latest: Option<Result<fst::Latest, String>>,
+    /// FST's releases, once checked (Settings > Directories), and the version picked from them.
+    fst_releases: Option<Result<Vec<fst::Release>, String>>,
+    fst_pick: Option<String>,
+    /// The build of the Clone Hero Truss found (read with what's in its folder).
+    fst_game: Option<String>,
     /// What's in Clone Hero's folder (read when Settings opens and after installing).
     fst_installed: Option<fst::Installed>,
     /// Installing or updating FST, and how the last try went.
@@ -719,9 +722,11 @@ enum Message {
     FstPoll,
     /// Browse's Rescan button (in My level's place while Clone Hero runs with FST).
     RescanCloneHero,
-    /// FST's latest release on GitHub (checked when Settings opens).
-    FstLatest(Result<fst::Latest, String>),
-    /// Settings > Directories: install or update FST in Clone Hero's folder.
+    /// FST's releases on GitHub (checked when Settings opens).
+    FstReleases(Result<Vec<fst::Release>, String>),
+    /// Settings > Directories: an FST version picked in its list.
+    FstPick(FstChoice),
+    /// Settings > Directories: install the picked FST version in Clone Hero's folder.
     InstallFst,
     /// Settings > Directories: remove FST (once to arm, again to remove).
     RemoveFst,
@@ -754,6 +759,19 @@ enum Message {
 /// Chart preview frame-rate option (0 = match display).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct FpsChoice(u32);
+
+/// An FST version in Settings' list: "v2.0.0 · for Clone Hero 1.1.0.6169".
+#[derive(Debug, Clone, PartialEq)]
+struct FstChoice {
+    version: String,
+    label: String,
+}
+
+impl std::fmt::Display for FstChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
 
 /// A Clone Hero account in the Settings list: its name, else its number.
 #[derive(Debug, Clone, PartialEq)]
@@ -1025,7 +1043,9 @@ impl App {
             library_busy: false,
             fst_detected: false,
             fst_rescan: None,
-            fst_latest: None,
+            fst_releases: None,
+            fst_pick: None,
+            fst_game: None,
             fst_installed: None,
             fst_installing: false,
             fst_install_result: None,
@@ -2772,15 +2792,20 @@ impl App {
                 self.ask_clone_hero_rescan();
                 Task::none()
             }
-            Message::FstLatest(r) => {
-                self.fst_latest = Some(r);
+            Message::FstReleases(r) => {
+                self.fst_releases = Some(r);
+                Task::none()
+            }
+            Message::FstPick(c) => {
+                self.fst_pick = Some(c.version);
+                self.fst_install_result = None;
                 Task::none()
             }
             Message::InstallFst => {
-                let (Some(ch), Some(Ok(latest))) = (ch_sprites::find_install(), self.fst_latest.clone()) else { return Task::none() };
+                let (Some(ch), Some(chosen)) = (ch_sprites::find_install(), self.fst_chosen().cloned()) else { return Task::none() };
                 self.fst_installing = true;
                 self.fst_install_result = None;
-                Task::perform(fst::install(ch, latest), Message::FstInstalled)
+                Task::perform(fst::install(ch, chosen), Message::FstInstalled)
             }
             Message::RemoveFst => {
                 let Some(ch) = ch_sprites::find_install() else { return Task::none() };
@@ -2799,7 +2824,7 @@ impl App {
             Message::FstInstalled(r) => {
                 self.fst_installing = false;
                 self.fst_install_result = Some(r);
-                self.fst_installed = ch_sprites::find_install().map(|ch| fst::installed(&ch));
+                self.read_fst_folder();
                 Task::none()
             }
             Message::FstPoll => {
@@ -3409,9 +3434,9 @@ impl App {
                     tasks.push(self.packs_page.opened().map(Message::PacksPage));
                 }
                 if s == Screen::Settings {
-                    self.fst_installed = ch_sprites::find_install().map(|ch| fst::installed(&ch));
-                    if !matches!(self.fst_latest, Some(Ok(_))) && self.fst_installed.is_some() {
-                        tasks.push(Task::perform(fst::latest(), Message::FstLatest));
+                    self.read_fst_folder();
+                    if !matches!(self.fst_releases, Some(Ok(_))) && self.fst_installed.is_some() {
+                        tasks.push(Task::perform(fst::releases(), Message::FstReleases));
                     }
                 }
                 if changed && s == Screen::Tools {
@@ -4264,36 +4289,79 @@ impl App {
         r.into()
     }
 
-    /// The FST mod in Clone Hero's folder: what's there, and Install / Update from its GitHub
-    /// releases. Nothing when Truss doesn't know where Clone Hero is.
+    /// What's in Clone Hero's folder, and which build the game is (for FST's settings).
+    fn read_fst_folder(&mut self) {
+        let ch = ch_sprites::find_install();
+        self.fst_installed = ch.as_deref().map(fst::installed);
+        self.fst_game = ch.as_deref().and_then(fst::game_version);
+    }
+
+    /// The FST release that's installed, if it's one of the releases.
+    fn fst_current(&self) -> Option<&fst::Release> {
+        let Some(fst::Installed::Fst { sha256, .. }) = &self.fst_installed else { return None };
+        self.fst_releases.as_ref()?.as_ref().ok()?.iter().find(|r| r.sha256 == *sha256)
+    }
+
+    /// The FST version showing in the list: the one picked, else the installed one, else the
+    /// newest for this Clone Hero's build, else the newest. Never forces the newest on anyone:
+    /// each FST version only works with one build of the game.
+    fn fst_chosen(&self) -> Option<&fst::Release> {
+        let all = self.fst_releases.as_ref()?.as_ref().ok()?;
+        let picked = self.fst_pick.as_ref().and_then(|v| all.iter().find(|r| r.release.version == *v));
+        let for_game = || all.iter().find(|r| r.game.is_some() && r.game == self.fst_game);
+        picked.or_else(|| self.fst_current()).or_else(for_game).or_else(|| all.first())
+    }
+
+    /// The FST mod in Clone Hero's folder: what's there, a list of its releases (each says which
+    /// Clone Hero build it's for) to install any of them, and Remove. Nothing when Truss doesn't
+    /// know where Clone Hero is.
     fn fst_setting(&self) -> Element<'static, Message> {
         let Some(have) = self.fst_installed.clone() else { return space().width(0).height(0).into() };
-        let latest = match &self.fst_latest {
-            Some(Ok(l)) => Some(l.clone()),
-            _ => None,
+        let muted = |t: &Theme| text::Style { color: Some(style::muted(t)) };
+        let all: &[fst::Release] = match &self.fst_releases {
+            Some(Ok(v)) => v,
+            _ => &[],
         };
-        let current = match (&have, &latest) {
-            (fst::Installed::Fst { sha256, .. }, Some(l)) => *sha256 == l.sha256,
-            _ => false,
-        };
-        let status = match (&have, &self.fst_latest) {
+        let current = self.fst_current();
+        let chosen = self.fst_chosen();
+        let for_game = |r: &fst::Release| r.game.is_some() && r.game == self.fst_game;
+        let status = match (&have, current) {
             (fst::Installed::Other, _) => "Clone Hero's folder has a winhttp.dll from another mod, so FST can't go alongside it.".to_string(),
-            (fst::Installed::Fst { .. }, Some(Ok(l))) if current => format!("Installed and up to date (v{})", l.release.version),
-            (fst::Installed::Fst { version, .. }, Some(Ok(l))) => {
-                format!("Installed{}; v{} is available", version.as_ref().map_or(String::new(), |v| format!(" (v{v})")), l.release.version)
-            }
-            (fst::Installed::Fst { version, .. }, _) => format!("Installed{}", version.as_ref().map_or(String::new(), |v| format!(" (v{v})"))),
+            (fst::Installed::Fst { .. }, Some(r)) => format!(
+                "Installed: v{}{}",
+                r.release.version,
+                r.game.as_ref().map_or(String::new(), |g| format!(", for Clone Hero v{g}"))
+            ),
+            (fst::Installed::Fst { version, .. }, None) => format!("Installed{}", version.as_ref().map_or(String::new(), |v| format!(" (v{v})"))),
             (fst::Installed::None, _) => "Not installed".to_string(),
+        };
+        let game = match &self.fst_game {
+            Some(g) => format!("Your Clone Hero is v{g}. "),
+            None => String::new(),
         };
         let mut info = column![
             text("FST mod (Faster Scanning Thing)").size(13),
             text(status).size(12),
-            text("Faster song scans, F9 to rescan, and Rescan from Truss. Clone Hero v1.1.0.6161 only.")
+            text(format!("Faster song scans, F9 to rescan, and Rescan from Truss. {game}Each FST version works with one Clone Hero build, so you don't need the newest of either."))
                 .size(11)
-                .style(|t: &Theme| text::Style { color: Some(style::muted(t)) }),
+                .style(muted),
         ]
         .spacing(2);
-        if let Some(Err(e)) = &self.fst_latest {
+        // The installed FST is for another build of the game: it does nothing there.
+        if let (Some(r), Some(g)) = (current, &self.fst_game)
+            && r.game.as_ref().is_some_and(|rg| rg != g)
+        {
+            let fix = match all.iter().find(|r| for_game(r)) {
+                Some(m) => format!("pick v{} to use it", m.release.version),
+                None => "no FST release is for this build yet".to_string(),
+            };
+            info = info.push(text(format!("This FST is for another Clone Hero build, so it does nothing on yours: {fix}.")).size(11).style(text::danger));
+        } else if let (Some(r), Some(newer)) = (current, all.iter().find(|r| for_game(r))) {
+            if newer.release.version != r.release.version && for_game(r) {
+                info = info.push(text(format!("v{} is out for your build.", newer.release.version)).size(11).style(muted));
+            }
+        }
+        if let Some(Err(e)) = &self.fst_releases {
             info = info.push(text(format!("Couldn't check GitHub: {e}")).size(11).style(text::danger));
         }
         match &self.fst_install_result {
@@ -4301,15 +4369,34 @@ impl App {
             Some(Err(e)) => info = info.push(text(e.clone()).size(11).style(text::danger)),
             None => {}
         }
-        let mut r = row![info.width(Length::Fill)].spacing(10).align_y(Alignment::Center);
-        let action = match have {
-            fst::Installed::None => Some("Install FST"),
-            fst::Installed::Fst { .. } if latest.is_some() && !current => Some("Update FST"),
-            _ => None,
-        };
-        if let (Some(label), Some(_)) = (action, &latest) {
-            let label = if self.fst_installing { "Installing…" } else { label };
-            r = r.push(button(text(label).size(12)).padding([4, 10]).style(button::primary).on_press_maybe((!self.fst_installing).then_some(Message::InstallFst)));
+        // The list and buttons go on a row of their own under the text, which keeps its width.
+        let mut r = row![].spacing(10).align_y(Alignment::Center);
+        if !all.is_empty() && have != fst::Installed::Other {
+            let choice = |x: &fst::Release| {
+                let game = x.game.as_ref().map_or("Clone Hero build not stated".to_string(), |g| format!("for Clone Hero {g}"));
+                let mut marks = Vec::new();
+                if current.is_some_and(|c| c.sha256 == x.sha256) {
+                    marks.push("installed");
+                }
+                if for_game(x) && all.iter().find(|r| for_game(r)).is_some_and(|n| n.sha256 == x.sha256) {
+                    marks.push("best for yours");
+                }
+                let marks = if marks.is_empty() { String::new() } else { format!("  ({})", marks.join(", ")) };
+                FstChoice { version: x.release.version.clone(), label: format!("v{} · {game}{marks}", x.release.version) }
+            };
+            let options: Vec<FstChoice> = all.iter().map(choice).collect();
+            let selected = chosen.map(choice);
+            r = r.push(pick_list(options, selected, Message::FstPick).text_size(12).padding([4, 8]));
+            if let Some(c) = chosen.filter(|c| current.is_none_or(|cur| cur.sha256 != c.sha256)) {
+                let label = if self.fst_installing {
+                    "Installing…".to_string()
+                } else if matches!(have, fst::Installed::None) {
+                    "Install".to_string()
+                } else {
+                    format!("Switch to v{}", c.release.version)
+                };
+                r = r.push(button(text(label).size(12)).padding([4, 10]).style(button::primary).on_press_maybe((!self.fst_installing).then_some(Message::InstallFst)));
+            }
         }
         if matches!(have, fst::Installed::Fst { .. }) {
             // Like Delete: a second click confirms (back to "Remove" after 5 seconds).
@@ -4321,8 +4408,9 @@ impl App {
                     .on_press_maybe((!self.fst_installing).then_some(Message::RemoveFst)),
             );
         }
+        r = r.push(space().width(Length::Fill));
         r = r.push(button(text("Releases ↗").size(12)).padding([4, 10]).style(crate::style::subtle).on_press(Message::OpenUrl(fst::RELEASES.into())));
-        r.into()
+        column![info.width(Length::Fill), r].spacing(8).into()
     }
 
     /// The issue scanner's folders: the one it checks (`sheet` false), where its spreadsheet goes.

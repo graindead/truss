@@ -226,17 +226,75 @@ pub fn installed(ch: &Path) -> Installed {
     Installed::Fst { sha256: crate::updater::sha256_hex(&bytes), version }
 }
 
-/// FST's latest release, and its dll's SHA-256.
+/// One of FST's releases: its dll, that file's SHA-256, and the Clone Hero build it's for.
 #[derive(Debug, Clone)]
-pub struct Latest {
+pub struct Release {
     pub release: crate::updater::Latest,
     pub sha256: String,
+    /// As in "1.1.0.6169", from the release notes; None if they don't say.
+    pub game: Option<String>,
 }
 
-pub async fn latest() -> Result<Latest, String> {
-    let release = crate::updater::latest(REPO, DLL).await?.ok_or("FST has no releases yet")?;
-    let sha256 = release.sha.get().await?;
-    Ok(Latest { release, sha256 })
+/// FST's releases, newest first. Releases whose checksum can't be read are left out.
+pub async fn releases() -> Result<Vec<Release>, String> {
+    let all = crate::updater::releases(REPO, DLL).await?;
+    let checked = futures::future::join_all(all.into_iter().map(|(release, notes)| async move {
+        let sha256 = release.sha.get().await.ok()?;
+        Some(Release { release, sha256, game: game_in_notes(&notes) })
+    }))
+    .await;
+    let v: Vec<Release> = checked.into_iter().flatten().collect();
+    if v.is_empty() { Err("FST has no releases yet".into()) } else { Ok(v) }
+}
+
+/// The Clone Hero build a release's notes say it works with: "Only works with Clone Hero
+/// v1.1.0.6169" in its Install part (other builds may be named elsewhere, as one to stay on).
+fn game_in_notes(notes: &str) -> Option<String> {
+    let after = |marker: &str| -> Option<String> {
+        let rest = &notes[notes.find(marker)? + marker.len()..];
+        let v: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        let v = v.trim_end_matches('.');
+        (v.split('.').count() >= 3).then(|| v.to_string())
+    };
+    after("Only works with Clone Hero v").or_else(|| after("For Clone Hero v"))
+}
+
+/// The build of the Clone Hero in folder `ch` (as in "1.1.0.6169"), from its game settings file,
+/// where Unity keeps the game's version.
+pub fn game_version(ch: &Path) -> Option<String> {
+    let bytes = std::fs::read(crate::unity_assets::data_folder(ch)?.join("globalgamemanagers")).ok()?;
+    version_in(&bytes)
+}
+
+/// The first "a.b.c.dddd" (four numbers, the last at least four digits) in `bytes`.
+fn version_in(bytes: &[u8]) -> Option<String> {
+    let num = |b: &[u8], i: usize| -> usize { b[i..].iter().take_while(|c| c.is_ascii_digit()).count() };
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_digit() && bytes[i - 1] != b'.') {
+            let (mut j, mut parts) = (i, Vec::new());
+            loop {
+                let n = num(bytes, j);
+                if n == 0 || n > 6 {
+                    break;
+                }
+                parts.push(j..j + n);
+                j += n;
+                if parts.len() == 4 || bytes.get(j) != Some(&b'.') {
+                    break;
+                }
+                j += 1;
+            }
+            let ends_clean = bytes.get(j).is_none_or(|c| !c.is_ascii_digit() && *c != b'.');
+            if parts.len() == 4 && parts[3].len() >= 4 && ends_clean {
+                return Some(String::from_utf8_lossy(&bytes[i..j]).into_owned());
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 /// Whether a running Clone Hero is using the folder `ch` (its dll is locked while it runs).
@@ -245,17 +303,18 @@ fn running_in(ch: &Path) -> bool {
     running_game_folders().iter().any(|d| same(d))
 }
 
-/// Installs or updates FST in Clone Hero's folder `ch`: downloads the release's dll, checks it
+/// Installs FST `chosen` in Clone Hero's folder `ch` (any version, newer or older than what's
+/// there): downloads the release's dll, checks it
 /// against its SHA-256, and swaps it in (the old one is kept as `winhttp.dll.old` until the new
 /// one is in place). Never touches a `winhttp.dll` that isn't FST, or the Songs folder.
-pub async fn install(ch: PathBuf, latest: Latest) -> Result<String, String> {
+pub async fn install(ch: PathBuf, chosen: Release) -> Result<String, String> {
     if installed(&ch) == Installed::Other {
         return Err("Clone Hero's folder has a winhttp.dll from another mod, so FST wasn't installed over it.".into());
     }
     if running_in(&ch) {
         return Err("Close Clone Hero first (it holds FST's file while it runs).".into());
     }
-    let bytes = crate::updater::download_checked(&latest.release.file_url, &latest.sha256, MAX_DLL).await?;
+    let bytes = crate::updater::download_checked(&chosen.release.file_url, &chosen.sha256, MAX_DLL).await?;
     if !is_fst(&bytes) {
         return Err("The downloaded file doesn't look like FST, so it wasn't installed.".into());
     }
@@ -277,7 +336,7 @@ pub async fn install(ch: PathBuf, latest: Latest) -> Result<String, String> {
         return Err(format!("Couldn't install FST: {e}"));
     }
     let _ = std::fs::remove_file(&old);
-    Ok(format!("{} FST v{}. It starts with Clone Hero.", if had { "Updated to" } else { "Installed" }, latest.release.version))
+    Ok(format!("{} FST v{}. It starts with Clone Hero.", if had { "Switched to" } else { "Installed" }, chosen.release.version))
 }
 
 /// Removes FST from Clone Hero's folder `ch`: its dll (only if it is FST's), and its log and
@@ -297,6 +356,18 @@ pub async fn remove(ch: PathBuf) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_builds() {
+        let v2 = "**For Clone Hero v1.1.0.6169.** If you're still on v1.1.0.6161, keep FST v1.9.0.\n\n## Install\n\nOnly works with Clone Hero v1.1.0.6169 (64-bit Windows).";
+        assert_eq!(game_in_notes(v2).as_deref(), Some("1.1.0.6169"));
+        assert_eq!(game_in_notes("Only works with Clone Hero v1.1.0.6161.").as_deref(), Some("1.1.0.6161"));
+        assert_eq!(game_in_notes("**For Clone Hero v1.2.0.7000.** Nothing else.").as_deref(), Some("1.2.0.7000"));
+        assert_eq!(game_in_notes("First release."), None);
+        let file = b"\x00\x002022.3.62f2\x00\x0a\x00\x00\x001.1.0.6169\x00\x00 10.0.1 1.2.3.45";
+        assert_eq!(version_in(file).as_deref(), Some("1.1.0.6169"));
+        assert_eq!(version_in(b"v1.2.3.45 and 3.4.5"), None);
+    }
 
     #[test]
     fn tells_fst_from_other_mods() {
@@ -351,15 +422,22 @@ mod live_install {
         // The app sets up TLS at start; a test has to do it itself.
         let _ = rustls::crypto::ring::default_provider().install_default();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let latest = rt.block_on(latest()).unwrap();
-        println!("latest: v{} ({})", latest.release.version, latest.sha256);
-        println!("{}", rt.block_on(install(dir.clone(), latest.clone())).unwrap());
+        let all = rt.block_on(releases()).unwrap();
+        for r in &all {
+            println!("v{} for Clone Hero {:?} ({})", r.release.version, r.game, r.sha256);
+        }
+        let (newest, older) = (all[0].clone(), all[1].clone());
+        println!("{}", rt.block_on(install(dir.clone(), newest.clone())).unwrap());
         match installed(&dir) {
-            Installed::Fst { sha256, .. } => assert_eq!(sha256, latest.sha256),
+            Installed::Fst { sha256, .. } => assert_eq!(sha256, newest.sha256),
             other => panic!("{other:?}"),
         }
-        // Installing again over itself works too (an update).
-        println!("{}", rt.block_on(install(dir.clone(), latest)).unwrap());
+        // Going back to an older version works too.
+        println!("{}", rt.block_on(install(dir.clone(), older.clone())).unwrap());
+        match installed(&dir) {
+            Installed::Fst { sha256, .. } => assert_eq!(sha256, older.sha256),
+            other => panic!("{other:?}"),
+        }
         assert!(!dir.join("winhttp.dll.old").exists() && !dir.join("winhttp.dll.new").exists());
         // And removing it (to the Recycle Bin).
         println!("{}", rt.block_on(remove(dir.clone())).unwrap());
