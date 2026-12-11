@@ -11,7 +11,7 @@ you turn it on), downloads charts and packs straight into your songs folder, and
 library in order. It started as a rewrite of [Bridge](https://github.com/Geomitron/Bridge) in
 Rust.
 
-It's a single .exe (about 31 MB, Windows). There's no installer: download it and run it.
+It's a single .exe (about 36 MB, Windows). There's no installer: download it and run it.
 
 ![Searching charts in Truss, with album art and chart details](docs/screenshots/browse.png)
 
