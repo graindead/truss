@@ -3,6 +3,15 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.49
+
+- **Stats tab:** player stats have a tab of their own, between Tools and Settings, instead of
+  being inside Tools.
+- **Skill points:** very short charts and extreme speeds no longer earn huge points (a 4-note
+  chart at 5000% speed was worth over 1,000). Runs faster than 300% count as 300%, charts under
+  200 notes earn a share of their points, and sped-up tiers are estimated better for short
+  charts. Most players' totals don't change.
+
 ## v0.1.48
 
 - **FST versions:** Settings now lists every FST release, each with the Clone Hero build it works
