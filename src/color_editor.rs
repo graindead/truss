@@ -67,6 +67,15 @@ struct Art {
 /// A picture by name: one of `ch_sprites::ART`, or a note's or fret's layer named as
 /// `layer_name` makes them.
 fn source(kit: &crate::ch_sprites::Kit, name: &str) -> Option<image::RgbaImage> {
+    // A game sustain's rounded end, or a strip across its body to stretch (see sustain_art).
+    if let Some(rest) = name.strip_prefix("sustain_end:") {
+        let (sprite, rows) = rest.rsplit_once(':')?;
+        return Some(crate::ch_sprites::sustain_end(kit.art.get(sprite)?, rows.parse().ok()?));
+    }
+    if let Some(rest) = name.strip_prefix("sustain_body:") {
+        let (sprite, at) = rest.rsplit_once(':')?;
+        return Some(crate::ch_sprites::cross_section(kit.art.get(sprite)?, at.parse().ok()?));
+    }
     if let Some(rest) = name.strip_prefix("layer:") {
         let mut it = rest.rsplitn(4, ':');
         let dy = it.next()?.parse().ok()?;
@@ -1053,6 +1062,18 @@ fn ring(prefix: &str, under: String, head: String, ring_n: u32, keys: [String; 3
     v
 }
 
+/// A sustain in the game's own pictures, filling `r`: its rounded end on top, then a strip across
+/// its body stretched down (as the game draws one), tinted by `key`'s colour. Frame 1 of the
+/// sustain strip is one at rest; the open note's is its own wide picture.
+fn sustain_art(s: &mut Scene, r: Rectangle, open: bool, key: &str) {
+    // (picture, its width in pixels, rows in its rounded end, where across the body to sample)
+    let (sprite, w, end_rows, at) = if open { ("open_sustain_glow", 512.0, 55, 0.75) } else { ("spr_sustain_strip6_1", 73.0, 38, 0.8) };
+    let end_h = (r.width * end_rows as f32 / w).min(r.height);
+    // The body starts a pixel up, under the end's last row, so no seam shows where they meet.
+    s.img(Rectangle::new(Point::new(r.x, r.y + end_h - 1.0), Size::new(r.width, r.height - end_h + 1.0)), &format!("sustain_body:{sprite}:{at}"), key);
+    s.img(Rectangle::new(r.position(), Size::new(r.width, end_h)), &format!("sustain_end:{sprite}:{end_rows}"), key);
+}
+
 /// Guitar's pieces with the game's pictures: notes, the open note, star power, sustains, and
 /// the strike rings resting and lit. Clicking a layer picks its colour.
 fn guitar_pieces(s: &mut Scene, size: Size) {
@@ -1094,13 +1115,20 @@ fn guitar_pieces(s: &mut Scene, size: Size) {
     }
     p.gap();
     p.title(s, "Sustains: lanes, open, star power phrase, active, phrase while active");
+    // The open sustain is as wide as two of the others.
     let keys = ["green", "red", "yellow", "blue", "orange", "open", "sp_phrase", "sp_active", "sp_phrase_active"];
-    let bw = p.w / keys.len() as f32;
-    for (i, k) in keys.iter().enumerate() {
-        let r = Rectangle::new(Point::new(p.x + i as f32 * bw + bw * 0.3, p.y), Size::new(bw * 0.4, p.u * 1.2));
-        s.fill(Shape::Rect(r, bw * 0.2), &format!("sustain_{k}"));
+    let bw = p.w / (keys.len() + 1) as f32;
+    let tall = p.u * 1.2;
+    let mut x = p.x;
+    for k in keys {
+        let open = k == "open";
+        let slot = if open { bw * 2.0 } else { bw };
+        // The game draws a sustain about as wide as 0.57 of a note, which is about one slot here.
+        let w = slot * if open { 0.9 } else { 0.95 };
+        sustain_art(s, Rectangle::new(Point::new(x + (slot - w) / 2.0, p.y), Size::new(w, tall)), open, &format!("sustain_{k}"));
+        x += slot;
     }
-    p.y += p.u * 1.2 + 6.0;
+    p.y += tall + 6.0;
     p.gap();
     p.title(s, "Strike rings: resting, lit (and lit by an open note)");
     for lit in [false, true] {
@@ -1590,9 +1618,12 @@ mod tests {
                 }
                 for it in &items {
                     if let Shape::Img(_, name) = &it.shape {
-                        let ok = match name.strip_prefix("layer:") {
-                            Some(rest) => crate::ch_sprites::files().iter().any(|f| rest.starts_with(&format!("{f}:"))),
-                            None => crate::ch_sprites::ART.contains(&name.as_str()),
+                        // Sustains are cut from one of the game's pictures.
+                        let cut = ["sustain_end:", "sustain_body:"].iter().find_map(|p| name.strip_prefix(p));
+                        let ok = match (name.strip_prefix("layer:"), cut) {
+                            (Some(rest), _) => crate::ch_sprites::files().iter().any(|f| rest.starts_with(&format!("{f}:"))),
+                            (None, Some(rest)) => rest.rsplit_once(':').is_some_and(|(art, _)| crate::ch_sprites::ART.contains(&art)),
+                            (None, None) => crate::ch_sprites::ART.contains(&name.as_str()),
                         };
                         assert!(ok, "{name}");
                     }
