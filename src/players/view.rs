@@ -613,7 +613,9 @@ fn details(l: &Loaded) -> El<'_> {
         section(
             "Skill points",
             format!(
-                "Built like osu!'s pp. Each run earns points for how hard the chart is (growing with its tier cubed, more for long charts), cut for each miss, overstrum or overhit (less on long charts), plus points for accuracy (more with Precision Mode). The total adds the best runs with each worth {}% of the one before, so a few great runs beat many easy ones, plus a small bonus for how many runs count. Rated Expert charts only, normal speed or faster, no modifiers that make the notes easier. Each instrument is counted on its own. Formula {}.",
+                "Built like osu!'s pp. Each run earns points for how hard the chart is (growing with its tier cubed, more for long charts), cut for each miss, overstrum or overhit (less on long charts), plus points for accuracy (more with Precision Mode). Charts under 200 notes earn a share of that, and runs faster than {}% count as {}%. The total adds the best runs with each worth {}% of the one before, so a few great runs beat many easy ones, plus a small bonus for how many runs count. Rated Expert charts only, normal speed or faster, no modifiers that make the notes easier. Each instrument is counted on its own. Formula {}.",
+                super::skill::SPEED_CAP,
+                super::skill::SPEED_CAP,
                 (super::skill::DECAY * 100.0).round(),
                 word(s, "/skill/version"),
             ),

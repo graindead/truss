@@ -157,6 +157,26 @@ pub(crate) fn d_at_speed(d: f64, speed: u32) -> f64 {
     d * (f64::from(speed) / 100.0).powf(SPEED_POWER)
 }
 
+/// Once a chart sped up would last under this many seconds, its score grows only by
+/// SPEED_POWER_SHORT with more speed (its notes all land in the same few 1 s windows, and the
+/// stamina part keeps shrinking). Fitted on 1,365 real and shortened guitar charts rated sped up
+/// to 125-5000% (as in fretwork-rs's d_at_speed_for; the speed_study test below redoes it).
+const SPEED_KNEE_S: f64 = 3.0;
+const SPEED_POWER_SHORT: f64 = 0.15;
+
+/// d_at_speed for a chart `length_ms` long (0 if unknown): the same until the sped-up chart
+/// would last under SPEED_KNEE_S, far slower past that, so a few notes at 5000% don't come out
+/// as one of the hardest charts there is.
+pub(crate) fn d_at_speed_for(d: f64, speed: u32, length_ms: f64) -> f64 {
+    let s = f64::from(speed) / 100.0;
+    if s <= 1.0 || length_ms <= 0.0 {
+        return d_at_speed(d, speed);
+    }
+    let knee = (length_ms / 1000.0 / SPEED_KNEE_S).max(1.0);
+    let grow = if s <= knee { s.powf(SPEED_POWER) } else { knee.powf(SPEED_POWER) * (s / knee).powf(SPEED_POWER_SHORT) };
+    d * grow
+}
+
 /// Rates one instrument's Expert track. `None` for instruments Fretwork doesn't rate
 /// (6-fret, vocals) or tracks with no notes.
 pub fn rate(instrument: &str, expert: &Track) -> Option<Rating> {
@@ -455,5 +475,69 @@ mod tests {
         assert_eq!(calc_tier(7.0, 7.101, 0.1792), 0);
         assert_eq!(calc_tier(7.101, 7.101, 0.1792), 1);
         assert_eq!(calc_tier(7.101 * (0.1792f64 * 2.5).exp(), 7.101, 0.1792), 3);
+    }
+}
+
+#[cfg(test)]
+mod speed_study {
+    /// Not a check: rates real charts with their notes sped up, to see how a rating really grows
+    /// with speed. Reads only. TRUSS_SPEED_STUDY=<songs folder> (every Nth chart, N = TRUSS_SPEED_STRIDE).
+    #[test]
+    #[ignore]
+    fn speed_study() {
+        let root = std::path::PathBuf::from(std::env::var("TRUSS_SPEED_STUDY").unwrap());
+        let stride: usize = std::env::var("TRUSS_SPEED_STRIDE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+        let speeds = [100u32, 125, 150, 200, 300, 500, 1000, 2000, 5000];
+        let mut files = Vec::new();
+        let mut stack = vec![root];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if matches!(p.file_name().and_then(|n| n.to_str()), Some("notes.chart" | "notes.mid")) {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        for p in files.iter().step_by(stride) {
+            let Ok(data) = std::fs::read(p) else { continue };
+            let is_mid = p.extension().is_some_and(|e| e == "mid");
+            let Ok(c) = crate::chart::parse_chart_file(&data, is_mid, &crate::chart::Modifiers::default()) else { continue };
+            let Some(t) = c.tracks.iter().find(|t| t.instrument == "guitar" && t.difficulty == "expert") else { continue };
+            // The chart, and (TRUSS_SPEED_CUTS=1) short charts cut from its first notes.
+            let mut cuts = vec![t.clone()];
+            if std::env::var("TRUSS_SPEED_CUTS").is_ok() {
+                for n in [4usize, 16, 64] {
+                    if t.note_groups.len() > n * 2 {
+                        let mut c = t.clone();
+                        c.note_groups.truncate(n);
+                        cuts.push(c);
+                    }
+                }
+            }
+            for t in &cuts {
+            let notes = t.note_groups.len();
+            let Some(base) = super::rate("guitar", t) else { continue };
+            if base.d <= 0.0 {
+                continue;
+            }
+            let len = t.note_groups.last().map_or(0.0, |g| g[0].ms) / 1000.0;
+            let mut line = format!("ROW\t{notes}\t{len:.1}\t{:.3}", base.d);
+            for &sp in &speeds[1..] {
+                let mut fast = t.clone();
+                for g in &mut fast.note_groups {
+                    for n in g {
+                        n.ms = n.ms * 100.0 / f64::from(sp);
+                    }
+                }
+                let d = super::rate("guitar", &fast).map_or(0.0, |r| r.d);
+                line += &format!("\t{:.3}", d / base.d);
+            }
+            println!("{line}");
+            }
+        }
     }
 }

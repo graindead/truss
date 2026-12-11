@@ -12,7 +12,7 @@
 //! notes easier (the same runs as "Hardest FCs"). Unrated charts earn nothing.
 
 /// Shown next to the number: points from different versions of the formula don't compare.
-pub const VERSION: &str = "v8";
+pub const VERSION: &str = "v9";
 /// Each run counts this much less than the one above it (osu!'s 0.95).
 pub const DECAY: f64 = 0.95;
 /// Runs past this many add next to nothing (0.95^100 is under 0.6%), so they're left out.
@@ -29,6 +29,14 @@ const SCALE: f64 = 0.35;
 /// counts as OD 10.
 const OD: f64 = 8.0;
 const OD_PRECISION: f64 = 10.0;
+/// Faster than this counts as this for difficulty. How much harder a chart gets with speed is
+/// estimated (Fretwork measured it up to 150%), and far past that the estimate runs away: a
+/// 4-note chart at 5000% came out as tier 13.
+pub const SPEED_CAP: u32 = 300;
+/// Charts with fewer notes than this earn that share of their points (50 notes: a quarter), as a
+/// handful of notes shows little whatever the speed. osu! has no such cut; its star rating is
+/// already low for tiny maps.
+const SHORT: f64 = 200.0;
 /// Past LONG_FROM notes, the length bonus grows by this much for each tenfold (osu!'s 0.5, from
 /// 2000 notes there; later here, so only medleys and full albums get it).
 const LONG_FROM: f64 = 3500.0;
@@ -74,7 +82,8 @@ pub fn points(p: Play) -> f64 {
     let od = if p.precision { OD_PRECISION } else { OD };
     let accuracy = 2.83 * 1.52163_f64.powf(od) * acc.powi(24) * (notes / 1000.0).powf(0.3).min(1.15);
 
-    SCALE * MULTIPLIER * (difficulty.powf(1.1) + accuracy.powf(1.1)).powf(1.0 / 1.1)
+    let short = (f64::from(p.notes) / SHORT).min(1.0);
+    short * SCALE * MULTIPLIER * (difficulty.powf(1.1) + accuracy.powf(1.1)).powf(1.0 / 1.1)
 }
 
 /// A player's total from their runs' points: best first, each worth DECAY times the one before,
@@ -127,5 +136,9 @@ mod tests {
             }
         }
         assert!(points(Play { notes: 0, misses: 0, accuracy: 0.0, ..play(5.0, 1, 0) }).is_finite());
+        // A handful of notes earns next to nothing, however hard they're rated.
+        assert!(points(play(13.0, 4, 0)) < 0.05 * points(play(13.0, 1000, 0)));
+        let half = points(play(6.0, 100, 0)) / points(play(6.0, 200, 0));
+        assert!((0.4..0.55).contains(&half), "{half}");
     }
 }

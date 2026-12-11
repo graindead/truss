@@ -336,8 +336,10 @@ fn skill(runs: &[Run]) -> Value {
     for r in runs.iter().filter(|r| r.at_least()) {
         if let (Some(m), Some(acc)) = (r.rating, r.acc) {
             let drums = INSTRUMENTS.get(m.rating.instrument as usize) == Some(&"drums");
+            // Sped up past the cap, the chart counts as played at the cap.
+            let d = crate::fretwork::d_at_speed_for(m.rating.d, r.s.speed.min(super::skill::SPEED_CAP), f64::from(m.rating.length_ms));
             let p = super::skill::points(super::skill::Play {
-                level: crate::fretwork::level_for(drums, r.d),
+                level: crate::fretwork::level_for(drums, d),
                 notes: r.s.note_count,
                 // A full combo has none, whatever the counts say.
                 misses: if r.s.is_fc { 0 } else { r.missed() + r.s.excess_hits },
@@ -392,7 +394,7 @@ pub fn build(p: &Player, ratings: &Ratings) -> Value {
             };
             let (d, tier, pct) = match rating {
                 Some(m) if s.speed != 100 => {
-                    let d = crate::fretwork::d_at_speed(m.rating.d, s.speed);
+                    let d = crate::fretwork::d_at_speed_for(m.rating.d, s.speed, f64::from(m.rating.length_ms));
                     let drums = INSTRUMENTS.get(m.rating.instrument as usize) == Some(&"drums");
                     (d, crate::fretwork::tier_for(drums, d), ratings.percentile_of(m.rating.instrument, d))
                 }
@@ -639,6 +641,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn extreme_speed_counts_as_the_cap() {
+        let rs = Ratings::new(vec![rating("tiny", 5.0, 1.0), rating("song", 5.0, 1.0)]);
+        let at = |speed: u32| {
+            let mut s = score("song", 300, 300);
+            s.speed = speed;
+            build(&player(vec![s]), &rs)["skill"]["best"].as_f64().unwrap()
+        };
+        assert!(at(5000) == at(super::super::skill::SPEED_CAP) && at(200) < at(300));
     }
 
     #[test]
