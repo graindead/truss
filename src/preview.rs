@@ -1103,20 +1103,24 @@ impl<Message> canvas::Program<Message> for Highway<'_> {
                 img.opacity = 1.0 - t * t;
                 frame.draw_image(Rectangle::new(Point::new(sx - w / 2.0, base - h), Size::new(w, h)), img);
             }
-            if let (Some(n), Some(first), Some(last)) = (
-                recent.iter().rev().find(|n| (n.ty == nt::OPEN || n.ty == nt::KICK) && now - n.ms < WIDE_FLAME_MS),
-                self.textures.strikers.first(),
-                self.textures.strikers.last(),
-            ) && !fl.wide.is_empty()
+            // An open note (or kick) lights every striker at once. The game's picture for it is a
+            // row of flame crowns, one per lane (5 for guitar, 4 for drums), and each sits round
+            // its own striker; it isn't an animation to play across the whole strike line.
+            if let Some(n) = recent.iter().rev().find(|n| (n.ty == nt::OPEN || n.ty == nt::KICK) && now - n.ms < WIDE_FLAME_MS)
+                && !fl.wide.is_empty()
             {
                 let t = ((now - n.ms) / WIDE_FLAME_MS) as f32;
-                let i = ((t * fl.wide.len() as f32) as usize).min(fl.wide.len() - 1);
-                let (l, sy, depth) = cam.project(nx(first.ty) - first.width / 2.0, strike);
-                let (r, _, _) = cam.project(nx(last.ty) + last.width / 2.0, strike);
-                let h = first.width * cam.px_per_unit(depth) * 0.75;
-                let mut img = canvas::Image::new(fl.wide[i].clone());
-                img.opacity = 1.0 - t * t;
-                frame.draw_image(Rectangle::new(Point::new(l, sy - h * 0.85), Size::new(r - l, h)), img);
+                for (lane, s) in self.textures.strikers.iter().enumerate() {
+                    let piece = &fl.wide[lane % fl.wide.len()];
+                    let (sx, sy, depth) = cam.project(nx(s.ty), strike);
+                    let fw = s.width * cam.px_per_unit(depth);
+                    // A little wider than the striker so the crown rings it, growing as it fades.
+                    let w = fw * (1.05 + 0.15 * t);
+                    let h = w / fl.wide_aspect;
+                    let mut img = canvas::Image::new(piece.clone());
+                    img.opacity = 1.0 - t * t;
+                    frame.draw_image(Rectangle::new(Point::new(sx - w / 2.0, sy - h * 0.78), Size::new(w, h)), img);
+                }
             }
         }
 

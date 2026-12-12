@@ -3,6 +3,23 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.50
+
+- **First places:** a player's Top runs has a First places tab that finds every chart where they
+  hold #1 (on a button; a full check takes a while, as the leaderboard allows about 50 look-ups
+  a minute). The list is kept, and **Update** only checks new charts, charts played since, and
+  current #1s.
+- **Unrated charts:** charts the bundled ratings don't cover are rated from your own copies, so
+  more of a player's runs count toward their stats and skill points.
+- **Tidier Stats page:** strong suits and weak spots are gone, the top-run lists sit in tabs,
+  skill points by instrument only show for players with more than one, and the hardest FC shows
+  the 100% speed one by default.
+- **Title-bar tabs** look like the page tabs: an accent underline under the current one.
+- **Preview:** an open note's (or kick's) hit flame lights each striker, as in the game, instead
+  of one long flame across the strike line. The section list opens as a drop-down below its
+  button again.
+- **RhythmVerse** is off by default as a search source for new settings.
+
 ## v0.1.49
 
 - **Stats tab:** player stats have a tab of their own, between Tools and Settings, instead of
