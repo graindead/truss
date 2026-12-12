@@ -3,7 +3,9 @@ name = "truss"
 version = "0.1.50"
 edition = "2024"
 description = "A fast native rhythm game chart search and download tool (Chorus Encore client)"
-license = "GPL-3.0"
+license = "GPL-3.0-only"
+# Never published to crates.io (it ships as truss.exe from GitHub releases).
+publish = false
 
 [dependencies]
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "image", "tokio", "canvas", "lazy", "advanced"] }
