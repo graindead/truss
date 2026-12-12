@@ -3,6 +3,7 @@
 mod advanced;
 mod api;
 mod title_bar;
+mod drop_down;
 mod drop_install;
 mod art_cache;
 mod rich;
@@ -3699,12 +3700,9 @@ impl App {
         }
         let tab = |label: &'static str, screen: Screen| -> Element<'_, Message> {
             let active = self.screen == screen;
-            button(container(text(label).size(13)).center_y(Length::Fill))
-                .height(Length::Fill)
-                .padding([0, 16])
-                .style(style::tab_button(active))
-                .on_press(Message::ShowScreen(screen))
-                .into()
+            // The same tab as the pages' own sub-tabs (Tools, Stats): text that brightens on hover
+            // and an accent underline under the current one, centred in the bar.
+            container(style::tab(label, active, 13, Message::ShowScreen(screen))).center_y(Length::Fill).padding([0, 6]).into()
         };
         row![
             tab("Browse", Screen::Browse),

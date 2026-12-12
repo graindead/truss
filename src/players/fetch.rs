@@ -173,6 +173,38 @@ impl Fetcher {
         self.cache.join(format!("{id}.json"))
     }
 
+    /// The player's place on one chart's leaderboard at normal speed, for the controller their
+    /// score was set on (the board the game shows), sorted by score; None if they have no score
+    /// there.
+    pub async fn placement(&self, id: u64, s: &Score) -> Result<Option<u32>, String> {
+        let controller = if s.controller_type.is_empty() { open_chl_api::default_controller(&s.instrument).to_string() } else { s.controller_type.clone() };
+        let q = open_chl_api::ScoresQuery::track(s.track_hash.clone(), s.instrument.clone(), s.difficulty.clone())
+            .speed(100)
+            .top(1)
+            .sort("score")
+            .controller(controller)
+            .near(id, 0, 0);
+        let board: open_chl_api::Scores = self.get("/scores", &q.pairs()).await?;
+        let mine = |sec: &open_chl_api::Section| sec.score_data.iter().find(|r| r.account_id == id).and_then(|r| r.placement);
+        Ok(mine(&board.top).or_else(|| board.near.as_ref().and_then(mine)))
+    }
+
+    fn places_file(&self, id: u64) -> PathBuf {
+        self.cache.join(format!("{id}.places.json"))
+    }
+
+    /// The first places found for a player last time, if they were looked for.
+    pub async fn cached_places(&self, id: u64) -> Option<super::places::Places> {
+        serde_json::from_slice(&tokio::fs::read(self.places_file(id)).await.ok()?).ok()
+    }
+
+    pub async fn save_places(&self, id: u64, p: &super::places::Places) -> std::io::Result<()> {
+        tokio::fs::create_dir_all(&self.cache).await?;
+        let tmp = self.cache.join(format!("{id}.places.tmp"));
+        tokio::fs::write(&tmp, serde_json::to_vec(p)?).await?;
+        tokio::fs::rename(&tmp, self.places_file(id)).await
+    }
+
     pub async fn cached(&self, id: u64) -> Option<Player> {
         serde_json::from_slice(&tokio::fs::read(self.file(id)).await.ok()?).ok()
     }

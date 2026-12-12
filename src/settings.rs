@@ -90,7 +90,8 @@ impl Default for Settings {
             drum_type: None,
             drums_reviewed: false,
             source_encore: true,
-            source_rhythmverse: true,
+            // Experimental: off until it's turned on in Settings.
+            source_rhythmverse: false,
             issue_scan_path: None,
             spreadsheet_output_path: None,
             chart_folder_name: "{artist} - {name} ({charter})".into(),

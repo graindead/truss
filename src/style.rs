@@ -179,24 +179,6 @@ pub fn nav_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::St
     }
 }
 
-/// A page tab in the title bar: a block the bar's height, the current page's raised.
-pub fn tab_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |t, s| {
-        let hover = matches!(s, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: if active {
-                Some(Background::Color(raised(t)))
-            } else if hover {
-                Some(Background::Color(Color { a: 0.06, ..fg(t) }))
-            } else {
-                None
-            },
-            text_color: if active || hover { fg(t) } else { muted(t) },
-            ..Default::default()
-        }
-    }
-}
-
 /// Plain outlined button for secondary actions.
 pub fn quiet_button(highlighted: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |t, s| {

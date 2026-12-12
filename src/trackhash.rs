@@ -243,11 +243,22 @@ pub fn hash_files(files: &[(String, Vec<u8>)], ini: Option<&[(String, String)]>)
     })
 }
 
-/// The Fretwork tier of a chart's Expert lead guitar track (none if it has none).
-pub fn guitar_tier(files: &[(String, Vec<u8>)], ini: Option<&[(String, String)]>) -> Option<u32> {
+/// Each Expert track Fretwork rates: (instrument, its leaderboard hash in the current layout, its
+/// rating, the time of its last note in ms). None if the chart can't be read.
+pub fn expert_ratings(files: &[(String, Vec<u8>)], ini: Option<&[(String, String)]>) -> Option<Vec<(String, String, crate::fretwork::Rating, f64)>> {
     let parsed = parse_files(files, ini).ok()?;
-    let t = parsed.tracks.iter().find(|t| t.instrument == "guitar" && t.difficulty == "expert")?;
-    Some(crate::fretwork::rate("guitar", t)?.tier)
+    Some(
+        parsed
+            .tracks
+            .iter()
+            .filter(|t| t.difficulty == "expert")
+            .filter_map(|t| {
+                let r = crate::fretwork::rate(t.instrument, t)?;
+                let last = t.note_groups.last().map_or(0.0, |g| g[0].ms);
+                Some((t.instrument.to_string(), track_hash(&parsed, t, CURRENT), r, last))
+            })
+            .collect(),
+    )
 }
 
 /// Just the track hashes (instrument, difficulty, hash) of `hash_files`.

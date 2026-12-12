@@ -10,13 +10,8 @@ use open_chl_api::Score;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
-/// Runs a comparison needs before it is made at all.
-pub const MIN_MODEL: usize = 40;
-/// Runs a group needs before it is called a strong suit or a weak spot.
+/// Runs each side of a comparison of recent form needs before it's made.
 pub const MIN_GROUP: usize = 15;
-/// How many standard errors, and how many points of accuracy, a group must stand out by.
-const SIGNIFICANT: f64 = 2.5;
-const MIN_EFFECT: f64 = 0.3;
 const NEAR_FC: u32 = 5;
 /// Modifiers that don't make the notes easier: a run with these can still be a "hardest FC".
 const NOT_EASIER: [&str; 6] = ["mirrorMode", "lightsOut", "precisionMode", "brutalMode", "deadlyDynamics", "noFretGhosting"];
@@ -117,155 +112,6 @@ pub fn expected(points: &[(f64, f64)], x: f64, width: f64, skip: usize) -> Optio
     }
     // Fewer than about five comparable runs: nothing to expect.
     (weight >= 5.0).then(|| sum / weight)
-}
-
-#[derive(Debug, PartialEq)]
-pub enum Verdict {
-    Strong,
-    Weak,
-    Average,
-    NotEnough,
-}
-
-/// A group's mean difference from expected, and whether that says anything.
-pub fn verdict(diffs: &[f64]) -> (f64, Verdict) {
-    let n = diffs.len();
-    let m = mean(diffs).unwrap_or(0.0);
-    if n < MIN_GROUP {
-        return (m, Verdict::NotEnough);
-    }
-    let var = diffs.iter().map(|d| (d - m).powi(2)).sum::<f64>() / (n - 1) as f64;
-    let se = (var / n as f64).sqrt();
-    if m.abs() < MIN_EFFECT || m.abs() < SIGNIFICANT * se {
-        (m, Verdict::Average)
-    } else if m > 0.0 {
-        (m, Verdict::Strong)
-    } else {
-        (m, Verdict::Weak)
-    }
-}
-
-/// Splits `items` into low / middle / high thirds of `f`. Equal values stay together.
-fn thirds<T: Copy>(items: &[T], f: impl Fn(T) -> f64) -> (f64, f64) {
-    let mut v: Vec<f64> = items.iter().map(|i| f(*i)).collect();
-    v.sort_by(f64::total_cmp);
-    (v[v.len() / 3], v[v.len() * 2 / 3])
-}
-
-fn instrument_name(i: u8) -> &'static str {
-    ["Guitar", "Co-op guitar", "Rhythm", "Bass", "Drums", "Keys"][i as usize]
-}
-
-/// Strong suits and weak spots: accuracy against what the player's own runs at the same
-/// difficulty predict, for groups of charts.
-fn suits(runs: &[Run]) -> Value {
-    struct P<'a> {
-        r: &'a Run<'a>,
-        m: Match,
-        acc: f64,
-        diff: f64,
-    }
-    let all: Vec<(&Run, Match, f64)> =
-        runs.iter().filter(|r| r.plain()).filter_map(|r| Some((r, r.rating?, r.acc?))).collect();
-    let used = all.len();
-
-    // Within one instrument, by D; the width is a fifth of the runs' D (about one tier).
-    let mut points: Vec<P> = Vec::new();
-    for inst in 0..INSTRUMENTS.len() as u8 {
-        let mine: Vec<_> = all.iter().filter(|(_, m, _)| m.rating.instrument == inst).collect();
-        if mine.len() < MIN_MODEL {
-            continue;
-        }
-        let xy: Vec<(f64, f64)> = mine.iter().map(|(_, m, a)| (m.rating.d.max(0.1).ln(), *a)).collect();
-        for (i, (r, m, acc)) in mine.iter().enumerate() {
-            if let Some(e) = expected(&xy, xy[i].0, 0.1, i) {
-                points.push(P { r, m: *m, acc: *acc, diff: acc - e });
-            }
-        }
-    }
-    if points.len() < MIN_MODEL {
-        return json!({ "enough": false, "used": used, "need": MIN_MODEL, "groups": [] });
-    }
-
-    let mut groups: Vec<Value> = Vec::new();
-    let mut add = |dimension: &str, label: String, detail: String, pts: Vec<&P>| {
-        if pts.is_empty() {
-            return;
-        }
-        let (m, v) = verdict(&pts.iter().map(|p| p.diff).collect::<Vec<_>>());
-        groups.push(json!({
-            "dimension": dimension, "label": label, "detail": detail, "count": pts.len(), "difference": m,
-            "accuracy": mean(&pts.iter().map(|p| p.acc).collect::<Vec<_>>()),
-            "verdict": match v { Verdict::Strong => "strong", Verdict::Weak => "weak", Verdict::Average => "average", Verdict::NotEnough => "notEnough" },
-        }));
-    };
-    for inst in 0..INSTRUMENTS.len() as u8 {
-        let mine: Vec<&P> = points.iter().filter(|p| p.m.rating.instrument == inst).collect();
-        if mine.is_empty() {
-            continue;
-        }
-        let who = instrument_name(inst);
-        let drums = inst == 4;
-        // Movement compared with D, so "more movement" isn't just "harder".
-        let share = |p: &P| p.m.rating.movement / p.m.rating.d.max(0.1);
-        let (a, b) = thirds(&mine, share);
-        let part = |lo: f64, hi: f64, f: &dyn Fn(&P) -> f64| -> Vec<&P> {
-            mine.iter().copied().filter(|p| f(p) >= lo && f(p) < hi).collect()
-        };
-        let (inf, ninf) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (more, less) = if drums {
-            ("Lots of moving around the kit", "Mostly the same pads")
-        } else {
-            ("Lots of fret movement", "Little fret movement")
-        };
-        if a < b {
-            add("Movement", format!("{who}: {more}"), "top third of these runs, for how hard they are".into(), part(b, inf, &share));
-            add("Movement", format!("{who}: {less}"), "bottom third of these runs, for how hard they are".into(), part(ninf, a, &share));
-        }
-        let spread = |p: &P| p.m.rating.spread;
-        let (a, b) = thirds(&mine, spread);
-        if a < b {
-            add("Spread", format!("{who}: bursts and breaks"), format!("spread {b:.2} or more"), part(b, inf, &spread));
-            add("Spread", format!("{who}: steady charts"), format!("spread under {a:.2}"), part(ninf, a, &spread));
-        }
-        let length = |p: &P| if p.r.s.duration > 0 { p.r.s.duration as f64 / 60000.0 } else { f64::NAN };
-        for (label, detail, lo, hi) in [
-            ("short songs", "under 3 minutes", 0.0, 3.0),
-            ("medium songs", "3 to 5 minutes", 3.0, 5.0),
-            ("long songs", "5 minutes or more", 5.0, inf),
-        ] {
-            add("Length", format!("{who}: {label}"), detail.into(), part(lo, hi, &length));
-        }
-        let mut genres: BTreeMap<String, Vec<&P>> = BTreeMap::new();
-        for p in &mine {
-            let g = strip_tags(&p.r.s.genre);
-            if !g.is_empty() && !is_hidden(&g) {
-                genres.entry(g.to_lowercase()).or_default().push(p);
-            }
-        }
-        for (_, v) in genres.into_iter().filter(|(_, v)| v.len() >= MIN_GROUP) {
-            add("Genre", format!("{who}: {}", strip_tags(&v[0].r.s.genre)), "by the chart's genre".into(), v);
-        }
-    }
-    // Instruments have separate D scales, so they are compared by how many rated charts on the
-    // same instrument are easier.
-    let xy: Vec<(f64, f64)> = all.iter().map(|(r, _, a)| (r.pct, *a)).collect();
-    let mut by_inst: BTreeMap<u8, Vec<P>> = BTreeMap::new();
-    for (i, (r, m, acc)) in all.iter().enumerate() {
-        if let Some(e) = expected(&xy, r.pct, 7.0, i) {
-            by_inst.entry(m.rating.instrument).or_default().push(P { r, m: *m, acc: *acc, diff: acc - e });
-        }
-    }
-    if by_inst.len() > 1 {
-        for (i, v) in &by_inst {
-            add("Instrument", instrument_name(*i).into(), "against equally hard charts on every instrument played".into(), v.iter().collect());
-        }
-    }
-    groups.sort_by(|a, b| {
-        let k = |v: &Value| v["difference"].as_f64().unwrap_or(0.0).abs();
-        k(b).total_cmp(&k(a))
-    });
-    json!({ "enough": true, "used": points.len(), "minGroup": MIN_GROUP, "groups": groups })
 }
 
 /// Per instrument: accuracy by Fretwork tier, comfort zone and wall.
@@ -375,16 +221,44 @@ fn skill(runs: &[Run]) -> Value {
     })
 }
 
+/// A run with its rating (if it matched one), its difficulty worked out at the speed played.
+fn run_of<'a>(s: &'a Score, rating: Option<Match>, ratings: &Ratings) -> Run<'a> {
+    let (d, tier, pct) = match rating {
+        Some(m) if s.speed != 100 => {
+            let d = crate::fretwork::d_at_speed_for(m.rating.d, s.speed, f64::from(m.rating.length_ms));
+            let drums = INSTRUMENTS.get(m.rating.instrument as usize) == Some(&"drums");
+            (d, crate::fretwork::tier_for(drums, d), ratings.percentile_of(m.rating.instrument, d))
+        }
+        Some(m) => (m.rating.d, u32::from(m.rating.tier), ratings.percentile(&m.rating)),
+        None => (0.0, 0, 0.0),
+    };
+    Run { s, acc: accuracy(s), rating, d, tier, pct }
+}
+
+/// The page's rows for the player's runs that `keep` picks, hardest first (unrated ones last,
+/// newest first among them).
+pub fn rows_for(p: &Player, ratings: &Ratings, keep: impl Fn(&Score) -> bool) -> Vec<Value> {
+    let mut runs: Vec<Run> = p.scores.iter().filter(|s| keep(s)).map(|s| run_of(s, ratings.find(s).ok(), ratings)).collect();
+    runs.sort_by(|a, b| b.pct.total_cmp(&a.pct).then(b.d.total_cmp(&a.d)).then(b.s.created_at.cmp(&a.s.created_at)));
+    runs.iter().map(Run::row).collect()
+}
+
 pub fn build(p: &Player, ratings: &Ratings) -> Value {
     let mut misses: HashMap<Miss, u32> = HashMap::new();
-    let (mut by_hash, mut by_name) = (0, 0);
+    let (mut by_hash, mut by_name, mut local) = (0, 0, 0);
     let runs: Vec<Run> = p
         .scores
         .iter()
         .map(|s| {
             let rating = match ratings.find(s) {
                 Ok(m) => {
-                    if m.by_hash { by_hash += 1 } else { by_name += 1 }
+                    if m.local {
+                        local += 1
+                    } else if m.by_hash {
+                        by_hash += 1
+                    } else {
+                        by_name += 1
+                    }
                     Some(m)
                 }
                 Err(e) => {
@@ -392,16 +266,7 @@ pub fn build(p: &Player, ratings: &Ratings) -> Value {
                     None
                 }
             };
-            let (d, tier, pct) = match rating {
-                Some(m) if s.speed != 100 => {
-                    let d = crate::fretwork::d_at_speed_for(m.rating.d, s.speed, f64::from(m.rating.length_ms));
-                    let drums = INSTRUMENTS.get(m.rating.instrument as usize) == Some(&"drums");
-                    (d, crate::fretwork::tier_for(drums, d), ratings.percentile_of(m.rating.instrument, d))
-                }
-                Some(m) => (m.rating.d, u32::from(m.rating.tier), ratings.percentile(&m.rating)),
-                None => (0.0, 0, 0.0),
-            };
-            Run { s, acc: accuracy(s), rating, d, tier, pct }
+            run_of(s, rating, ratings)
         })
         .collect();
     let miss = |m: Miss| misses.get(&m).copied().unwrap_or(0);
@@ -464,7 +329,7 @@ pub fn build(p: &Player, ratings: &Ratings) -> Value {
         },
         "fetchedAt": p.fetched_at, "truncated": p.truncated,
         "match": {
-            "charts": runs.len(), "ratable": ratable, "matched": by_hash + by_name, "byHash": by_hash, "byName": by_name,
+            "charts": runs.len(), "ratable": ratable, "matched": by_hash + by_name + local, "byHash": by_hash, "byName": by_name, "local": local,
             "notExpert": miss(Miss::NotExpert), "instrument": miss(Miss::Instrument), "hidden": miss(Miss::Hidden),
             "ambiguous": miss(Miss::Ambiguous), "notFound": miss(Miss::NotFound),
             "compared": count(&|r| r.plain() && r.rating.is_some() && r.acc.is_some()),
@@ -479,7 +344,7 @@ pub fn build(p: &Player, ratings: &Ratings) -> Value {
         "bestPasses": top(passes, 10),
         "nearFcs": top(near, 10), "nearFcCount": near_count, "nearFcLimit": NEAR_FC,
         "longestFcs": top(longest, 5),
-        "tiers": tiers(&runs), "suits": suits(&runs), "form": form(&runs), "skill": skill(&runs),
+        "tiers": tiers(&runs), "form": form(&runs), "skill": skill(&runs),
         "ratedInstrument": pr.top_instruments.first().and_then(|i| rated_instrument(&i.instrument)).is_some(),
     })
 }
@@ -584,10 +449,11 @@ mod tests {
         // Harder than both other charts now, where at normal speed it was the easiest.
         assert!((f[0]["harderThan"].as_f64().unwrap() - 100.0 * 2.0 / 3.0).abs() < 1e-9);
         assert!(f[1]["chartTier"].is_null());
-        // The card's box: the hardest (sped up), then a click for the hardest at 100%.
+        // The card's box: the hardest at 100% even though the sped-up one is harder, then a click
+        // for the sped-up one.
         let name = |o: bool| super::super::view::hardest_fc(&v, o);
-        assert_eq!((name(false).0.unwrap()["name"].as_str(), name(false).1), (Some("five"), "HARDEST SPED-UP FC"));
-        assert_eq!((name(true).0.unwrap()["name"].as_str(), name(true).1), (Some("six"), "HARDEST FC AT 100%"));
+        assert_eq!((name(false).0.unwrap()["name"].as_str(), name(false).1), (Some("six"), "HARDEST FC AT 100%"));
+        assert_eq!((name(true).0.unwrap()["name"].as_str(), name(true).1), (Some("five"), "HARDEST SPED-UP FC"));
         // Only one speed: nothing to switch to.
         let v = build(&player(vec![score("six", 10, 10)]), &rs);
         let one = super::super::view::hardest_fc(&v, true);
@@ -667,16 +533,6 @@ mod tests {
     }
 
     #[test]
-    fn verdicts_need_evidence() {
-        assert_eq!(verdict(&[5.0; 5]).1, Verdict::NotEnough);
-        assert_eq!(verdict(&[1.0; 20]).1, Verdict::Strong);
-        assert_eq!(verdict(&[-1.0; 20]).1, Verdict::Weak);
-        assert_eq!(verdict(&[0.1; 40]).1, Verdict::Average); // steady but tiny
-        let noisy: Vec<f64> = (0..20).map(|i| if i % 2 == 0 { 11.0 } else { -9.0 }).collect();
-        assert_eq!(verdict(&noisy).1, Verdict::Average);
-    }
-
-    #[test]
     fn baseline_leaves_the_run_out() {
         let p: Vec<(f64, f64)> = (0..10).map(|i| (1.0, if i == 0 { 0.0 } else { 90.0 })).collect();
         assert_eq!(expected(&p, 1.0, 0.1, 0), Some(90.0));
@@ -684,28 +540,8 @@ mod tests {
     }
 
     #[test]
-    fn finds_a_planted_strong_suit() {
-        // Same difficulty spread throughout; the player is two points better on high movement.
-        let (mut scores, mut rated) = (Vec::new(), Vec::new());
-        for i in 0..90u32 {
-            let name = format!("song{i}");
-            let d = 10.0 + f64::from(i / 3) * 0.3;
-            let high = i % 3 == 0;
-            rated.push(rating(&name, d, d * if high { 0.4 } else { 0.1 + 0.05 * f64::from(i % 3) }));
-            scores.push(score(&name, if high { 970 } else { 950 } + i % 4, 1000));
-        }
-        let v = build(&player(scores), &Ratings::new(rated));
-        let g = v["suits"]["groups"].as_array().unwrap();
-        let strong: Vec<_> = g.iter().filter(|g| g["verdict"] == "strong").collect();
-        assert_eq!(strong.len(), 1, "{g:?}");
-        assert_eq!(strong[0]["label"], "Guitar: Lots of fret movement");
-        assert_eq!(strong[0]["count"], 30);
-    }
-
-    #[test]
     fn too_few_runs_says_so() {
         let v = build(&player(vec![score("a", 9, 10)]), &Ratings::new(vec![rating("a", 5.0, 1.0)]));
-        assert_eq!(v["suits"]["enough"], false);
         assert!(v["form"]["recent"].is_null());
         build(&Player::default(), &Ratings::default()); // nothing at all
     }

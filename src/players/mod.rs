@@ -3,17 +3,28 @@
 
 mod card_png;
 mod fetch;
+mod places;
 mod ratings;
 mod skill;
 mod stats;
 mod versus;
 mod view;
 
+#[cfg(test)]
+pub(crate) use fetch::Player;
+#[cfg(test)]
+pub(crate) use ratings::Ratings;
+#[cfg(test)]
+pub(crate) fn build_stats(p: &Player, r: &Ratings) -> Value {
+    stats::build(p, r)
+}
+
 use futures::SinkExt;
 use futures::channel::mpsc::Sender;
 use iced::Task;
 use iced::widget::image;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// Asking the server for the same player again sooner than this gives the kept copy.
@@ -67,6 +78,27 @@ pub enum Msg {
     ShowSaved,
     /// A player's hardest FC box: switch between the hardest sped-up FC and the hardest at 100%.
     SwitchFc(Side),
+    /// The list of runs the Top runs section shows.
+    Runs(view::RunList),
+    /// First places kept from last time for a player just loaded (none if never looked for).
+    PlacesKept(u64, Option<places::Shown>),
+    /// Look up the player shown's first places, chart by chart: every chart (true), or only what
+    /// can have changed since the last look.
+    FindPlaces(bool),
+    PlacesEvent(u64, places::Event),
+    StopPlaces,
+}
+
+/// A player's first places.
+#[derive(Debug, Clone, Default)]
+pub enum Places {
+    /// Not looked for yet.
+    #[default]
+    None,
+    /// (charts looked up, of how many, first places so far)
+    Finding(u32, u32, u32),
+    Found(Arc<places::Shown>),
+    Failed(String),
 }
 
 enum State {
@@ -114,6 +146,11 @@ pub struct PlayersTool {
     /// A card being saved, and where the last one went.
     saving: bool,
     saved: Option<Result<std::path::PathBuf, String>>,
+    /// The list of runs shown under Top runs.
+    runs: view::RunList,
+    /// First places by player, and the look-up under way (stopped when dropped).
+    places: HashMap<u64, Places>,
+    places_job: Option<iced::task::Handle>,
 }
 
 async fn search(name: String) -> Result<Vec<(u64, String)>, String> {
@@ -133,7 +170,7 @@ async fn prepare(p: fetch::Player) -> Result<Arc<Loaded>, String> {
             (i.width(), i.height(), i.into_raw())
         });
         let picture = picture_rgba.as_ref().map(|(w, h, px)| image::Handle::from_rgba(*w, *h, px.clone()));
-        let stats = stats::build(&p, &ratings::Ratings::bundled());
+        let stats = stats::build(&p, &ratings::Ratings::bundled().with_local(crate::library_fretwork::local_ratings()));
         let runs = versus::runs(&p.scores);
         let name = ratings::strip_tags(&p.profile.username);
         Arc::new(Loaded { name, stats, picture, picture_rgba, runs })
@@ -270,14 +307,19 @@ impl PlayersTool {
             }
             Msg::Pick(side, id) => self.pick(side, id),
             Msg::Event(side, id, e) => {
+                let mut task = Task::none();
                 if let Some(s) = self.slot(side).as_mut().filter(|s| s.id == id) {
                     s.state = match e {
                         Event::Progress(a, b) => State::Loading(a, b),
-                        Event::Done(Ok(l)) => State::Ready(l),
+                        Event::Done(Ok(l)) => {
+                            // First places found before, if they were looked for.
+                            task = Task::perform(places::kept(id), move |p| Msg::PlacesKept(id, p));
+                            State::Ready(l)
+                        }
                         Event::Done(Err(e)) => State::Failed(e),
                     };
                 }
-                Task::none()
+                task
             }
             Msg::Refresh(side) => match self.slot(side).as_ref().map(|s| s.id) {
                 Some(id) => self.start(side, id, true),
@@ -311,6 +353,47 @@ impl PlayersTool {
                 Task::none()
             }
             Msg::Open(url) => return (Task::none(), Some(url)),
+            Msg::Runs(l) => {
+                self.runs = l;
+                Task::none()
+            }
+            Msg::PlacesKept(id, kept) => {
+                // A look-up under way wins over what was kept.
+                if !matches!(self.places.get(&id), Some(Places::Finding(..))) {
+                    self.places.insert(id, kept.map_or(Places::None, |k| Places::Found(Arc::new(k))));
+                }
+                Task::none()
+            }
+            Msg::FindPlaces(all) => {
+                let Some(id) = self.main.as_ref().filter(|m| m.ready().is_some()).map(|m| m.id) else { return (Task::none(), None) };
+                // One look-up at a time: another player's stops.
+                self.places.retain(|_, p| !matches!(p, Places::Finding(..)));
+                self.places.insert(id, Places::Finding(0, 0, 0));
+                let (task, handle) = Task::run(places::find(id, all), move |e| Msg::PlacesEvent(id, e)).abortable();
+                self.places_job = Some(handle.abort_on_drop());
+                task
+            }
+            Msg::PlacesEvent(id, e) => {
+                if matches!(self.places.get(&id), Some(Places::Finding(..))) {
+                    let p = match e {
+                        places::Event::Progress(a, b, c) => Places::Finding(a, b, c),
+                        places::Event::Done(Ok(shown)) => Places::Found(Arc::new(shown)),
+                        places::Event::Done(Err(e)) => Places::Failed(e),
+                    };
+                    if !matches!(p, Places::Finding(..)) {
+                        self.places_job = None;
+                    }
+                    self.places.insert(id, p);
+                }
+                Task::none()
+            }
+            Msg::StopPlaces => {
+                self.places_job = None;
+                self.places.retain(|_, p| !matches!(p, Places::Finding(..)));
+                // What was kept from before shows again.
+                let ids: Vec<u64> = self.main.iter().map(|m| m.id).collect();
+                Task::batch(ids.into_iter().map(|id| Task::perform(places::kept(id), move |p| Msg::PlacesKept(id, p))).collect::<Vec<_>>())
+            }
             Msg::SwitchFc(side) => {
                 if let Some(slot) = self.slot(side) {
                     slot.other_fc = !slot.other_fc;
