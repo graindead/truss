@@ -171,8 +171,10 @@ pub struct Flames {
     pub note: Handle,
     pub note_aspect: f32,
     pub glow: Handle,
-    /// The flame along the strike line for an open note (or a kick), frame by frame.
+    /// An open note's (or kick's) flames, one crown per lane, left to right, and their
+    /// width / height.
     pub wide: Vec<Handle>,
+    pub wide_aspect: f32,
     /// The game's own animations, frame by frame, when they were read from it: a note's hit
     /// flame, the burst of sparks with it, and the sparks while a sustain is held.
     pub note_frames: Vec<Handle>,

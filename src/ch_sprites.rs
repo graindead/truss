@@ -798,7 +798,7 @@ pub struct BuiltFlames {
     /// A note's flame, and the glow behind it.
     pub note: RgbaImage,
     pub glow: RgbaImage,
-    /// The open note's (or kick's) flame along the strike line, frame by frame.
+    /// The open note's (or kick's) flames: the game's strip cut into one crown per lane.
     pub wide: Vec<RgbaImage>,
     /// The game's animations, when read from it: hit flame, spark burst, held sustain sparks.
     pub note_frames: Vec<RgbaImage>,
@@ -955,6 +955,7 @@ impl Built {
             note_aspect: f.note.width() as f32 / f.note.height() as f32,
             note: handle(f.note),
             glow: handle(f.glow),
+            wide_aspect: f.wide.first().map_or(1.6, |p| p.width() as f32 / p.height().max(1) as f32),
             wide: f.wide.into_iter().map(handle).collect(),
             note_frames: f.note_frames.into_iter().map(handle).collect(),
             sparks: f.sparks.into_iter().map(handle).collect(),
