@@ -84,6 +84,9 @@ pub fn apply(hwnd: u64, b: Backdrop, tint: [u8; 3]) {
         return;
     }
     let hwnd = HWND(hwnd as usize as *mut core::ffi::c_void);
+    // SAFETY: SetWindowCompositionAttribute is BOOL(HWND, WINDOWCOMPOSITIONATTRIBDATA*), which
+    // `SetWca` matches; both structs are #[repr(C)] copies of Windows' own layouts, and `accent`
+    // and `data` outlive the call. A stale or wrong `hwnd` only makes the call fail.
     // nosemgrep: a Windows API call (Rust requires unsafe for these)
     unsafe {
         // Not in the Windows SDK headers, so it's looked up by name.
@@ -124,6 +127,7 @@ pub fn title_bar(hwnd: u64, bg: [u8; 3], text: [u8; 3]) {
     let colorref = |c: [u8; 3]| (c[2] as u32) << 16 | (c[1] as u32) << 8 | c[0] as u32;
     let dark = u32::from(bg.iter().map(|&v| u32::from(v)).sum::<u32>() < 3 * 128);
     let set = |attr: DWMWINDOWATTRIBUTE, v: u32| {
+        // SAFETY: every attribute set here takes a 4-byte value, and `v` outlives the call.
         // nosemgrep: a Windows API call (Rust requires unsafe for these)
         unsafe {
             // Fails harmlessly on Windows versions without the attribute.
