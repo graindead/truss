@@ -25,8 +25,8 @@ It's a single .exe (about 36 MB, Windows). There's no installer: download it and
     <td><img src="docs/screenshots/library.png" alt="Library page"><br>Library</td>
   </tr>
   <tr>
+    <td><img src="docs/screenshots/stats.png" alt="Player stats with skill points and rank"><br>Player stats</td>
     <td><img src="docs/screenshots/settings.png" alt="Settings page"><br>Settings</td>
-    <td></td>
   </tr>
 </table>
 
