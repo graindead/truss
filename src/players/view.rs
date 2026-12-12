@@ -4,7 +4,7 @@ use super::versus::{self, Shared};
 use super::{Loaded, Msg, PlayersTool, Search, Side, Slot, State};
 use crate::style;
 use iced::widget::canvas::{self, Canvas, Frame, Path, Stroke, Text};
-use iced::widget::{Column, button, column, container, image, progress_bar, row, scrollable, space, text, text_input};
+use iced::widget::{button, column, container, image, progress_bar, row, scrollable, space, text, text_input};
 use iced::{Alignment, Border, Color, Element, Length, Point, Rectangle, Renderer, Theme, mouse};
 use serde_json::Value;
 
@@ -280,24 +280,154 @@ pub(super) fn skill_points(p: f64) -> String {
 /// Each instrument's skill points, and the best instrument's top runs.
 fn skill(s: &Value) -> El<'_> {
     let all = list(s, "/skill/instruments");
-    let Some(best) = all.first() else {
+    if all.is_empty() {
         return note("No rated runs to count yet.");
-    };
+    }
     let mut totals = Vec::new();
     for i in all.iter().take(4) {
         let label = format!("{}, {}", instrument(word(i, "/instrument")), plural(num(i, "/runs").unwrap_or(0.0), "run"));
         totals.push(tile(num(i, "/total").map_or(String::new(), skill_points), label));
     }
+    tiles(4, totals)
+}
+
+/// Which list of runs the Top runs section shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunList {
+    #[default]
+    Skill,
+    Hardest,
+    Passes,
+    Near,
+    Longest,
+    Firsts,
+}
+
+/// First places' state when nobody has looked for them.
+static NO_PLACES: super::Places = super::Places::None;
+
+/// One list of runs at a time, picked with tabs above it: skill points, hardest FCs, best passes,
+/// near-FCs, longest FCs.
+fn top_runs<'a>(s: &'a Value, shown: RunList, places: &'a super::Places) -> El<'a> {
+    let notes = |r: &Value| count(num(r, "/notes"));
+    let date = |r: &Value| word(r, "/date").to_string();
+    let acc = |r: &Value| pct1(num(r, "/accuracy"));
+    let harder = |r: &Value| pct1(num(r, "/harderThan"));
+    let missed = |r: &Value| count(num(r, "/missed"));
+    let over = |r: &Value| count(num(r, "/excess"));
     let pts = |r: &Value| show(num(r, "/points"), |p| format!("{p:.1}"));
+    let fc = |r: &Value| if r.pointer("/fc").and_then(Value::as_bool) == Some(true) { "FC".to_string() } else { String::new() };
+    // Extra notes played: overstrums on frets, overhits on drums (Clone Hero's own words).
+    let drums = |r: &Value| word(r, "/instrument").contains("drums");
+    let near = list(s, "/nearFcs");
+    let (over_head, over_word) = if !near.is_empty() && near.iter().all(drums) {
+        ("Overhits", "overhits")
+    } else if near.iter().any(drums) {
+        ("Overs", "overstrums or overhits")
+    } else {
+        ("Overstrums", "overstrums")
+    };
+    let best = list(s, "/skill/instruments").first();
+    let (about, table): (String, El) = match shown {
+        RunList::Skill => (
+            match best {
+                Some(b) => format!(
+                    "The runs worth the most skill points on {}. Like osu!'s pp: harder charts and cleaner runs earn more, and the best runs count most. Formula {}.",
+                    instrument(word(b, "/instrument")).to_lowercase(),
+                    word(s, "/skill/version"),
+                ),
+                None => "No rated runs to count yet.".into(),
+            },
+            run_table(best.map_or(&[][..], |b| list(b, "/top")), &[("Accuracy", acc), ("", fc), ("Points", pts)]),
+        ),
+        RunList::Hardest => {
+            let unrated = match num(s, "/fcsUnrated").filter(|n| *n > 0.0) {
+                Some(n) => format!(" {} on unrated charts aren't ranked.", plural(n, "FC")),
+                None => String::new(),
+            };
+            (
+                format!("Rated charts, normal speed or faster; sped-up runs count as harder. \u{201c}Harder than\u{201d}: the share of rated charts that are easier.{unrated}"),
+                run_table(list(s, "/hardestFcs"), &[("Harder than", harder), ("Notes", notes), ("Date", date)]),
+            )
+        }
+        RunList::Passes => (
+            "The hardest rated charts finished with at least 80% accuracy.".into(),
+            run_table(list(s, "/bestPasses"), &[("Harder than", harder), ("Accuracy", acc), ("Date", date)]),
+        ),
+        RunList::Near => (
+            format!(
+                "Never full-comboed, {} or fewer misses and {over_word} ({} in all). Closest first.",
+                count(num(s, "/nearFcLimit")),
+                count(num(s, "/nearFcCount"))
+            ),
+            run_table(near, &[("Missed", missed), (over_head, over), ("Accuracy", acc)]),
+        ),
+        RunList::Longest => ("By number of notes, rated or not.".into(), run_table(list(s, "/longestFcs"), &[("Notes", notes), ("Date", date)])),
+        RunList::Firsts => first_places(s, places),
+    };
+    let tab = |label: &'static str, l: RunList| crate::style::tab(label, shown == l, 14, Msg::Runs(l));
+    let tabs = row![
+        tab("Skill points", RunList::Skill),
+        tab("Hardest FCs", RunList::Hardest),
+        tab("Best passes", RunList::Passes),
+        tab("Near-FCs", RunList::Near),
+        tab("Longest FCs", RunList::Longest),
+        tab("First places", RunList::Firsts),
+    ]
+    .spacing(6);
+    column![tabs, note(about), table].spacing(8).into()
+}
+
+/// The First places tab: a button to look them up (each chart's leaderboard, one at a time),
+/// progress while that runs, then the charts the player is #1 on.
+fn first_places<'a>(s: &'a Value, places: &'a super::Places) -> (String, El<'a>) {
+    use super::Places;
+    let charts = num(s, "/overall/charts").unwrap_or(0.0);
+    // The server allows about 50 requests a minute (its rate-limit headers), and Truss keeps to it.
+    let minutes = (charts / 50.0).ceil().max(1.0);
+    let ask = format!(
+        "Charts this player is #1 on, at normal speed on the leaderboard the game shows. Clone Hero can't list them, so Truss checks each of the {} charts, one at a time, as fast as Clone Hero's servers allow (about 50 a minute): about {} minutes. You can keep using Truss meanwhile.",
+        count(Some(charts)),
+        count(Some(minutes)),
+    );
     let acc = |r: &Value| pct1(num(r, "/accuracy"));
     let fc = |r: &Value| if r.pointer("/fc").and_then(Value::as_bool) == Some(true) { "FC".to_string() } else { String::new() };
-    column![
-        tiles(4, totals),
-        line(format!("Top runs on {}", instrument(word(best, "/instrument")).to_lowercase()), 12).style(muted),
-        run_table(list(best, "/top"), &[("Accuracy", acc), ("", fc), ("Points", pts)]),
-    ]
-    .spacing(8)
-    .into()
+    let date = |r: &Value| word(r, "/date").to_string();
+    match places {
+        Places::None => (ask, small_button("Find first places", Some(Msg::FindPlaces(true)))),
+        // Carries on from what was kept, if anything was.
+        Places::Failed(e) => (ask, column![text(e.clone()).size(12).style(text::danger), small_button("Try again", Some(Msg::FindPlaces(false)))].spacing(8).into()),
+        Places::Finding(done, total, firsts) => {
+            let share = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
+            let left = (f64::from(total.saturating_sub(*done)) / 50.0).ceil();
+            (
+                format!(
+                    "Checked {} of {} charts, {} so far. About {} left.",
+                    count(Some(f64::from(*done))),
+                    count(Some(f64::from(*total))),
+                    plural(f64::from(*firsts), "first place"),
+                    plural(left.max(1.0), "minute"),
+                ),
+                row![progress_bar(0.0..=1.0, share).girth(6), small_button("Stop", Some(Msg::StopPlaces))].spacing(10).align_y(Alignment::Center).into(),
+            )
+        }
+        Places::Found(found) => {
+            let when = found.places.checked_at.get(..10).unwrap_or("");
+            (
+                format!(
+                    "#1 on {} of the {} charts checked (last on {when}). Rows show the player's best run on the chart. Update looks up only charts played since and the first places held (Refresh the player first for their newest plays).",
+                    count(Some(found.places.firsts() as f64)),
+                    count(Some(f64::from(found.places.checked))),
+                ),
+                column![
+                    run_table(&found.rows, &[("Accuracy", acc), ("", fc), ("Date", date)]),
+                    row![small_button("Update", Some(Msg::FindPlaces(false))), small_button("Check every chart again", Some(Msg::FindPlaces(true)))].spacing(8),
+                ]
+                .spacing(8)
+                .into(),
+            )
+        }
+    }
 }
 
 /// The card's eight numbers, (number, what it is), as on screen and in the saved card.
@@ -316,21 +446,17 @@ pub(super) fn card_numbers(s: &Value) -> [(String, String); 8] {
     ]
 }
 
-/// The FC for the hardest FC box, and its heading: the hardest of all, or (`other`) the hardest
-/// at the other speed: at 100% if the hardest was sped up, else sped up (if there's one).
+/// The FC for the hardest FC box, and its heading: the hardest at 100% (whether or not a sped-up
+/// one is harder), or (`other`) the hardest sped up. A player with FCs at one speed only gets
+/// that one either way.
 pub(super) fn hardest_fc(s: &Value, other: bool) -> (Option<&Value>, &'static str) {
     let get = |p: &str| s.pointer(p).filter(|v| !v.is_null());
-    let first = get("/hardestFcs/0");
-    let faster = first.and_then(|f| num(f, "/speed")).is_some_and(|sp| sp > 100.0);
-    let title = |sped: bool| if sped { "HARDEST SPED-UP FC" } else { "HARDEST FC AT 100%" };
-    // FCs at one speed only: nothing to switch to.
-    if get("/hardestFcNormal").is_none() || get("/hardestFcFaster").is_none() {
-        return (first, "HARDEST FC");
-    }
-    match (other, faster) {
-        (false, sped) => (first, title(sped)),
-        (true, true) => (get("/hardestFcNormal"), title(false)),
-        (true, false) => (get("/hardestFcFaster"), title(true)),
+    match (get("/hardestFcNormal"), get("/hardestFcFaster")) {
+        (Some(normal), Some(faster)) => {
+            if other { (Some(faster), "HARDEST SPED-UP FC") } else { (Some(normal), "HARDEST FC AT 100%") }
+        }
+        // FCs at one speed only: nothing to switch to.
+        _ => (get("/hardestFcs/0"), "HARDEST FC"),
     }
 }
 
@@ -421,39 +547,6 @@ fn tier_panel(t: &Value) -> El<'_> {
         n += &format!("Drops under 90% from tier {c:.0}. ");
     }
     panel(out.push(note(n + "These need 5 charts in a tier.")))
-}
-
-fn suits(s: &Value) -> El<'_> {
-    if s["enough"] != true {
-        return note(format!(
-            "Not enough data: this needs about {} normal-speed, unmodified Expert runs on rated charts for one instrument, and there are {} in all.",
-            count(num(s, "/need")),
-            count(num(s, "/used"))
-        ));
-    }
-    let part = |title: &'static str, verdict: &str, up: bool| {
-        let mut c: Column<'_, Msg> = column![text(title).size(14).font(crate::BOLD)].spacing(8);
-        let mut any = false;
-        for g in list(s, "/groups").iter().filter(|g| g["verdict"] == verdict) {
-            any = true;
-            let about = format!("{} · {} · {} average", word(g, "/detail"), plural(num(g, "/count").unwrap_or(0.0), "chart"), pct1(num(g, "/accuracy")));
-            c = c.push(
-                row![
-                    column![text(word(g, "/label")).size(13), text(about).size(11).style(muted)].width(Length::Fill),
-                    line(format!("{} pts", signed(num(g, "/difference").unwrap_or(0.0))), 14)
-                        .font(crate::BOLD)
-                        .style(if up { text::success } else { text::danger }),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
-        }
-        if !any {
-            c = c.push(note("Nothing stands out clearly."));
-        }
-        panel(c)
-    };
-    row![part("Strong suits", "strong", true), part("Weak spots", "weak", false)].spacing(8).into()
 }
 
 /// Average accuracy by month.
@@ -552,7 +645,7 @@ fn boards(s: &Value) -> El<'_> {
     panel(out)
 }
 
-fn details(l: &Loaded) -> El<'_> {
+fn details<'a>(l: &'a Loaded, runs: RunList, places: &'a super::Places) -> El<'a> {
     let s = &l.stats;
     let mut averages = vec![
         tile(pct(num(s, "/overall/simple")), "average (each chart counts once)".into()),
@@ -567,93 +660,40 @@ fn details(l: &Loaded) -> El<'_> {
     }
     let (matched, ratable) = (num(s, "/match/matched"), num(s, "/match/ratable"));
     let share = matched.zip(ratable).filter(|(_, r)| *r > 0.0).map(|(m, r)| 100.0 * m / r);
+    let own = match num(s, "/match/local").filter(|n| *n > 0.0) {
+        Some(n) => format!(", {} rated from the copy in your library", count(Some(n))),
+        None => String::new(),
+    };
     let rated = format!(
-        "{} of {} Expert charts ({}) have a Fretwork rating here: {} matched by their exact notes, {} by name, artist, charter and length (likely, not certain). Unrated charts are left out below, whatever their difficulty. Ratings are from November 2026.",
+        "{} of {} Expert charts ({}) have a Fretwork rating ({} by their notes, {} by name{own}); the rest are left out of the rated stats.",
         count(matched),
         count(ratable),
         show(share, |s| format!("{s:.0}%")),
         count(num(s, "/match/byHash")),
         count(num(s, "/match/byName")),
     );
-    let unrated = match num(s, "/fcsUnrated").filter(|n| *n > 0.0) {
-        Some(n) => format!(" {} on unrated charts couldn't be ranked.", plural(n, "FC")),
-        None => String::new(),
+    let tiers: Vec<El> = list(s, "/tiers").iter().map(tier_panel).collect();
+    // Two instruments or more side by side; one alone across the page.
+    let by_tier = match tiers.len() {
+        0 => note("Not enough data."),
+        1 => tiers.into_iter().next().unwrap(),
+        _ => tiles(2, tiers),
     };
-    let notes = |r: &Value| count(num(r, "/notes"));
-    let date = |r: &Value| word(r, "/date").to_string();
-    let acc = |r: &Value| pct1(num(r, "/accuracy"));
-    let harder = |r: &Value| pct1(num(r, "/harderThan"));
-    let missed = |r: &Value| count(num(r, "/missed"));
-    let over = |r: &Value| count(num(r, "/excess"));
-    // Extra notes played: overstrums on frets, overhits on drums (Clone Hero's own words).
-    let drums = |r: &Value| word(r, "/instrument").contains("drums");
-    let near = list(s, "/nearFcs");
-    let (over_head, over_word) = if !near.is_empty() && near.iter().all(drums) {
-        ("Overhits", "overhits")
-    } else if near.iter().any(drums) {
-        ("Overs", "overstrums or overhits")
+    // The best instrument's skill points are in the card's header; the rest only matter for
+    // someone with points on more than one (an empty stand-in otherwise keeps the layout's shape).
+    let per_instrument: El = if list(s, "/skill/instruments").len() > 1 {
+        section("Skill points by instrument", "", skill(s))
     } else {
-        ("Overstrums", "overstrums")
+        space().width(0).height(0).into()
     };
-    let tiers = list(s, "/tiers");
-    let mut by_tier = column![].spacing(8);
-    for t in tiers {
-        by_tier = by_tier.push(tier_panel(t));
-    }
-    if tiers.is_empty() {
-        by_tier = by_tier.push(note("Not enough data."));
-    }
     column![
-        section(
-            "Averages",
-            "From the best-scoring run on each chart, so they're kinder than an average of every attempt. All instruments, difficulties and speeds.",
-            column![tiles(4, averages), boards(s)].spacing(8)
-        ),
-        section("How much is rated", rated, space()),
-        section(
-            "Skill points",
-            format!(
-                "Built like osu!'s pp. Each run earns points for how hard the chart is (growing with its tier cubed, more for long charts), cut for each miss, overstrum or overhit (less on long charts), plus points for accuracy (more with Precision Mode). Charts under 200 notes earn a share of that, and runs faster than {}% count as {}%. The total adds the best runs with each worth {}% of the one before, so a few great runs beat many easy ones, plus a small bonus for how many runs count. Rated Expert charts only, normal speed or faster, no modifiers that make the notes easier. Each instrument is counted on its own. Formula {}.",
-                super::skill::SPEED_CAP,
-                super::skill::SPEED_CAP,
-                (super::skill::DECAY * 100.0).round(),
-                word(s, "/skill/version"),
-            ),
-            skill(s)
-        ),
-        section(
-            "Hardest FCs",
-            format!("Rated charts only, normal speed or faster, without modifiers that make the notes easier. Sped-up runs count as harder: their tier is estimated at the speed played. \u{201c}Harder than\u{201d} is the share of rated charts on that instrument with a lower Fretwork score.{unrated}"),
-            run_table(list(s, "/hardestFcs"), &[("Harder than", harder), ("Notes", notes), ("Date", date)])
-        ),
-        section(
-            "Best passes",
-            "The hardest rated charts finished without failing, with at least 80% accuracy.",
-            run_table(list(s, "/bestPasses"), &[("Harder than", harder), ("Accuracy", acc), ("Date", date)])
-        ),
-        section(
-            "Near-FCs",
-            format!(
-                "Never full-comboed, with {} or fewer misses and {over_word} together ({} in all). Closest first.",
-                count(num(s, "/nearFcLimit")),
-                count(num(s, "/nearFcCount"))
-            ),
-            run_table(list(s, "/nearFcs"), &[("Missed", missed), (over_head, over), ("Accuracy", acc)])
-        ),
-        section("Longest FCs", "By number of notes, rated or not.", run_table(list(s, "/longestFcs"), &[("Notes", notes), ("Date", date)])),
-        section("Accuracy by tier", "Normal speed, no modifiers, Expert, rated charts only. Tiers keep going past 6.", by_tier),
-        section(
-            "Strong suits and weak spots",
-            "Each group of charts is compared with the player's own accuracy on other charts of the same difficulty. A group is only listed when it has at least 15 charts and the gap is bigger than chance would explain. Best runs only.",
-            suits(&s["suits"])
-        ),
-        section(
-            "Form",
-            "When the standing best runs were set. Older months lose a run each time it's beaten, and months differ in how hard the charts were.",
-            form(s)
-        ),
+        section("Averages", "Best run per chart, all instruments, difficulties and speeds.", column![tiles(4, averages), boards(s), note(rated)].spacing(8)),
+        per_instrument,
+        section("Top runs", "", top_runs(s, runs, places)),
+        section("Accuracy by tier", "Normal speed, no modifiers, Expert, rated charts.", by_tier),
+        section("Form", "When the standing best runs were set.", form(s)),
     ]
-    .spacing(26)
+    .spacing(22)
     .into()
 }
 
@@ -704,7 +744,7 @@ fn table<'a>(a: &Loaded, b: &Loaded) -> El<'a> {
         ("Accuracy by notes", "/overall/weighted", pct, 1),
         ("Full combos", "/player/stats/totalFcs", count, 1),
         ("FC rate", "/overall/fcRate", pct1, 1),
-        ("Hardest FC", "/hardestFcs/0/tier", tier, 1),
+        ("Hardest FC at 100%", "/hardestFcNormal/tier", tier, 1),
         ("Stars", "/player/stats/totalStarsEarned", count, 1),
         ("Notes hit", "/player/stats/notesHit", bigs, 1),
         ("Highest combo", "/player/stats/highestCombo", count, 1),
@@ -875,10 +915,10 @@ impl PlayersTool {
         }
         let body: El = match (&self.main, &self.other) {
             (None, _) => note(
-                "Type a Clone Hero username for a player card, averages, hardest FCs and strong suits. Load a leaderboard in Clone Hero while signed in, and your own card shows here by itself.",
+                "Type a Clone Hero username for a player card, averages, hardest FCs and skill points. Load a leaderboard in Clone Hero while signed in, and your own card shows here by itself.",
             ),
             (Some(m), None) => match m.ready() {
-                Some(l) => column![card(l, 4, Side::Main, m.other_fc), details(l)].spacing(26).into(),
+                Some(l) => column![card(l, 4, Side::Main, m.other_fc), details(l, self.runs, self.places.get(&m.id).unwrap_or(&NO_PLACES))].spacing(22).into(),
                 None => waiting(m, Side::Main),
             },
             (Some(m), Some(o)) => match (m.ready(), o.ready()) {

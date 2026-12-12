@@ -109,7 +109,7 @@ pub struct Panel {
     load_handle: iced::task::Handle,
     /// The section being looped: (start, end) in chart ms.
     looping: Option<(f64, f64)>,
-    /// The section list is open (it shows over the bottom of the highway).
+    /// The section list is open (a drop-down from its button).
     sections_open: bool,
 }
 
@@ -377,8 +377,8 @@ impl Panel {
     }
 
     /// The open section list: every name in its colours, the current one marked, scrolling
-    /// when there are more than fit. Drawn over the bottom of the highway.
-    fn section_list(&self, max_height: f32) -> Element<'_, Msg> {
+    /// when there are more than fit. Shown as a drop-down from the section button.
+    fn section_list(&self) -> Element<'_, Msg> {
         let current = self.current_section();
         let items = self.section_choices().into_iter().map(|c| {
             let here = current == Some(c.i);
@@ -390,12 +390,7 @@ impl Panel {
                 .into()
         });
         let list = iced::widget::scrollable(column(items).spacing(1).padding(iced::Padding { right: 10.0, ..Default::default() }));
-        container(container(list).max_height(max_height).padding(4).style(crate::style::panel_solid))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_bottom(Length::Fill)
-            .padding(8)
-            .into()
+        container(list).width(Length::Fill).padding(4).style(crate::style::panel_solid).into()
     }
 
     /// The practice row: sections, loop, and speed.
@@ -413,17 +408,18 @@ impl Panel {
                 Some(c) => crate::rich::view(&c.label, 12, iced::Font::DEFAULT, None),
                 None => text("Sections").size(12).style(crate::style::muted_text).into(),
             };
-            r = r.push(
-                button(
-                    row![container(label).width(Length::Fill).clip(true), text(if self.sections_open { "▴" } else { "▾" }).size(11)]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                )
-                .padding([4, 8])
-                .width(Length::Fill)
-                .style(crate::style::quiet_button(self.sections_open))
-                .on_press(Msg::ToggleSections),
-            );
+            let opener = button(
+                row![container(label).width(Length::Fill).clip(true), text(if self.sections_open { "▴" } else { "▾" }).size(11)]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            )
+            .padding([4, 8])
+            .width(Length::Fill)
+            .style(crate::style::quiet_button(self.sections_open))
+            .on_press(Msg::ToggleSections);
+            // A normal drop-down: under the button (or above it when there's more room there).
+            let menu = self.sections_open.then(|| self.section_list());
+            r = r.push(crate::drop_down::DropDown::new(opener, menu).min_width(220.0).max_height(320.0).on_dismiss(Msg::ToggleSections));
             let looping = self.looping.is_some();
             r = r.push(
                 button(text(if looping { "Looping" } else { "Loop" }).size(12))
@@ -470,14 +466,9 @@ impl Panel {
                 ..Default::default()
             }
         };
-        // The open section list sits on top; an empty layer stands in when it's closed, so the
-        // stack keeps its shape and the highway's state isn't reset.
-        let list: Element<'_, Msg> =
-            if self.sections_open { self.section_list(stage_height - 16.0) } else { iced::widget::space().width(0).height(0).into() };
         let stage = iced::widget::stack![
             container(stage).width(Length::Fill).height(Length::Fill).style(outline(Color::BLACK)),
             container(iced::widget::space()).width(Length::Fill).height(Length::Fill).style(outline(Color::TRANSPARENT)),
-            list,
         ]
         .width(Length::Fill)
         .height(stage_height);

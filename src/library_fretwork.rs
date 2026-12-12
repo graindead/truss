@@ -1,6 +1,8 @@
-//! Fretwork tiers of the library's charts (each one's Expert lead guitar track), for the Library
-//! page's "Your level". Worked out from the notes in the background, at low priority, and kept by
-//! chart file, so each is only read once. Charts are only read.
+//! Fretwork ratings of the library's charts: every Expert track Fretwork rates, with its
+//! leaderboard track hash. The Library page uses the lead guitar tier ("Your level"); player
+//! stats use the rest for charts the bundled ratings don't have (`local_ratings`). Worked out
+//! from the notes in the background, at low priority, and kept by chart file, so each is only
+//! read once. Charts are only read.
 
 use crate::library::{LocalChart, lower_priority};
 use futures::SinkExt;
@@ -11,6 +13,30 @@ use std::sync::Arc;
 
 /// Chart file hash -> its Expert guitar tier, or none (no such track, or it can't be read).
 pub type Tiers = HashMap<String, Option<u32>>;
+
+/// One Expert track's rating, as kept.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TrackRating {
+    pub instrument: String,
+    /// Its leaderboard track hash (current layout, without padding).
+    pub hash: String,
+    pub d: f64,
+    pub tier: u32,
+    pub movement: f64,
+    pub spread: f64,
+    /// Up to the last note.
+    pub length_ms: u32,
+}
+
+/// Chart file hash -> its rated Expert tracks, or none if it can't be read.
+type Rated = HashMap<String, Option<Vec<TrackRating>>>;
+
+/// The lead guitar tiers the Library page shows.
+fn tiers(r: &Rated) -> Tiers {
+    r.iter()
+        .map(|(h, t)| (h.clone(), t.as_ref().and_then(|t| t.iter().find(|x| x.instrument == "guitar")).map(|x| x.tier)))
+        .collect()
+}
 
 /// Charts rated between saves.
 const BATCH: usize = 1000;
@@ -23,8 +49,10 @@ pub enum Event {
     Done(Arc<Tiers>),
 }
 
+/// Every rated track (it was the guitar tier alone in library-fretwork.msgpack, so charts are all
+/// read once more into this one).
 fn cache_file() -> Option<PathBuf> {
-    crate::settings::cache_dir().map(|d| d.join("library-fretwork.msgpack"))
+    crate::settings::cache_dir().map(|d| d.join("library-ratings.msgpack"))
 }
 
 /// The charts being read right now. Still there at the next run: Truss closed (or a chart
@@ -33,11 +61,11 @@ fn marker_file() -> Option<PathBuf> {
     crate::settings::cache_dir().map(|d| d.join("library-fretwork.reading"))
 }
 
-fn load() -> Tiers {
+fn load() -> Rated {
     cache_file().and_then(|p| std::fs::read(p).ok()).and_then(|b| rmp_serde::from_slice(&b).ok()).unwrap_or_default()
 }
 
-fn save(t: &Tiers) {
+fn save(t: &Rated) {
     let Some(p) = cache_file() else { return };
     let _ = p.parent().map(std::fs::create_dir_all);
     let tmp = p.with_extension("msgpack.tmp");
@@ -55,33 +83,51 @@ fn interrupted(marker: &str) -> (HashSet<String>, Option<String>) {
     if left.len() == 1 { (HashSet::new(), left.pop()) } else { (left.into_iter().collect(), None) }
 }
 
-/// One chart's Expert guitar tier.
-fn tier(c: &LocalChart) -> Option<u32> {
+/// One chart's rated Expert tracks.
+fn rated(c: &LocalChart) -> Option<Vec<TrackRating>> {
     let (files, ini) = crate::leaderboard::local_note_files(&c.path).ok()?;
-    crate::trackhash::guitar_tier(&files, ini.as_deref())
+    let all = crate::trackhash::expert_ratings(&files, ini.as_deref())?;
+    Some(
+        all.into_iter()
+            .map(|(instrument, hash, r, last)| TrackRating {
+                instrument,
+                hash: hash.trim_end_matches('=').to_string(),
+                d: r.d,
+                tier: r.tier,
+                movement: r.movement,
+                spread: r.spread,
+                length_ms: last.max(0.0) as u32,
+            })
+            .collect(),
+    )
+}
+
+/// Every rated track of the library as last kept, by its leaderboard hash (for player stats).
+pub fn local_ratings() -> HashMap<String, TrackRating> {
+    load().into_values().flatten().flatten().map(|t| (t.hash.clone(), t)).collect()
 }
 
 /// Rates a batch, with a note of what's being read kept meanwhile (see `marker_file`).
-fn rate_batch(batch: &[(String, Arc<LocalChart>)], tiers: &mut Tiers) {
+fn rate_batch(batch: &[(String, Arc<LocalChart>)], tiers: &mut Rated) {
     let marker = marker_file();
     if let Some(p) = &marker {
         let names: Vec<&str> = batch.iter().map(|(h, _)| h.as_str()).collect();
         let _ = std::fs::write(p, names.join("\n"));
     }
-    let rated: Vec<(String, Option<u32>)> = std::thread::scope(|s| {
+    let done: Vec<(String, Option<Vec<TrackRating>>)> = std::thread::scope(|s| {
         let chunk = batch.len().div_ceil(THREADS).max(1);
         let threads: Vec<_> = batch
             .chunks(chunk)
             .map(|part| {
                 s.spawn(move || {
                     lower_priority();
-                    part.iter().map(|(h, c)| (h.clone(), tier(c))).collect::<Vec<_>>()
+                    part.iter().map(|(h, c)| (h.clone(), rated(c))).collect::<Vec<_>>()
                 })
             })
             .collect();
         threads.into_iter().filter_map(|t| t.join().ok()).flatten().collect()
     });
-    tiers.extend(rated);
+    tiers.extend(done);
     save(tiers);
     if let Some(p) = &marker {
         let _ = std::fs::remove_file(p);
@@ -125,7 +171,7 @@ pub fn rate(charts: Vec<Arc<LocalChart>>) -> impl futures::Stream<Item = Event> 
                 }
             }
         }
-        let _ = tx.send(Event::Done(Arc::new(tiers))).await;
+        let _ = tx.send(Event::Done(Arc::new(self::tiers(&tiers)))).await;
     })
 }
 
@@ -165,7 +211,10 @@ mod tests {
                 .map(|part| {
                     s.spawn(move || {
                         part.iter()
-                            .map(|c| std::panic::catch_unwind(|| tier(c)).map_err(|_| c.path.clone()))
+                            .map(|c| {
+                                std::panic::catch_unwind(|| rated(c).and_then(|t| t.into_iter().find(|x| x.instrument == "guitar")).map(|x| x.tier))
+                                    .map_err(|_| c.path.clone())
+                            })
                             .collect::<Vec<_>>()
                     })
                 })
@@ -179,5 +228,40 @@ mod tests {
         });
         println!("RATED in {:?}: {counts:?}", start.elapsed());
         println!("CRASHED {}: {crashed:?}", crashed.len());
+    }
+}
+
+#[cfg(test)]
+mod local_study {
+    use super::*;
+
+    /// Not a check: rates the whole real library in memory (saves nothing) and shows how many of
+    /// a kept player's unrated Expert scores it rates. TRUSS_LOCAL_STUDY=<player id>.
+    #[test]
+    #[ignore]
+    fn unrated_scores_rated_locally() {
+        let id = std::env::var("TRUSS_LOCAL_STUDY").unwrap();
+        #[derive(serde::Deserialize)]
+        struct Charts {
+            charts: Vec<Arc<LocalChart>>,
+        }
+        let dir = crate::settings::cache_dir().unwrap();
+        let c: Charts = rmp_serde::from_slice(&std::fs::read(dir.join("library.msgpack")).unwrap()).unwrap();
+        let start = std::time::Instant::now();
+        let all: Vec<TrackRating> = std::thread::scope(|s| {
+            let threads: Vec<_> = c
+                .charts
+                .chunks(c.charts.len().div_ceil(THREADS).max(1))
+                .map(|part| s.spawn(move || part.iter().filter_map(|c| std::panic::catch_unwind(|| rated(c)).ok().flatten()).flatten().collect::<Vec<_>>()))
+                .collect();
+            threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        println!("RATED {} tracks from {} charts in {:?}", all.len(), c.charts.len(), start.elapsed());
+        let local: HashMap<String, TrackRating> = all.into_iter().map(|t| (t.hash.clone(), t)).collect();
+        let p: crate::players::Player = serde_json::from_slice(&std::fs::read(dir.join("players").join(format!("{id}.json"))).unwrap()).unwrap();
+        for (label, r) in [("bundled", crate::players::Ratings::bundled()), ("with local", crate::players::Ratings::bundled().with_local(local))] {
+            let v = crate::players::build_stats(&p, &r);
+            println!("{label}: matched {} of {} (local {}), skill {:?}", v["match"]["matched"], v["match"]["ratable"], v["match"]["local"], v["skill"]["best"]);
+        }
     }
 }

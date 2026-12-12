@@ -144,6 +144,8 @@ pub struct Match {
     pub rating: Rating,
     /// Matched by the notes themselves rather than by name.
     pub by_hash: bool,
+    /// Rated from the copy in the user's own library (the bundled ratings don't have it).
+    pub local: bool,
 }
 
 #[derive(Default)]
@@ -153,6 +155,8 @@ pub struct Ratings {
     by_key: HashMap<(u64, u8), Vec<u32>>,
     /// Every D, sorted, per instrument (for "harder than").
     sorted: [Vec<f64>; 6],
+    /// Charts in the user's own library, rated there, by full track hash.
+    local: HashMap<String, Rating>,
 }
 
 impl Ratings {
@@ -175,6 +179,30 @@ impl Ratings {
             })
             .collect();
         Ratings::new(all)
+    }
+
+    /// Adds the ratings of the user's own charts (see `library_fretwork::local_ratings`), for
+    /// charts the bundled ratings don't have.
+    pub fn with_local(mut self, local: HashMap<String, crate::library_fretwork::TrackRating>) -> Ratings {
+        self.local = local
+            .into_iter()
+            .filter_map(|(hash, t)| {
+                let instrument = rated_instrument(&t.instrument)?;
+                let rating = Rating {
+                    hash: [0; 9],
+                    key: 0,
+                    length_ms: t.length_ms,
+                    instrument,
+                    tier: t.tier.min(255) as u8,
+                    d: t.d,
+                    movement: t.movement,
+                    spread: t.spread,
+                    rhythmverse: false,
+                };
+                Some((hash, rating))
+            })
+            .collect();
+        self
     }
 
     pub fn new(all: Vec<Rating>) -> Ratings {
@@ -218,9 +246,13 @@ impl Ratings {
         }
         let inst = rated_instrument(&s.instrument).ok_or(Miss::Instrument)?;
         if let Some(i) = hash_prefix(&s.track_hash).and_then(|h| self.by_hash.get(&(h, inst))) {
-            return Ok(Match { rating: self.all[*i as usize], by_hash: true });
+            return Ok(Match { rating: self.all[*i as usize], by_hash: true, local: false });
         }
-        self.by_name(s, inst).map(|rating| Match { rating, by_hash: false })
+        // The same notes in the user's own library: as sure as a bundled hash, so before names.
+        if let Some(r) = self.local.get(s.track_hash.trim_end_matches('=')).filter(|r| r.instrument == inst) {
+            return Ok(Match { rating: *r, by_hash: true, local: true });
+        }
+        self.by_name(s, inst).map(|rating| Match { rating, by_hash: false, local: false })
     }
 
     /// Name + artist + charter + instrument; length rules out other recordings and breaks ties.
