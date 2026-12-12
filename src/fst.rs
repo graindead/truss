@@ -65,6 +65,7 @@ pub fn detected() -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenEventW, EVENT_MODIFY_STATE};
     use windows::core::HSTRING;
+    // SAFETY: the event name lives through the call, and the handle is closed after use.
     unsafe {
         match OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(EVENT_NAME)) {
             Ok(h) => {
@@ -87,6 +88,7 @@ pub fn request() -> Result<(), String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
     use windows::core::HSTRING;
+    // SAFETY: the event name lives through the call, and the handle is closed after use.
     unsafe {
         let h = OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(EVENT_NAME))
             .map_err(|_| "Clone Hero isn't running with FST".to_string())?;
@@ -113,6 +115,8 @@ fn running_game_folders() -> Vec<PathBuf> {
     };
     use windows::core::PWSTR;
     let mut out = Vec::new();
+    // SAFETY: `e` has its dwSize set as Process32FirstW requires; `buf`'s length is passed in
+    // `n` and the name is read only up to the `n` written back; both handles are closed.
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
         let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };

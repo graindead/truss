@@ -111,6 +111,7 @@ impl log::Log for StderrLog {
 fn main() -> iced::Result {
     // Windows wakes timers every 15.6 ms by default, so a 60 FPS preview (a tick every 16.7 ms)
     // only got one every 31 ms, about 32 FPS. Ask for 1 ms timers while Truss runs.
+    // SAFETY: no pointers or handles; Windows drops the request when the process exits.
     #[cfg(windows)]
     unsafe {
         windows::Win32::Media::timeBeginPeriod(1);
@@ -122,8 +123,11 @@ fn main() -> iced::Result {
         }
     }
     settings::migrate_old_data();
-    // Pick the renderer before iced starts. SAFETY: no other threads exist yet.
+    // Pick the renderer before iced starts.
     let settings = Settings::load();
+    // SAFETY: set_var races with any other thread reading the environment. None exist yet:
+    // nothing above starts one (the first, art_cache::trim, is spawned below), and iced and its
+    // async runtime haven't started.
     unsafe {
         // The async runtime otherwise starts one worker per CPU core; this app is network-bound
         // and only ever needs a handful.
