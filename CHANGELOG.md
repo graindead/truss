@@ -3,6 +3,23 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.51
+
+- **Tidier chart details:** the details beside a search result and under an open Library chart
+  now look the same: album, genre, charter and year with length in one grid, issues as a tag
+  beside Solos and Lyrics, and More like this, Drive and Copy link as one row of text links.
+- **Charter or Fretwork tiers:** a switch above the difficulties shows either the charter's tiers
+  or Fretwork's. Where one has no tier for an instrument, the other stands in (drawn fainter).
+  Charts with up to three instruments show one per line, with the bars filling the pane.
+- **Only charted instruments** are listed: a tier in song.ini for a part with no notes (such as
+  Rhythm on a chart without one) no longer shows.
+- **Find a chart by its link:** paste an Encore chart link (or its hash) into the search box to
+  find that exact chart. This replaces Advanced search's Hash field and the Copy hash link.
+- **Search box:** an × on the right clears the search.
+- **Under the hood:** dependencies are checked for known vulnerabilities and licences on every
+  push, a few flagged ones were updated, and Windows taskbar setup no longer undoes COM set up
+  by someone else.
+
 ## v0.1.50
 
 - **First places:** a player's Top runs has a First places tab that finds every chart where they
