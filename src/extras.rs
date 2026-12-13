@@ -57,6 +57,23 @@ fn date(c: &Chart) -> String {
     c.modified_time.as_deref().map(|t| t.get(..10).unwrap_or(t).replace('-', "/")).unwrap_or_default()
 }
 
+/// A quiet text link for the chart details' less-used actions (More like this, Copy link…).
+pub fn text_link<'a>(label: impl Into<String>, msg: Option<Message>) -> Element<'a, Message> {
+    button(text(label.into()).size(12).wrapping(text::Wrapping::None)).padding([2, 0]).style(crate::style::subtle).on_press_maybe(msg).into()
+}
+
+/// Text links in a row with a dot between them, wrapping in a narrow pane.
+pub fn link_row<'a>(links: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    let mut r = row![].spacing(6).align_y(Alignment::Center);
+    for (n, l) in links.into_iter().enumerate() {
+        if n > 0 {
+            r = r.push(text("·").size(12).style(|t: &Theme| text::Style { color: Some(crate::style::muted(t)) }));
+        }
+        r = r.push(l);
+    }
+    r.wrap().vertical_spacing(2).into()
+}
+
 impl App {
     /// Half "Redownload" (replaces the library copy once the new one has downloaded), half
     /// "Delete" (sends it to the Recycle Bin; needs a second click to confirm).
@@ -79,6 +96,47 @@ impl App {
         }
         if let Some(e) = &self.delete_error {
             col = col.push(text(e.clone()).size(11).style(text::danger));
+        }
+        col.into()
+    }
+
+    /// The chart's tags, with its detected issues as one more (warning-coloured) tag that opens
+    /// the list below.
+    pub fn tag_row(&self, c: &Chart) -> Element<'_, Message> {
+        let mut tags = row![].spacing(6);
+        for t in crate::chart_tag_names(c) {
+            tags = tags.push(container(text(t).size(11).wrapping(text::Wrapping::None)).padding([2, 8]).style(crate::style::outline_tag));
+        }
+        let issues = c.issue_groups();
+        let n: usize = issues.iter().map(|(_, l)| l.len()).sum();
+        if n > 0 {
+            let open = self.show_issues;
+            let label = format!("⚠ {n} issue{} {}", if n == 1 { "" } else { "s" }, if open { "▾" } else { "▸" });
+            tags = tags.push(
+                button(text(label).size(11).wrapping(text::Wrapping::None))
+                    .padding([2, 8])
+                    .style(move |t: &Theme, s| {
+                        let warn = t.extended_palette().warning.strong.color;
+                        let hover = open || matches!(s, button::Status::Hovered | button::Status::Pressed);
+                        button::Style {
+                            background: hover.then(|| warn.scale_alpha(0.12).into()),
+                            text_color: warn,
+                            border: Border { color: warn.scale_alpha(0.6), width: 1.0, radius: 4.0.into() },
+                            ..Default::default()
+                        }
+                    })
+                    .on_press(Message::ToggleIssues),
+            );
+        }
+        // Onto another line in a narrow pane, rather than squeezing a tag in two.
+        let mut col = column![tags.wrap().vertical_spacing(6)].spacing(4);
+        if n > 0 && self.show_issues {
+            for (heading, lines) in issues {
+                col = col.push(text(heading).size(12).font(crate::BOLD));
+                for l in lines {
+                    col = col.push(row![text("•").size(12), text(l).size(12)].spacing(6));
+                }
+            }
         }
         col.into()
     }
@@ -116,31 +174,6 @@ impl App {
             );
         }
 
-        let issues = c.issue_groups();
-        if !issues.is_empty() {
-            let n: usize = issues.iter().map(|(_, l)| l.len()).sum();
-            col = col.push(
-                button(
-                    text(format!("{} ⚠ Issues detected ({n})", if self.show_issues { "▾" } else { "▸" }))
-                        .size(13),
-                )
-                .padding([4, 0])
-                .style(|t: &Theme, s| button::Style {
-                    text_color: t.extended_palette().warning.strong.color,
-                    ..button::text(t, s)
-                })
-                .on_press(Message::ToggleIssues),
-            );
-            if self.show_issues {
-                for (heading, lines) in issues {
-                    col = col.push(text(heading).size(12).font(crate::BOLD));
-                    for l in lines {
-                        col = col.push(row![text("•").size(12), text(l).size(12)].spacing(6));
-                    }
-                }
-            }
-        }
-
         let versions = self.versions_of(c);
         if versions.len() > 1 {
             col = col.push(expander(format!("{} versions", versions.len()), self.show_versions, Message::ToggleVersions));
@@ -166,26 +199,29 @@ impl App {
             }
         }
 
+        // Less-used actions: one quiet row of text links.
+        let mut links: Vec<Element<'_, Message>> = Vec::new();
+        if let Some(like) = self.results.get(i).and_then(|r| self.like_link(r)) {
+            links.push(like);
+        }
         #[cfg(feature = "rhythmverse")]
-        if let Some(rv_links) = self.rv_links(c) {
-            return col.push(rv_links).into();
+        if let Some(rv) = self.rv_links(c) {
+            links.extend(rv);
+            return col.push(crate::extras::link_row(links)).into();
         }
-        let mut links = row![].spacing(6).align_y(Alignment::Center);
         if let Some((label, url)) = c.drive_location() {
-            links = links.push(
-                button(text("Google Drive ↗").size(12).wrapping(text::Wrapping::None))
-                    .padding([4, 10])
-                    .style(crate::style::secondary)
-                    .on_press(Message::OpenUrl(url)),
+            // Which Drive folder it is ("Someone's Charts") shows on hover.
+            links.push(
+                iced::widget::tooltip(
+                    text_link("Drive ↗", Some(Message::OpenUrl(url))),
+                    container(text(format!("Google Drive: {label}")).size(12)).padding([4, 8]).style(crate::style::panel_solid),
+                    iced::widget::tooltip::Position::Top,
+                )
+                .into(),
             );
-            col = col.push(text(label).size(11).style(|t: &Theme| text::Style {
-                color: Some(t.extended_palette().background.base.text.scale_alpha(0.6)),
-            }));
         }
-        let copy = |label: &'static str, what: String| {
-            button(text(label).size(12).wrapping(text::Wrapping::None)).padding([4, 10]).style(crate::style::secondary).on_press(Message::CopyText(what))
-        };
-        links = links.push(copy("Copy link", format!("https://enchor.us/chart/{}", c.md5))).push(copy("Copy hash", c.md5.clone()));
-        col.push(links.wrap().vertical_spacing(6)).into()
+        links.push(text_link("Copy link", Some(Message::CopyText(format!("https://enchor.us/chart/{}", c.md5)))));
+        links.push(text_link("Copy hash", Some(Message::CopyText(c.md5.clone()))));
+        col.push(link_row(links)).into()
     }
 }
