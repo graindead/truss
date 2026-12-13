@@ -609,6 +609,8 @@ enum Message {
     UpdateEvent(updater::InstallEvent),
     RestartForUpdate,
     ToggleCheckUpdates(bool),
+    /// The difficulty rows show Fretwork's tiers (true) or the charter's.
+    FretworkTiers(bool),
     ToggleFretwork(bool),
     ToggleTextColors(bool),
     BackdropPicked(backdrop::Backdrop),
@@ -1357,17 +1359,11 @@ impl App {
         Task::batch([show, self.fw_start_like(c, ratings)])
     }
 
-    /// The "More like this" button, for charts whose notes can be read.
-    fn like_button(&self, c: &Arc<Chart>) -> Option<Element<'_, Message>> {
+    /// The "More like this" link, for charts whose notes can be read.
+    fn like_link(&self, c: &Arc<Chart>) -> Option<Element<'_, Message>> {
         self.chart_source(c)?;
         let reading = self.like_reading.as_deref() == Some(c.md5.as_str());
-        Some(
-            button(text(if reading { "Reading the chart…" } else { "More like this" }).size(13))
-                .padding([6, 12])
-                .style(style::secondary)
-                .on_press_maybe((!reading).then(|| Message::MoreLikeThis(c.clone())))
-                .into(),
-        )
+        Some(extras::text_link(if reading { "Reading the chart…" } else { "More like this" }, (!reading).then(|| Message::MoreLikeThis(c.clone()))))
     }
 
     /// Works out the Fretwork tiers of library charts that don't have one yet.
@@ -1534,19 +1530,6 @@ impl App {
         };
 
         let raw = |o: &Option<String>| o.clone().unwrap_or_default();
-        let meta_line = |label: &'static str, v: String, link: bool| -> Element<'_, Message> {
-            if strip_tags(&v).is_empty() {
-                return space().into();
-            }
-            row![
-                text(label).size(13).width(58).style(|t: &Theme| text::Style {
-                    color: Some(style::muted(t)),
-                }),
-                if link { search_link(v, 13) } else { tagged(&v, 13, false) },
-            ]
-            .spacing(8)
-            .into()
-        };
         let is_sng = d.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("sng"));
         let open_path = if is_sng { d.path.parent().map(PathBuf::from).unwrap_or_default() } else { d.path.clone() };
         let buttons = row![
@@ -1575,19 +1558,12 @@ impl App {
                     search_link(raw(&c.artist), 15),
                 ]
                 .spacing(2),
-                column![
-                    meta_line("Album", raw(&c.album), true),
-                    meta_line("Genre", raw(&c.genre), true),
-                    meta_line("Charter", raw(&c.charter), true),
-                    meta_line("Year", raw(&c.year), true),
-                    meta_line("Length", c.length_str(), false),
-                ]
-                .spacing(4),
-                // One instrument per line, so the Fretwork tier always has room.
-                self.difficulty_rows(c, 0.0),
-                chart_tags(c),
+                chart_meta(c),
                 column![buttons].push(delete_note).spacing(4),
-                d.chart.as_ref().and_then(|c| self.like_button(c)),
+                // The column's width less the scrollbar's gap.
+                self.difficulty_rows(c, 330.0 - 12.0),
+                self.tag_row(c),
+                d.chart.as_ref().and_then(|c| self.like_link(c)).map(|l| extras::link_row(vec![l])),
             ]
             .spacing(10)
             .padding(iced::Padding { right: 12.0, ..Default::default() }),
@@ -2570,6 +2546,10 @@ impl App {
                 self.settings.text_colors = b;
                 rich::set_enabled(b);
                 self.list_rev += 1; // redraw the cached result rows
+                self.save_settings()
+            }
+            Message::FretworkTiers(b) => {
+                self.settings.fretwork_tiers = b;
                 self.save_settings()
             }
             Message::ToggleFretwork(b) => {
@@ -3996,7 +3976,6 @@ impl App {
 
     /// A chart's difficulties (with Fretwork tiers), in two columns when `inner` px allows.
     fn difficulty_rows(&self, c: &Chart, inner: f32) -> Element<'_, Message> {
-        let mut diff_items: Vec<Element<'_, Message>> = Vec::new();
         let instruments: &[(&str, &str)] = &[
             ("guitar", "Guitar"),
             ("guitarcoop", "Co-op"),
@@ -4010,49 +3989,88 @@ impl App {
             ("rhythmghl", "GHL Rhythm"),
             ("bassghl", "GHL Bass"),
         ];
-        let shown = instruments.iter().filter(|(k, _)| c.diff_for(k).is_some()).count();
-        // Two per row only when half the panel still fits a label, five-pixel pips and the number.
-        // The Fretwork tier, when shown inline, takes a little more room after the number.
-        let fw_w = if self.settings.show_fretwork { 30.0 } else { 0.0 };
-        let two_cols = shown > 1 && (inner - 10.0) / 2.0 >= 62.0 + 12.0 + fw_w + 14.0 + 10.0 + 6.0 * 5.0;
-        // Pip width that fits half the panel (label 62, number 12, gaps).
-        let pip_w = if two_cols { (((inner - 10.0) / 2.0 - 62.0 - 12.0 - fw_w - 14.0 - 10.0) / 6.0).clamp(5.0, 12.0) } else { 0.0 };
-        for (key, label) in instruments {
-            if let Some(d) = c.diff_for(key) {
-                let pips = (0..6).fold(row![].spacing(2), |r, n| {
-                    let on = n < d.min(6);
-                    r.push(container(space()).width(if two_cols { pip_w } else { 12.0 }).height(5).style(
-                        move |t: &Theme| container::Style {
-                            background: Some(if on { t.extended_palette().primary.base.color } else { style::hairline(t) }.into()),
-                            border: Border::default().rounded(1),
-                            ..Default::default()
-                        },
-                    ))
-                });
-                let (rating, tip) = self.fretwork_tip(c, key);
-                let mut line = row![text(*label).size(12).width(if two_cols { 62 } else { 84 }).wrapping(text::Wrapping::None), pips, text(d.to_string()).size(12)]
-                    .spacing(7)
-                    .align_y(Alignment::Center);
-                if self.settings.show_fretwork {
-                    line = line.push(
-                        text(rating.map(|r| format!("FW {}", r.tier)).unwrap_or_default())
-                            .size(11)
-                            .wrapping(text::Wrapping::None)
-                            .style(|t: &Theme| text::Style { color: Some(style::muted(t)) }),
-                    );
+        let use_fw = self.settings.show_fretwork && self.settings.fretwork_tiers;
+        // Each instrument's tier: the chosen source's, else the other one's (marked as borrowed).
+        let rows: Vec<(&str, u32, bool, Option<String>)> = instruments
+            .iter()
+            .filter_map(|(key, label)| {
+                // Only instruments the chart has notes for: song.ini can carry a tier for a part
+                // that was never charted (Bridge hides those too).
+                if let Some(nd) = c.notes_data.as_ref().filter(|nd| !nd.instruments.is_empty())
+                    && !nd.instruments.iter().any(|i| i == key)
+                    && !(*key == "vocals" && nd.has_vocals)
+                {
+                    return None;
                 }
-                diff_items.push(
-                    iced::widget::tooltip(
-                        line,
-                        container(text(tip).size(12)).padding([4, 8]).style(crate::style::panel_solid),
-                        iced::widget::tooltip::Position::Top,
-                    )
-                    .into(),
-                );
-            }
+                let charter = c.diff_for(key).map(|d| d as u32);
+                let (rating, tip) = self.fretwork_tip(c, key);
+                let fw = rating.filter(|_| self.settings.show_fretwork).map(|r| r.tier);
+                let (value, borrowed) = match (use_fw, charter, fw) {
+                    (false, Some(d), _) => (d, false),
+                    (false, None, Some(t)) => (t, true),
+                    (true, _, Some(t)) => (t, false),
+                    (true, Some(d), None) => (d, true),
+                    _ => return None,
+                };
+                // Only a stand-in tier needs a word: why it's the other source's. (The switch
+                // shows the other source's tiers.)
+                let tip = match (use_fw, borrowed) {
+                    (false, true) => Some("No tier from the charter: this is Fretwork's.".to_string()),
+                    // Fretwork's own reason: doesn't rate it, still reading, no Expert notes…
+                    (true, true) => Some(format!("{tip} This is the charter's tier.")),
+                    _ => None,
+                };
+                Some((*label, value, borrowed, tip))
+            })
+            .collect();
+
+        // Two per row only for four or more instruments (fewer fit one per line without getting
+        // long), and only when half the pane still fits a label, five-pixel pips and the number.
+        let two_cols = rows.len() >= 4 && (inner - 10.0) / 2.0 >= 62.0 + 12.0 + 14.0 + 10.0 + 6.0 * 5.0;
+        // One per line: slightly larger names, only as wide as the longest shown (about 7px a
+        // letter at 13), and the pips stretch to fill the rest (number 12, gaps).
+        let (label_size, label_w) = if two_cols {
+            (12, 62.0)
+        } else {
+            (13, rows.iter().map(|r| r.0.chars().count()).max().map_or(48.0, |n| (n as f32 * 7.2 + 6.0).max(48.0)))
+        };
+        let pip_w = if two_cols {
+            (((inner - 10.0) / 2.0 - 62.0 - 12.0 - 14.0 - 10.0) / 6.0).clamp(5.0, 12.0)
+        } else {
+            ((inner - label_w - 12.0 - 14.0 - 10.0) / 6.0).clamp(12.0, 32.0)
+        };
+        let mut diff_items: Vec<Element<'_, Message>> = Vec::new();
+        for (label, value, borrowed, tip) in rows {
+            let pips = (0..6).fold(row![].spacing(2), |r, n| {
+                let on = n < value.min(6);
+                r.push(container(space()).width(pip_w).height(5).style(move |t: &Theme| container::Style {
+                    // A borrowed tier's pips are fainter, so it reads as standing in.
+                    background: Some(if on { t.extended_palette().primary.base.color.scale_alpha(if borrowed { 0.45 } else { 1.0 }) } else { style::hairline(t) }.into()),
+                    border: Border::default().rounded(1),
+                    ..Default::default()
+                }))
+            });
+            let number = text(value.to_string()).size(label_size).style(move |t: &Theme| text::Style { color: borrowed.then(|| style::muted(t)) });
+            let line = row![text(label).size(label_size).width(label_w).wrapping(text::Wrapping::None), pips, number]
+                .spacing(7)
+                .align_y(Alignment::Center);
+            diff_items.push(match tip {
+                Some(tip) => iced::widget::tooltip(line, container(text(tip).size(12)).padding([4, 8]).style(crate::style::panel_solid), iced::widget::tooltip::Position::Top).into(),
+                None => line.into(),
+            });
         }
 
         let mut diffs = column![].spacing(5);
+        // Whose tiers: the charter's (from song.ini) or Fretwork's (worked out from the notes).
+        if self.settings.show_fretwork {
+            diffs = diffs.push(
+                row![
+                    style::tab("Charter", !use_fw, 11, Message::FretworkTiers(false)),
+                    style::tab("Fretwork", use_fw, 11, Message::FretworkTiers(true)),
+                ]
+                .spacing(10),
+            );
+        }
         let mut items = diff_items.into_iter();
         while let Some(a) = items.next() {
             diffs = diffs.push(if two_cols {
@@ -4101,23 +4119,9 @@ impl App {
 
         // Raw values keep their colour tags; the widgets below draw them.
         let raw = |o: &Option<String>| o.clone().unwrap_or_default();
-        let meta_line = |label: &'static str, v: String, link: bool| -> Element<'_, Message> {
-            if strip_tags(&v).is_empty() {
-                space().into()
-            } else {
-                row![
-                    text(label).size(13).width(58).style(|t: &Theme| text::Style {
-                        color: Some(style::muted(t)),
-                    }),
-                    if link { search_link(v, 13) } else { tagged(&v, 13, false) },
-                ]
-                    .spacing(8)
-                    .into()
-            }
-        };
 
         let diffs = self.difficulty_rows(c, inner);
-        let tag_row = chart_tags(c);
+        let tag_row = self.tag_row(c);
 
         let dl_state = self.downloads.iter().rev().find(|d| d.md5 == c.md5).map(|d| &d.status);
         #[cfg(feature = "rhythmverse")]
@@ -4204,22 +4208,11 @@ impl App {
         scrollable(
             column![
                 header,
-                column![
-                    meta_line("Album", raw(&c.album), true),
-                    meta_line("Genre", raw(&c.genre), true),
-                    meta_line("Charter", raw(&c.charter), true),
-                    row![
-                        container(meta_line("Year", raw(&c.year), true)).width(Length::Fill),
-                        container(meta_line("Length", c.length_str(), false)).width(Length::Fill),
-                    ]
-                    .spacing(10),
-                ]
-                .spacing(4),
+                chart_meta(c),
                 dl_button,
                 diffs,
                 tag_row,
                 self.chart_extras(i, c),
-                self.results.get(i).and_then(|c| self.like_button(c)),
                 rule::horizontal(1).style(crate::style::rule),
                 self.leaderboard_section(c),
             ]
@@ -5182,7 +5175,36 @@ fn with_progress(cell: Element<'static, Message>, progress: Option<f32>, portion
 }
 
 /// Tags for what a chart has (solos, lyrics, video…).
-fn chart_tags<'a>(c: &Chart) -> Element<'a, Message> {
+/// Album, genre, charter, and year with length: one aligned grid, the same in Browse and Library.
+fn chart_meta<'a>(c: &Chart) -> Element<'a, Message> {
+    let raw = |o: &Option<String>| o.clone().unwrap_or_default();
+    let line = |label: &'static str, value: Element<'a, Message>| -> Element<'a, Message> {
+        row![text(label).size(13).width(58).style(|t: &Theme| text::Style { color: Some(style::muted(t)) }), value].spacing(8).into()
+    };
+    let mut col = column![].spacing(4);
+    for (label, v) in [("Album", raw(&c.album)), ("Genre", raw(&c.genre)), ("Charter", raw(&c.charter))] {
+        if !strip_tags(&v).is_empty() {
+            col = col.push(line(label, search_link(v, 13)));
+        }
+    }
+    // Year and length share a line ("2020 · 4:05"); either alone if the other's missing.
+    let year = raw(&c.year);
+    let length = c.length_str();
+    let has_year = !strip_tags(&year).is_empty();
+    match (has_year, length.is_empty()) {
+        (true, false) => {
+            let rest = text(format!("·  {length}")).size(13).style(|t: &Theme| text::Style { color: Some(style::muted(t)) });
+            col = col.push(line("Year", row![search_link(year, 13), rest].spacing(6).into()));
+        }
+        (true, true) => col = col.push(line("Year", search_link(year, 13))),
+        (false, false) => col = col.push(line("Length", text(length).size(13).into())),
+        (false, true) => {}
+    }
+    col.into()
+}
+
+/// The chart's feature tags (Solos, Lyrics…).
+fn chart_tag_names(c: &Chart) -> Vec<&'static str> {
     let mut tags = Vec::new();
     if let Some(nd) = &c.notes_data {
         if nd.has_solo_sections { tags.push("Solos"); }
@@ -5193,13 +5215,7 @@ fn chart_tags<'a>(c: &Chart) -> Element<'a, Message> {
     }
     if c.has_video_background { tags.push("Video"); }
     if c.modchart { tags.push("Modchart"); }
-    let tag_row = tags.into_iter().fold(row![].spacing(6), |r, t| {
-        r.push(container(text(t).size(11).wrapping(text::Wrapping::None)).padding([2, 8]).style(|th: &Theme| {
-            style::outline_tag(th)
-        }))
-    });
-    // Onto another line in a narrow sidebar, rather than squeezing a tag in two.
-    tag_row.wrap().vertical_spacing(6).into()
+    tags
 }
 
 /// Each version's notes from CHANGELOG.md (built into the app): (version, items), newest first.

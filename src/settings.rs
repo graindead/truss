@@ -71,6 +71,9 @@ pub struct Settings {
     pub library_sort: String,
     /// Show Fretwork tiers beside the difficulties (they're always on hover).
     pub show_fretwork: bool,
+    /// The difficulty rows show Fretwork's tiers instead of the charter's (either stands in
+    /// for the other where it's missing).
+    pub fretwork_tiers: bool,
     /// Draw the colours and bold/italic tags in song names, artists and charters.
     pub text_colors: bool,
     /// Window transparency (beta): "off", "mica", "acrylic" or "clear". Applies on start.
@@ -114,6 +117,7 @@ impl Default for Settings {
             show_leaderboard: false,
             library_sort: String::new(),
             show_fretwork: true,
+            fretwork_tiers: false,
             text_colors: true,
             download_notices: true,
             fst_connect: true,

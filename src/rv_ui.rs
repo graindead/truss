@@ -369,16 +369,14 @@ impl App {
         Some(dl)
     }
 
-    /// RhythmVerse link buttons for the chart details (replaces Encore's links).
-    pub fn rv_links(&self, c: &Chart) -> Option<Element<'static, Message>> {
+    /// RhythmVerse's links for the chart details (in place of Encore's), as text links.
+    pub fn rv_links(&self, c: &Chart) -> Option<Vec<Element<'static, Message>>> {
+        use crate::extras::text_link;
         let rv = c.rv.as_ref()?;
-        let mut col = column![text("From RhythmVerse").size(11)].spacing(6);
-        let link_text = |s: String| text(s).size(12).wrapping(text::Wrapping::None);
-        let mut links = iced::widget::row![
-            button(link_text("RhythmVerse page ↗".into())).padding([4, 10]).style(crate::style::secondary).on_press(Message::OpenUrl(rv.page_url.clone())),
-            button(link_text("Copy link".into())).padding([4, 10]).style(crate::style::secondary).on_press(Message::CopyText(rv.page_url.clone())),
-        ]
-        .spacing(6);
+        let mut links = vec![
+            text_link("RhythmVerse page ↗", Some(Message::OpenUrl(rv.page_url.clone()))),
+            text_link("Copy link", Some(Message::CopyText(rv.page_url.clone()))),
+        ];
         if let Some(ext) = rv.external_url.as_ref().filter(|u| !rhythmverse::is_rv_page(u)) {
             // Friendly names for the common hosts, the bare domain otherwise.
             let host = rhythmverse::host_name(ext);
@@ -389,15 +387,9 @@ impl App {
                 "dropbox.com" | "dl.dropboxusercontent.com" => "Dropbox".to_string(),
                 _ => host,
             };
-            links = links.push(
-                button(link_text(format!("{label} ↗")))
-                    .padding([4, 10])
-                    .style(crate::style::secondary)
-                    .on_press(Message::OpenUrl(ext.clone())),
-            );
+            links.push(text_link(format!("{label} ↗"), Some(Message::OpenUrl(ext.clone()))));
         }
-        col = col.push(links.wrap().vertical_spacing(6));
-        Some(col.into())
+        Some(links)
     }
 }
 
