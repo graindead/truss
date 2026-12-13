@@ -150,7 +150,6 @@ pub struct AdvancedForm {
     texts: [TextRow; 6],
     ranges: [(String, String); 4],
     modified_after: String,
-    hash: String,
     flags: [Option<bool>; 11],
     /// Fretwork tier range and the instrument it applies to.
     fw_min: String,
@@ -175,7 +174,6 @@ pub enum Msg {
     Min(usize, String),
     Max(usize, String),
     Modified(String),
-    Hash(String),
     CycleFlag(usize),
     FwMin(String),
     FwMax(String),
@@ -203,7 +201,6 @@ impl AdvancedForm {
             Msg::Min(i, v) => self.ranges[i].0 = v,
             Msg::Max(i, v) => self.ranges[i].1 = v,
             Msg::Modified(v) => self.modified_after = v,
-            Msg::Hash(v) => self.hash = v,
             Msg::FwMin(v) => self.fw_min = v,
             Msg::FwMax(v) => self.fw_max = v,
             Msg::FwInstrument(i) => self.fw_instrument = i.0,
@@ -249,7 +246,6 @@ impl AdvancedForm {
         self.texts.iter().filter(|t| !t.value.trim().is_empty()).count()
             + self.ranges.iter().map(|(a, b)| (!a.trim().is_empty()) as usize + (!b.trim().is_empty()) as usize).sum::<usize>()
             + (!self.modified_after.trim().is_empty()) as usize
-            + (!self.hash.trim().is_empty()) as usize
             + self.flags.iter().filter(|f| f.is_some()).count()
             + [&self.fw_min, &self.fw_max].iter().filter(|s| !s.trim().is_empty()).count()
             + if self.fw_drums() {
@@ -337,16 +333,6 @@ impl AdvancedForm {
             return Err("Modified after: use the format YYYY-MM-DD".into());
         }
 
-        let hash = self
-            .hash
-            .split(',')
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| !h.is_empty())
-            .collect::<Vec<_>>();
-        if let Some(bad) = hash.iter().find(|h| h.len() != 32 || !h.bytes().all(|b| b.is_ascii_hexdigit())) {
-            return Err(format!("Hash: \"{bad}\" is not an MD5 hash (32 hex characters)"));
-        }
-
         let (min_length, max_length) = r(0)?;
         let (min_intensity, max_intensity) = r(1)?;
         let (min_average_nps, max_average_nps) = r(2)?;
@@ -369,7 +355,8 @@ impl AdvancedForm {
             min_max_nps,
             max_max_nps,
             modified_after,
-            hash: hash.join(","),
+            // (A chart by its hash: paste its Encore link or hash into the search box.)
+            hash: String::new(),
             has_solo_sections: f[0],
             has_forced_notes: f[1],
             has_open_notes: f[2],
@@ -408,7 +395,7 @@ impl AdvancedForm {
             )
         });
 
-        // Chart: number ranges, date and hash
+        // Chart: number ranges and date
         let ranges = self.ranges.iter().enumerate().fold(column![heading("Chart")].spacing(5), |col, (i, (min, max))| {
             col.push(
                 // The boxes shrink to fit a narrow window, up to 80 wide.
@@ -422,20 +409,14 @@ impl AdvancedForm {
                 .align_y(Alignment::Center),
             )
         });
-        let ranges = ranges
-            .push(
-                row![
-                    label("Modified after", 100.0),
-                    input("YYYY-MM-DD", &self.modified_after).on_input(Msg::Modified).width(Length::Fill)
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .push(
-                row![label("Hash (MD5)", 100.0), input("a, b, …", &self.hash).on_input(Msg::Hash).width(Length::Fill)]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-            );
+        let ranges = ranges.push(
+            row![
+                label("Modified after", 100.0),
+                input("YYYY-MM-DD", &self.modified_after).on_input(Msg::Modified).width(Length::Fill)
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
 
         // Fretwork: rated by Truss, not Encore
         // Each label explains itself on hover (dotted underline style via a "ⓘ").

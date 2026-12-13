@@ -1893,9 +1893,11 @@ impl App {
             common.drums_reviewed = self.drums_reviewed.key.is_some();
         }
         let done = move |result| Message::SearchDone { generation, append, result };
-        let encore = match &self.active_advanced {
-            Some(filters) => Task::perform(api::advanced_search(filters.clone(), common), done),
-            None => Task::perform(api::search(self.query.clone(), common), done),
+        let encore = match (&self.active_advanced, api::chart_hash(&self.query)) {
+            (Some(filters), _) => Task::perform(api::advanced_search(filters.clone(), common), done),
+            // A pasted Encore link or hash: that exact chart.
+            (None, Some(hash)) => Task::perform(api::advanced_search(Arc::new(api::AdvancedFilters { hash, ..Default::default() }), common), done),
+            (None, None) => Task::perform(api::search(self.query.clone(), common), done),
         };
         #[cfg(feature = "rhythmverse")]
         return Task::batch([encore, rv_task]);

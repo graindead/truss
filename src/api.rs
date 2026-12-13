@@ -556,6 +556,18 @@ fn issue_text(kind: &str, n: usize, desc: String) -> String {
     }
 }
 
+/// The chart a search is asking for by its MD5: a bare hash, or an Encore link to one
+/// (`https://www.enchor.us/chart/<md5>`, as Copy link gives). Lowercase.
+pub fn chart_hash(query: &str) -> Option<String> {
+    let q = query.trim();
+    let h = match q.find("/chart/") {
+        Some(i) if q.contains("enchor.us") => q[i + "/chart/".len()..].split(['/', '?', '#']).next().unwrap_or(""),
+        Some(_) => return None,
+        None => q,
+    };
+    (h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| h.to_ascii_lowercase())
+}
+
 /// Strips Clone Hero rich-text tags like `<color=#FF0000>` or `<b>` for display.
 pub fn strip_tags(s: &str) -> String {
     if !s.contains('<') {
@@ -656,6 +668,18 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn chart_hash_takes_links_and_bare_hashes() {
+        let h = "0123456789abcdef0123456789ABCDEF";
+        let want = Some(h.to_ascii_lowercase());
+        assert_eq!(chart_hash(h), want);
+        assert_eq!(chart_hash(&format!("  https://www.enchor.us/chart/{h}  ")), want);
+        assert_eq!(chart_hash(&format!("enchor.us/chart/{h}?x=1")), want);
+        assert_eq!(chart_hash("dragonforce"), None);
+        assert_eq!(chart_hash(&h[..31]), None);
+        assert_eq!(chart_hash(&format!("https://example.com/chart/{h}")), None);
+    }
+
     #[test]
     fn advanced_body_matches_api() {
         let mut f = AdvancedFilters::default();

@@ -57,19 +57,24 @@ fn date(c: &Chart) -> String {
     c.modified_time.as_deref().map(|t| t.get(..10).unwrap_or(t).replace('-', "/")).unwrap_or_default()
 }
 
-/// A quiet text link for the chart details' less-used actions (More like this, Copy link…).
+/// A quiet text link (brightens on hover, like the tabs) for the chart details' less-used actions (More like this, Copy link…).
 pub fn text_link<'a>(label: impl Into<String>, msg: Option<Message>) -> Element<'a, Message> {
-    button(text(label.into()).size(12).wrapping(text::Wrapping::None)).padding([2, 0]).style(crate::style::subtle).on_press_maybe(msg).into()
+    // A fixed line height: "↗" comes from a fallback font whose taller line would sit its
+    // link lower than the rest.
+    button(text(label.into()).size(12).line_height(text::LineHeight::Absolute(16.0.into())).wrapping(text::Wrapping::None)).padding([2, 0]).style(crate::style::nav_button(false)).on_press_maybe(msg).into()
 }
 
 /// Text links in a row with a dot between them, wrapping in a narrow pane.
 pub fn link_row<'a>(links: Vec<Element<'a, Message>>) -> Element<'a, Message> {
-    let mut r = row![].spacing(6).align_y(Alignment::Center);
+    // Every link and dot in a box of one height, centred, so they share a line whatever
+    // each one measures (a tooltip-wrapped link, a bare dot).
+    let cell = |e: Element<'a, Message>| container(e).height(20).align_y(Alignment::Center);
+    let mut r = row![].spacing(6);
     for (n, l) in links.into_iter().enumerate() {
         if n > 0 {
-            r = r.push(text("·").size(12).style(|t: &Theme| text::Style { color: Some(crate::style::muted(t)) }));
+            r = r.push(cell(text("·").size(12).line_height(text::LineHeight::Absolute(16.0.into())).style(|t: &Theme| text::Style { color: Some(crate::style::muted(t)) }).into()));
         }
-        r = r.push(l);
+        r = r.push(cell(l));
     }
     r.wrap().vertical_spacing(2).into()
 }
@@ -221,7 +226,6 @@ impl App {
             );
         }
         links.push(text_link("Copy link", Some(Message::CopyText(format!("https://enchor.us/chart/{}", c.md5)))));
-        links.push(text_link("Copy hash", Some(Message::CopyText(c.md5.clone()))));
         col.push(link_row(links)).into()
     }
 }
