@@ -567,6 +567,8 @@ struct App {
 #[derive(Debug, Clone)]
 enum Message {
     QueryChanged(String),
+    /// The × in the search box: empty it and keep typing there.
+    ClearSearch,
     Debounced(u64),
     /// An Advanced search filter changed a moment ago (this generation): search again.
     AdvancedDebounced(u64),
@@ -2239,6 +2241,10 @@ impl App {
                 let g = self.generation;
                 Task::perform(tokio::time::sleep(Duration::from_millis(220)), move |_| Message::Debounced(g))
             }
+            Message::ClearSearch => {
+                let cleared = self.update(Message::QueryChanged(String::new()));
+                Task::batch([cleared, iced::widget::operation::focus(SEARCH_ID)])
+            }
             Message::Debounced(g) if g == self.generation => self.search(false),
             Message::Debounced(_) => Task::none(),
             Message::SubmitSearch => {
@@ -3735,9 +3741,18 @@ impl App {
             .id(SEARCH_ID)
             .on_input(Message::QueryChanged)
             .on_submit(Message::SubmitSearch)
-            .padding([7, 12])
+            // Room on the right for the ×.
+            .padding(iced::Padding { top: 7.0, bottom: 7.0, left: 12.0, right: 34.0 })
             .size(14)
             .style(style::search_input);
+        // An × over the box's right end while there's something to clear.
+        let clear = (!self.query.is_empty()).then(|| {
+            container(button(text("×").size(18).line_height(1.0)).padding([0, 6]).style(style::subtle).on_press(Message::ClearSearch))
+                .padding([0, 6])
+                .align_right(Length::Fill)
+                .center_y(Length::Fill)
+        });
+        let search = iced::widget::stack![search].push(clear.map(Element::from));
 
         fn pick<'a>(p: iced::widget::PickList<'a, Opt, &'a [Opt], &'a Opt, Message>) -> iced::widget::PickList<'a, Opt, &'a [Opt], &'a Opt, Message> {
             p.padding([6, 10]).text_size(13).style(style::quiet_pick_list)
