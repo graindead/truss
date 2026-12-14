@@ -3,6 +3,22 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.52
+
+- **Watched tab:** keep an eye on your place on the leaderboards you pick. Watched scores are
+  checked in the background when Truss opens (or on Refresh) and grouped into holding #1, in the
+  top 9 (all the game's leaderboard shows) and below it. Losing #1, leaving the top 9, getting
+  back and smaller moves are marked until you've seen them.
+- **Add scores:** your last 25 runs (or search all of them) with your place where it's known.
+  **Find missing places** looks up the ones on screen, and **Find #1s** watches every chart
+  you're #1 on, looking up the rest if you like (it takes a while, so it warns first; what's
+  found is saved as it goes and shared with Stats' First places).
+- **Score details:** click any score for its album art, details and leaderboard beside the list,
+  with your row highlighted. The art comes from your own copy of the chart when its notes match
+  the leaderboard, otherwise from Encore.
+- **Sped-up runs** are looked up on their own speed's leaderboard, in First places too, so a #1
+  at 150% counts.
+
 ## v0.1.51
 
 - **Tidier chart details:** the details beside a search result and under an open Library chart
