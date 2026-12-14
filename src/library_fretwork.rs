@@ -102,6 +102,16 @@ fn rated(c: &LocalChart) -> Option<Vec<TrackRating>> {
     )
 }
 
+/// The charts (by chart file hash, unpadded) with a rated track whose leaderboard hash is
+/// `hash` (unpadded), as last kept.
+pub fn charts_with_track(hash: &str) -> HashSet<String> {
+    load()
+        .into_iter()
+        .filter(|(_, tracks)| tracks.iter().flatten().any(|t| t.hash == hash))
+        .map(|(chart, _)| chart.trim_end_matches('=').to_string())
+        .collect()
+}
+
 /// Every rated track of the library as last kept, by its leaderboard hash (for player stats).
 pub fn local_ratings() -> HashMap<String, TrackRating> {
     load().into_values().flatten().flatten().map(|t| (t.hash.clone(), t)).collect()

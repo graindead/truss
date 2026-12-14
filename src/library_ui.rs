@@ -224,9 +224,19 @@ pub struct Ctx<'a> {
 
 
 
+/// A search that's a hash (one word of 40 to 46 URL-safe base64 characters, as leaderboard
+/// track hashes and chart hashes are), unpadded; None for anything else.
+fn hash_query(q: &str) -> Option<String> {
+    let h = q.trim_end_matches('=');
+    ((40..=46).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then(|| h.to_string())
+}
+
 #[derive(Default)]
 pub struct Page {
     query: String,
+    /// A hash searched for, and the charts (by chart file hash) it matches: kept, so the rated
+    /// tracks are only read again when the search changes.
+    hash_hits: Option<(String, std::collections::HashSet<String>)>,
     filter: Option<Filter>,
     kind: Option<ChartType>,
     sort: Option<SortBy>,
@@ -367,14 +377,34 @@ impl Page {
         self.list.set_id("library-list");
         let q = self.query.trim().to_lowercase();
         let words: Vec<&str> = q.split_whitespace().collect();
+        // A pasted hash: a leaderboard track hash (Expert tracks Fretwork rates) or the chart's
+        // own (Encore's chartHash). Not offered anywhere; it just works.
+        let hash = hash_query(self.query.trim());
+        if let Some(h) = &hash
+            && self.hash_hits.as_ref().is_none_or(|(had, _)| had != h)
+        {
+            self.hash_hits = Some((h.clone(), crate::library_fretwork::charts_with_track(h)));
+        }
+        let hits = hash.as_ref().and_then(|_| self.hash_hits.as_ref()).map(|(h, set)| (h, set));
         let mut shown: Vec<usize> = (0..cx.catalog.len())
             .filter(|&i| {
                 let c = &cx.catalog[i];
-                self.kind.is_none_or(|k| c.chart_type == k)
-                    && self.passes(i, cx)
-                    && words.iter().all(|w| self.hay.get(i).is_some_and(|h| h.contains(w)))
+                let found = match hits {
+                    Some((h, set)) => c.chart_hash.as_deref().map(|ch| ch.trim_end_matches('=')).is_some_and(|ch| ch == h || set.contains(ch)),
+                    None => words.iter().all(|w| self.hay.get(i).is_some_and(|h| h.contains(w))),
+                };
+                self.kind.is_none_or(|k| c.chart_type == k) && self.passes(i, cx) && found
             })
             .collect();
+        // Nothing has that hash: maybe it was just a long word after all.
+        if hits.is_some() && shown.is_empty() {
+            shown = (0..cx.catalog.len())
+                .filter(|&i| {
+                    let c = &cx.catalog[i];
+                    self.kind.is_none_or(|k| c.chart_type == k) && self.passes(i, cx) && words.iter().all(|w| self.hay.get(i).is_some_and(|h| h.contains(w)))
+                })
+                .collect();
+        }
         let cat = cx.catalog;
         match self.sort {
             // Newest first; the catalog is already artist-sorted, so ties stay in that order.
@@ -937,6 +967,14 @@ fn score_cell<'a>(best: Option<&crate::scores::Best>, misses: bool, width: f32) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hash_searches_are_told_apart() {
+        assert_eq!(super::hash_query("dklyRIL10pbiHvyQZ7Mi9PJyZ4WknHwNT6q_7oIZuDU").as_deref(), Some("dklyRIL10pbiHvyQZ7Mi9PJyZ4WknHwNT6q_7oIZuDU"));
+        assert_eq!(super::hash_query("w_3Ip9ukEXiKKCngdHvyZgqnddYeA5plXzikWTtu3Kw=").as_deref(), Some("w_3Ip9ukEXiKKCngdHvyZgqnddYeA5plXzikWTtu3Kw"));
+        assert_eq!(super::hash_query("dragonforce"), None);
+        assert_eq!(super::hash_query("through the fire and flames"), None);
+    }
+
     use super::*;
 
     #[test]
