@@ -1,5 +1,5 @@
 //! First places: on which charts a player is #1. Clone Hero's server can't list them, so each
-//! chart the player has a score on is looked up on its own leaderboard (normal speed, the
+//! chart the player has a score on is looked up on its own leaderboard (the speed of their run, the
 //! controller the score was set on, sorted by score: the board the game shows), one request at
 //! a time through the same gentle fetcher as everything else. Only when asked (a button), and
 //! the answers are kept so the list shows straight away next time. An update after that only
@@ -17,13 +17,42 @@ use std::collections::HashMap;
 /// Look-ups between saves of what's been found so far.
 const SAVE_EVERY: usize = 50;
 
+/// A look-up is running (from Stats or from Watched): both write the same file, so only one
+/// at a time.
+static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Holds `RUNNING` while a look-up runs, and lets go however it ends (stopped included).
+struct Running;
+
+impl Running {
+    fn claim() -> Option<Running> {
+        RUNNING.compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).ok().map(|_| Running)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// How an update of player `id`'s first places would go: charts to look up, and the first
+/// places already known. None until the player's scores are kept.
+pub async fn plan(id: u64) -> Option<(usize, usize)> {
+    let f = fetch::fetcher().ok()?;
+    let player = f.cached(id).await?;
+    let before = f.cached_places(id).await;
+    let todo = to_check(&player.scores, before.as_ref()).len();
+    Some((todo, before.map_or(0, |b| b.firsts())))
+}
+
 /// What a look through a player's charts found.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Places {
     /// When it was done (RFC 3339).
     pub checked_at: String,
     /// The player's place on each chart's board, by `key`; 0 for a chart checked with no score
-    /// of theirs at normal speed.
+    /// of theirs there.
     pub places: HashMap<String, u32>,
     /// How many charts were looked up.
     pub checked: u32,
@@ -36,8 +65,13 @@ impl Places {
 }
 
 /// A chart's board, as `Places::places` keys it.
+/// Each speed has a board of its own, so a sped-up run's key says its speed (a normal-speed
+/// run's has none, as before speeds were told apart).
 pub fn key(s: &Score) -> String {
-    format!("{}|{}|{}", s.track_hash, s.instrument, s.difficulty)
+    match super::watch::speed(s) {
+        100 => format!("{}|{}|{}", s.track_hash, s.instrument, s.difficulty),
+        sp => format!("{}|{}|{}@{sp}", s.track_hash, s.instrument, s.difficulty),
+    }
 }
 
 /// Found places, ready to show: the rows for the first places, best first.
@@ -86,6 +120,7 @@ fn to_check<'a>(scores: &'a [Score], before: Option<&Places>) -> Vec<&'a Score> 
 pub fn find(id: u64, all: bool) -> impl futures::Stream<Item = Event> {
     iced::stream::channel(16, async move |mut tx: Sender<Event>| {
         let r = async {
+            let _running = Running::claim().ok_or("First places are already being looked up (on Stats or Watched).")?;
             let f = fetch::fetcher()?;
             let player = f.cached(id).await.ok_or("Load the player first.")?;
             let before = if all { None } else { f.cached_places(id).await };

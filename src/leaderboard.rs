@@ -24,6 +24,8 @@ pub struct Track {
     pub difficulty: String,
     /// Hashes to try in order (base64url, no padding): the one Truss worked out, then Encore's.
     pub hashes: Vec<String>,
+    /// Song speed, percent: each speed has a board of its own (100 for the details' section).
+    pub speed: u32,
 }
 
 /// Where a chart's hashes stand.
@@ -175,7 +177,7 @@ pub fn tracks(c: &Chart, computed: Option<&Computed>) -> Vec<Track> {
             i => vec![i],
         };
         for k in keys {
-            out.push(Track { instrument: k.to_string(), difficulty: diff.clone(), hashes: hashes.clone() });
+            out.push(Track { instrument: k.to_string(), difficulty: diff.clone(), hashes: hashes.clone(), speed: 100 });
         }
     }
     let inst_order = |k: &str| match k {
@@ -202,14 +204,14 @@ pub async fn top(track: Track) -> Result<Board, String> {
 }
 
 async fn top_for(hash: &str, track: &Track) -> Result<Board, String> {
-    let q = open_chl_api::ScoresQuery::track(hash, &track.instrument, &track.difficulty).speed(100).top(TOP).sort("score");
+    let q = open_chl_api::ScoresQuery::track(hash, &track.instrument, &track.difficulty).speed(track.speed).top(TOP).sort("score");
     let r = ch_api().scores(&q).await?;
     let page = r
         .top
         .score_data
         .first()
         .filter(|s| !s.song_hash.is_empty())
-        .map(|s| open_chl_api::site::song_page(&s.song_hash, &track.instrument, &track.difficulty, 100, "score"));
+        .map(|s| open_chl_api::site::song_page(&s.song_hash, &track.instrument, &track.difficulty, track.speed, "score"));
     let mut scores = r.top.score_data;
     scores.truncate(TOP as usize);
     Ok(Board { scores, players: r.summary.total_player_count, page })
@@ -243,6 +245,7 @@ mod tests {
             instrument: "guitar".into(),
             difficulty: "expert".into(),
             hashes: vec!["-Nku724NgARbyAgbfSHvqhPBeskhr5rF-m_FTuv9B5s".into()],
+            speed: 100,
         })
         .await
         .unwrap();
@@ -308,7 +311,7 @@ mod tests {
         let cp = found.expect("couldn't read the .sng");
         let (_, _, h) = cp.tracks.iter().find(|(i, d, _)| i == "guitar" && d == "expert").unwrap();
         assert_eq!(h, "t7PGaIlqeeI0vrzQWVRTS77VVvRS1UDF3vBPGfBXiTM");
-        let b = top(Track { instrument: "guitar".into(), difficulty: "expert".into(), hashes: vec![h.clone()] }).await.unwrap();
+        let b = top(Track { instrument: "guitar".into(), difficulty: "expert".into(), hashes: vec![h.clone()], speed: 100 }).await.unwrap();
         assert!(!b.scores.is_empty());
     }
 }

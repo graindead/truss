@@ -306,7 +306,7 @@ pub fn selected_text(t: &Theme) -> Color {
 }
 
 /// A page's tab: text with an accent underline when active.
-pub fn tab<'a, M: Clone + 'a>(label: &'static str, active: bool, size: u32, msg: M) -> iced::Element<'a, M> {
+pub fn tab<'a, M: Clone + 'a>(label: impl iced::widget::text::IntoFragment<'a>, active: bool, size: u32, msg: M) -> iced::Element<'a, M> {
     iced::widget::column![
         button(iced::widget::text(label).size(size)).padding([6, 4]).style(nav_button(active)).on_press(msg),
         container(iced::widget::space()).height(2).width(iced::Length::Fill).style(move |t: &Theme| container::Style {

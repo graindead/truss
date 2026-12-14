@@ -372,6 +372,8 @@ enum Screen {
     Tools,
     /// Player stats (kept with the Tools page's state, shown as a tab of their own).
     Stats,
+    /// Watched scores: your place on the leaderboards you picked.
+    Watched,
     Settings,
 }
 
@@ -530,6 +532,16 @@ struct App {
     pack_dup_check: Vec<PathBuf>,
     library_page: library_ui::Page,
     tools_page: tools_ui::Page,
+    watch_page: players::watch::WatchPage,
+    /// The Encore chart matching the watched score shown (by its key), once looked for: for its
+    /// album art and details.
+    watch_chart: Option<(String, Option<Arc<Chart>>)>,
+    /// Your library's copy of the same song (by key), with its cover: for songs Encore doesn't
+    /// have (or has no cover for).
+    watch_local: Option<(String, Arc<Chart>, Option<image::Handle>)>,
+    /// Lookups for the shown score still under way (Encore, your library), so the art's square
+    /// stays reserved rather than the pane jumping when a cover arrives.
+    watch_pending: (bool, bool),
     packs_page: packs::Page,
     /// Search generation whose old results were already cleared (results are replaced by the
     /// first page to arrive from any source).
@@ -650,6 +662,11 @@ enum Message {
     ToggleRhythmVerse(bool),
     LibraryPage(library_ui::Msg),
     ToolsPage(tools_ui::Msg),
+    Watch(players::watch::Msg),
+    /// Encore's chart for a watched score (its key), if one matched.
+    WatchChart(String, Option<Arc<Chart>>),
+    /// Your library's copy of a watched song (its key): details and cover.
+    WatchLocal(String, Option<(Arc<Chart>, Option<image::Handle>)>),
     PacksPage(packs::Msg),
     LyricsScanned(HashMap<PathBuf, bool>),
     LibraryRating(library_fretwork::Event),
@@ -1066,6 +1083,10 @@ impl App {
             pack_dup_check: Vec::new(),
             library_page: library_ui::Page::with_sort(&settings.library_sort),
             tools_page: Default::default(),
+            watch_page: Default::default(),
+            watch_chart: None,
+            watch_local: None,
+            watch_pending: (false, false),
             packs_page: Default::default(),
             cleared_generation: 0,
             encore_seen: 0,
@@ -1127,7 +1148,10 @@ impl App {
         #[cfg(feature = "rhythmverse")]
         let rv_sync = app.rv_auto_sync();
         let ch_font = Task::perform(ch_font::read(), Message::ChFont);
-        let task = Task::batch([app.search(false), icon_list, app.scan_library(), update_check, ch_font]);
+        // Watched scores are checked in the background as Truss opens.
+        app.log_accounts = scores::log_accounts();
+        let watch = app.watch_page.start(app.score_account()).map(Message::Watch);
+        let task = Task::batch([app.search(false), icon_list, app.scan_library(), update_check, ch_font, watch]);
         #[cfg(feature = "rhythmverse")]
         let task = Task::batch([task, rv_sync, pin_icon_task(&app.theme), app.backdrop_task()]);
         (app, Task::batch([task, iced::widget::operation::focus(SEARCH_ID)]))
@@ -1576,6 +1600,147 @@ impl App {
             .height(h - GRAPH_H - 34.0 - 12.0);
         let right = column![self.library_graph(c, GRAPH_H), board].spacing(12).width(Length::Fill);
         Some(row![container(left).width(left_w), middle, right].spacing(24).height(h).into())
+    }
+
+    /// A watched score (or one of your runs) was clicked: load its board, and look for its chart on Encore (for the
+    /// album art and details).
+    fn open_watch_details(&mut self, k: String) -> Task<Message> {
+        let Some(s) = self.watch_page.selected().cloned() else { return Task::none() };
+        let track = leaderboard::Track { instrument: s.instrument.clone(), difficulty: s.difficulty.clone(), hashes: vec![s.track_hash.clone()], speed: players::watch::speed(&s) };
+        let board = if self.boards.contains_key(&track) {
+            Task::none()
+        } else {
+            Task::perform(leaderboard::top(track.clone()), move |r| Message::LeaderboardLoaded(track.clone(), r))
+        };
+        if self.watch_chart.as_ref().is_some_and(|(have, _)| *have == k) {
+            return board;
+        }
+        self.watch_chart = Some((k.clone(), None));
+        self.watch_pending = (true, true);
+        // Your own copy of the song too, for its cover when Encore has none. Same-named charts
+        // are only candidates: one counts once the track hash worked out from its notes is the
+        // leaderboard's (so it's this exact version, not another chart of the song).
+        let local = {
+            let name = strip_tags(&s.name);
+            let candidates: Vec<Arc<library::LocalChart>> =
+                self.catalog.iter().filter(|c| strip_tags(&c.name).eq_ignore_ascii_case(&name)).take(8).cloned().collect();
+            if candidates.is_empty() {
+                self.watch_pending.1 = false;
+                Task::none()
+            } else {
+                let (want, k) = (s.track_hash.clone(), k.clone());
+                Task::perform(
+                    async move {
+                        for c in candidates {
+                            let Ok(hashes) = leaderboard::compute(leaderboard::Source::Local(c.path.clone())).await else { continue };
+                            if hashes.tracks.iter().any(|(_, _, h)| *h == want) {
+                                return tokio::task::spawn_blocking(move || {
+                                    let (chart, art) = library::details(&c);
+                                    (Arc::new(chart), art.map(image::Handle::from_bytes))
+                                })
+                                .await
+                                .ok();
+                            }
+                        }
+                        None
+                    },
+                    move |r| Message::WatchLocal(k.clone(), r),
+                )
+            }
+        };
+        // The leaderboard's hashes aren't Encore's, so match by name and charter.
+        let (name, charter) = (strip_tags(&s.name), strip_tags(&s.charter));
+        let find = Task::perform(api::search(name.clone(), api::Common::new(1, None, None, None)), move |r| {
+            let found = r.ok().and_then(|r| {
+                r.data.into_iter().find(|c| {
+                    strip_tags(c.name.as_deref().unwrap_or("")).eq_ignore_ascii_case(&name)
+                        && strip_tags(c.charter.as_deref().unwrap_or("")).eq_ignore_ascii_case(&charter)
+                })
+            });
+            Message::WatchChart(k.clone(), found)
+        });
+        Task::batch([board, find, local])
+    }
+
+    /// The pane beside the Watched list: the clicked score's chart and its leaderboard.
+    fn watch_details_view(&self) -> Element<'_, Message> {
+        let Some(s) = self.watch_page.selected() else {
+            return center(text("Select a score to see its leaderboard").size(14)).into();
+        };
+        let muted = |t: &Theme| text::Style { color: Some(style::muted(t)) };
+        let found = self.watch_chart.as_ref().filter(|(k, _)| *k == players::watch::key(s)).and_then(|(_, c)| c.clone());
+        let local = self.watch_local.as_ref().filter(|(k, ..)| *k == players::watch::key(s));
+        // Encore's chart when one matched, else your library's copy, else what the leaderboard
+        // knows about the song.
+        let chart = found.clone().or_else(|| local.map(|(_, c, _)| c.clone())).unwrap_or_else(|| {
+            let opt = |v: &str| (!v.is_empty()).then(|| v.to_string());
+            Arc::new(Chart {
+                name: opt(&s.name),
+                artist: opt(&s.artist),
+                album: opt(&s.album),
+                genre: opt(&s.genre),
+                year: opt(&s.year),
+                charter: opt(&s.charter),
+                song_length: (s.duration > 0).then_some(s.duration as i64),
+                ..Default::default()
+            })
+        });
+        // The pane's padding and room for its scrollbar (as Browse's), so the cover doesn't
+        // shrink when the leaderboard makes the pane scroll.
+        let inner = self.sidebar_width() - 40.0 - 16.0;
+        // The square is always there (blank while looking, "No album art" if there's none), so
+        // nothing below it jumps when a cover arrives.
+        let square = |label: &'static str| -> Element<'_, Message> {
+            container(center(text(label).size(13).style(muted))).width(inner).height(inner).style(crate::style::panel).into()
+        };
+        // One source, chosen once, so the square changes at most once: your library's cover (read
+        // off the disk, and its notes match the board), else Encore's.
+        let (encore_pending, local_pending) = self.watch_pending;
+        let encore_art = || match found.as_ref().and_then(|c| c.album_art_md5.as_ref()).and_then(|m| self.art.get(m)) {
+            Some(Art::Ready { full: Some(full), .. }) => image(full.clone()).width(inner).height(inner).into(),
+            Some(Art::Ready { thumb, .. }) => image(thumb.clone()).width(inner).height(inner).into(),
+            Some(Art::Loading) => square(""),
+            _ if encore_pending => square(""),
+            _ => square("No album art"),
+        };
+        let art: Element<'_, Message> = match local.and_then(|(_, _, art)| art.clone()) {
+            Some(art) => image(art).width(inner).height(inner).into(),
+            None if local_pending => square(""),
+            None => encore_art(),
+        };
+        let title = column![
+            container(rich::view_wrapped(&s.name, 19, Font { weight: iced::font::Weight::Semibold, ..Font::DEFAULT }, None)).width(Length::Fill),
+            search_link(s.artist.clone(), 15),
+        ]
+        .spacing(2);
+        let open = found.as_ref().map(|c| {
+            button(text("Open in Browse").size(13)).padding([6, 12]).style(style::secondary).on_press(Message::SearchFor(c.md5.clone()))
+        });
+        let track = leaderboard::Track { instrument: s.instrument.clone(), difficulty: s.difficulty.clone(), hashes: vec![s.track_hash.clone()], speed: players::watch::speed(&s) };
+        let board: Element<'_, Message> = match self.boards.get(&track) {
+            None => text("Loading scores…").size(12).style(muted).into(),
+            Some(Err(e)) => text(e.clone()).size(12).style(muted).into(),
+            Some(Ok(b)) if b.scores.is_empty() => text("No scores on this board.").size(12).style(muted).into(),
+            Some(Ok(b)) => self.board_body(b, self.watch_page.account()),
+        };
+        let heading = text(format!(
+            "Leaderboard · {} {}{}",
+            leaderboard::instrument_label(&s.instrument),
+            leaderboard::difficulty_label(&s.difficulty),
+            players::watch::speed_note(&s)
+        ))
+        .size(13)
+        .font(BOLD);
+        scrollable(
+            column![art, title, chart_meta(&chart)]
+                .push(open)
+                .push(rule::horizontal(1).style(crate::style::rule))
+                .push(heading)
+                .push(board)
+                .spacing(10),
+        )
+        .spacing(6)
+        .into()
     }
 
     /// Fretwork's difficulty graph of the open library chart, with an instrument picker.
@@ -3035,11 +3200,12 @@ impl App {
             }
             Message::PickAccount(c) => {
                 self.settings.ch_account = Some(c.id);
+                let watch = self.watch_page.start(Some(c.id)).map(Message::Watch);
                 self.my_scores = scores::kept(c.id).map(Arc::new);
                 self.scores_error = None;
                 self.refresh_pages();
                 self.scores_asked = Some(std::time::Instant::now());
-                Task::batch([self.save_settings(), Task::perform(scores::fetch(c.id), move |r| Message::ScoresFetched(c.id, r.map(Arc::new)))])
+                Task::batch([self.save_settings(), watch, Task::perform(scores::fetch(c.id), move |r| Message::ScoresFetched(c.id, r.map(Arc::new)))])
             }
             // Scores for an account that's no longer the one shown (picked away from meanwhile).
             Message::ScoresFetched(id, _) if Some(id) != self.score_account() => Task::none(),
@@ -3297,6 +3463,29 @@ impl App {
                     }
                 }
             }
+            Message::Watch(m) => {
+                let select = if let players::watch::Msg::Select(k) = &m { Some(k.clone()) } else { None };
+                let task = self.watch_page.update(m).map(Message::Watch);
+                match select {
+                    Some(k) => Task::batch([task, self.open_watch_details(k)]),
+                    None => task,
+                }
+            }
+            Message::WatchLocal(k, found) => {
+                if self.watch_chart.as_ref().is_some_and(|(have, _)| *have == k) {
+                    self.watch_pending.1 = false;
+                }
+                self.watch_local = found.map(|(chart, art)| (k, chart, art));
+                Task::none()
+            }
+            Message::WatchChart(k, chart) => {
+                if self.watch_chart.as_ref().is_some_and(|(have, _)| *have == k) {
+                    self.watch_pending.0 = false;
+                }
+                let art = chart.as_ref().and_then(|c| c.album_art_md5.clone());
+                self.watch_chart = Some((k, chart));
+                self.ensure_full_art(art.as_ref())
+            }
             Message::ToolsPage(m) => {
                 let mut page = std::mem::take(&mut self.tools_page);
                 let (task, out) = page.update(m, &self.tools_ctx());
@@ -3419,8 +3608,15 @@ impl App {
                 if changed && self.screen == Screen::Tools {
                     self.tools_page.hidden();
                 }
-                self.screen = s;
                 let mut tasks = Vec::new();
+                // Leaving Watched: the changes shown there count as seen.
+                if changed && self.screen == Screen::Watched {
+                    tasks.push(self.watch_page.left().map(Message::Watch));
+                }
+                if changed && s == Screen::Watched {
+                    tasks.push(self.watch_page.start(self.score_account()).map(Message::Watch));
+                }
+                self.screen = s;
                 // A preview belongs to the tab it was started on: changing tabs stops it.
                 if changed && self.preview.is_some() {
                     tasks.push(self.close_preview());
@@ -3643,6 +3839,10 @@ impl App {
             Screen::Library => self.library_page.view(&self.library_ctx(), self.library_details_view().map(|d| (self.library_details_height(), d))),
             Screen::Tools => self.tools_page.view(&self.tools_ctx()).map(Message::ToolsPage),
             Screen::Stats => self.tools_page.stats_view(&self.tools_ctx()).map(Message::ToolsPage),
+            Screen::Watched => {
+                let pane = container(self.watch_details_view()).width(self.sidebar_width()).height(Length::Fill).padding([18, 20]);
+                row![container(self.watch_page.view().map(Message::Watch)).width(Length::Fill), style::divider(true), pane].height(Length::Fill).into()
+            }
             Screen::Packs => {
                 let status = self.pack_states();
                 let downloads: Vec<packs::DlRow> = self
@@ -3702,6 +3902,7 @@ impl App {
             tab("Library", Screen::Library),
             tab("Tools", Screen::Tools),
             tab("Stats", Screen::Stats),
+            tab("Watched", Screen::Watched),
             tab("Settings", Screen::Settings),
         ]
         .height(Length::Fill)

@@ -37,6 +37,13 @@ pub struct Player {
     pub truncated: bool,
 }
 
+/// A player's row on one chart's board and the board's #1 (see `Fetcher::standing`).
+#[derive(Debug, Clone, Default)]
+pub struct Standing {
+    pub mine: Option<Score>,
+    pub leader: Option<Score>,
+}
+
 /// The one fetcher (so there's only ever one request at a time).
 static FETCHER: LazyLock<Result<Fetcher, String>> =
     LazyLock::new(|| Fetcher::new(crate::settings::cache_dir().ok_or("There's no folder to keep scores in.")?.join("players")));
@@ -173,20 +180,43 @@ impl Fetcher {
         self.cache.join(format!("{id}.json"))
     }
 
-    /// The player's place on one chart's leaderboard at normal speed, for the controller their
+    /// The player's place on one chart's leaderboard at the speed of their run, for the controller their
     /// score was set on (the board the game shows), sorted by score; None if they have no score
     /// there.
     pub async fn placement(&self, id: u64, s: &Score) -> Result<Option<u32>, String> {
+        Ok(self.standing(id, s).await?.mine.and_then(|r| r.placement))
+    }
+
+    /// The same look-up, with the player's row (their place and current best there) and the
+    /// board's #1.
+    pub async fn standing(&self, id: u64, s: &Score) -> Result<Standing, String> {
         let controller = if s.controller_type.is_empty() { open_chl_api::default_controller(&s.instrument).to_string() } else { s.controller_type.clone() };
         let q = open_chl_api::ScoresQuery::track(s.track_hash.clone(), s.instrument.clone(), s.difficulty.clone())
-            .speed(100)
+            .speed(super::watch::speed(s))
             .top(1)
             .sort("score")
             .controller(controller)
             .near(id, 0, 0);
         let board: open_chl_api::Scores = self.get("/scores", &q.pairs()).await?;
-        let mine = |sec: &open_chl_api::Section| sec.score_data.iter().find(|r| r.account_id == id).and_then(|r| r.placement);
-        Ok(mine(&board.top).or_else(|| board.near.as_ref().and_then(mine)))
+        let mine = |sec: &open_chl_api::Section| sec.score_data.iter().find(|r| r.account_id == id).cloned();
+        let leader = board.top.score_data.first().cloned();
+        Ok(Standing { mine: mine(&board.top).or_else(|| board.near.as_ref().and_then(mine)), leader })
+    }
+
+    fn watched_file(&self, id: u64) -> PathBuf {
+        self.cache.join(format!("{id}.watched.json"))
+    }
+
+    /// The scores player `id` watches, as last checked.
+    pub async fn cached_watched(&self, id: u64) -> Option<super::watch::Watched> {
+        serde_json::from_slice(&tokio::fs::read(self.watched_file(id)).await.ok()?).ok()
+    }
+
+    pub async fn save_watched(&self, id: u64, w: &super::watch::Watched) -> std::io::Result<()> {
+        tokio::fs::create_dir_all(&self.cache).await?;
+        let tmp = self.cache.join(format!("{id}.watched.tmp"));
+        tokio::fs::write(&tmp, serde_json::to_vec(w)?).await?;
+        tokio::fs::rename(&tmp, self.watched_file(id)).await
     }
 
     fn places_file(&self, id: u64) -> PathBuf {
