@@ -692,20 +692,6 @@ impl WatchPage {
         ]
         .spacing(12)
         .align_y(Alignment::Center);
-        // One line; the rest of the story is in its tooltip.
-        let intro = iced::widget::tooltip(
-            text("Your place on the charts you pick, checked when Truss opens.").size(12).style(muted),
-            container(
-                text(format!(
-                    "Checked in the background when Truss opens (or on Refresh). Changes since you last looked are marked: losing #1, and leaving the top {SHOWN_IN_GAME} (all the game's leaderboard shows)."
-                ))
-                .size(12),
-            )
-            .max_width(360)
-            .padding([4, 8])
-            .style(style::panel_solid),
-            iced::widget::tooltip::Position::Bottom,
-        );
         let tabs = row![
             style::tab(format!("Watching · {}", self.watched.watches.len()), self.tab == Tab::Watching, 13, Msg::Tab(Tab::Watching)),
             style::tab("Add scores".to_string(), self.tab == Tab::Add, 13, Msg::Tab(Tab::Add)),
@@ -715,7 +701,7 @@ impl WatchPage {
             Tab::Watching => self.watching(),
             Tab::Add => self.picker(),
         };
-        let page = column![head, intro, tabs, body].spacing(12).padding(iced::Padding { right: 14.0, ..Default::default() });
+        let page = column![head, tabs, body].spacing(12).padding(iced::Padding { right: 14.0, ..Default::default() });
         // Full width, so the line beside the details pane runs right along the entries.
         let page: Element<'_, Msg> = container(scrollable(page).spacing(6)).padding([20, 24]).width(Length::Fill).height(Length::Fill).into();
         match &self.asking {
