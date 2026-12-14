@@ -386,7 +386,7 @@ fn first_places<'a>(s: &'a Value, places: &'a super::Places) -> (String, El<'a>)
     // The server allows about 50 requests a minute (its rate-limit headers), and Truss keeps to it.
     let minutes = (charts / 50.0).ceil().max(1.0);
     let ask = format!(
-        "Charts this player is #1 on, at normal speed on the leaderboard the game shows. Clone Hero can't list them, so Truss checks each of the {} charts, one at a time, as fast as Clone Hero's servers allow (about 50 a minute): about {} minutes. You can keep using Truss meanwhile.",
+        "Charts this player is #1 on, on the leaderboard the game shows (at the speed of their best run on each). Clone Hero can't list them, so Truss checks each of the {} charts, one at a time, as fast as Clone Hero's servers allow (about 50 a minute): about {} minutes. You can keep using Truss meanwhile.",
         count(Some(charts)),
         count(Some(minutes)),
     );

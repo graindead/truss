@@ -489,7 +489,7 @@ impl ColorTool {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let tabs = row(SECTION_LABELS.iter().enumerate().map(|(i, l)| crate::style::tab(l, self.section == i, 13, Msg::Section(i)))).spacing(6);
+        let tabs = row(SECTION_LABELS.iter().enumerate().map(|(i, l)| crate::style::tab(*l, self.section == i, 13, Msg::Section(i)))).spacing(6);
 
         let cell = |key: String| -> Element<'a, Msg> {
             let c = o.profile.color(sec, &key).or_else(|| defaults.color(sec, &key)).unwrap_or(Color::TRANSPARENT);

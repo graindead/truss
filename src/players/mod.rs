@@ -9,6 +9,7 @@ mod skill;
 mod stats;
 mod versus;
 mod view;
+pub mod watch;
 
 #[cfg(test)]
 pub(crate) use fetch::Player;
@@ -212,7 +213,11 @@ impl PlayersTool {
     pub fn opened(&mut self, me: Option<u64>) -> Task<Msg> {
         match me {
             Some(id) if self.main.is_none() => self.start(Side::Main, id, false),
-            _ => Task::none(),
+            // First places may have been found meanwhile (on the Watched tab): read them again.
+            _ => match self.main.as_ref().filter(|m| m.ready().is_some()).map(|m| m.id) {
+                Some(id) => Task::perform(places::kept(id), move |p| Msg::PlacesKept(id, p)),
+                None => Task::none(),
+            },
         }
     }
 

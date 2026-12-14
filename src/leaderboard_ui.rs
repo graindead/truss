@@ -225,6 +225,11 @@ impl App {
             return col.push(text("No scores yet for this chart version.").size(12).style(muted)).into();
         }
 
+        col.push(self.board_body(board, None)).into()
+    }
+
+    /// A board's scores (in a scrolling panel) and its footer. `me`'s row is highlighted.
+    pub fn board_body(&self, board: &leaderboard::Board, me: Option<u64>) -> Element<'_, Message> {
         let mut list = column![].spacing(2);
         for s in &board.scores {
             let badge: Element<_> = if s.is_pfc || s.is_fc {
@@ -250,7 +255,8 @@ impl App {
                 who = who.push(text(s.modifiers.join(", ")).size(10).style(muted).wrapping(text::Wrapping::None));
             }
             let acc = s.accuracy.as_deref().map(|a| format!("{}%", a.trim_end_matches(".0"))).unwrap_or_default();
-            list = list.push(
+            let mine = me.is_some_and(|id| id == s.account_id);
+            list = list.push(container(
                 row![
                     text(s.placement.map(|p| format!("{p}.")).unwrap_or_default()).size(12).width(24).style(muted),
                     container(who).width(Length::Fill).clip(true),
@@ -261,14 +267,15 @@ impl App {
                 .spacing(4)
                 .align_y(Alignment::Center)
                 .padding(iced::Padding { top: 3.0, bottom: 3.0, left: 4.0, right: 10.0 }),
-            );
+            )
+            // Your own row, tinted.
+            .style(move |t: &Theme| container::Style {
+                background: mine.then(|| style::accent(t).scale_alpha(0.14).into()),
+                border: Border::default().rounded(4),
+                ..Default::default()
+            }));
         }
-        col = col.push(
-            container(scrollable(list).spacing(4).height(Length::Shrink))
-                .max_height(300)
-                .padding(4)
-                .style(style::panel),
-        );
+        let list_panel = container(scrollable(list).spacing(4).height(Length::Shrink)).max_height(300).padding(4).style(style::panel);
 
         // The player count covers every speed and modifier, the list only normal runs.
         let players = format!(
@@ -283,7 +290,7 @@ impl App {
                 button(text("View on website ↗").size(11)).padding([2, 6]).style(style::subtle).on_press(Message::OpenUrl(page.clone())),
             );
         }
-        col.push(footer).into()
+        column![list_panel, footer].spacing(8).into()
     }
 }
 
