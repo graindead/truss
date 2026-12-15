@@ -110,6 +110,12 @@ enum DrainEvent {
 }
 
 impl PathImage {
+    /// Sets how solid activations are drawn (0-100 %); whether that changed anything.
+    pub fn set_activation_opacity(&mut self, percent: u32) -> bool {
+        let v = percent.min(100) as f32 / 100.0;
+        std::mem::replace(&mut self.activation_opacity, v) != v
+    }
+
     pub fn new(song: &Song, track: &NoteTrack, difficulty: &str, lefty: bool) -> Self {
         let tm = &song.tempo_map;
         let mut img = PathImage { rows: drawn_rows(track, tm), activation_opacity: 0.33, lefty, ..Default::default() };

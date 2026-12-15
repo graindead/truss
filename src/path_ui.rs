@@ -3,6 +3,7 @@
 
 use crate::chopt::{self, Difficulty, Instrument, Options, Output, Song};
 use crate::library::LocalChart;
+use crate::settings::Settings;
 use iced::widget::{button, column, container, image, pick_list, row, rule, scrollable, slider, text, text_input, toggler};
 use iced::{Alignment, Element, Length, Task};
 use std::path::PathBuf;
@@ -12,10 +13,171 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Rows of measures per image strip (each strip is one texture).
 const ROWS_PER_STRIP: u32 = 20;
 
+/// What path image files are called until the player changes it.
+pub const DEFAULT_NAME: &str = "{artist} - {name} path";
+
+/// What can go in a path image's name: the tag, and its button. Settings spell themselves out
+/// ("50% squeeze"); `settings` is every one that isn't at its usual value.
+const TAGS: [(&str, &str); 14] = [
+    ("artist", "Artist"),
+    ("name", "Song"),
+    ("charter", "Charter"),
+    ("instrument", "Instrument"),
+    ("difficulty", "Difficulty"),
+    ("score", "Score"),
+    ("settings", "Changed settings"),
+    ("precision", "Precision"),
+    ("squeeze", "Squeeze"),
+    ("earlywhammy", "Early whammy"),
+    ("lazywhammy", "Lazy whammy"),
+    ("whammydelay", "Whammy delay"),
+    ("speed", "Speed"),
+    ("lefty", "Lefty"),
+];
+
+/// A choice to keep in settings.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Keep {
+    Opacity(u32),
+    Folder(Option<PathBuf>),
+    Name(String),
+}
+
+/// The chart a path image is named after.
+struct Named<'a> {
+    artist: &'a str,
+    /// With the speed on the end when it isn't 100% ("Song (120%)"), as CHOpt titles it.
+    name: &'a str,
+    charter: &'a str,
+    /// None before a path's been found.
+    score: Option<i32>,
+}
+
+/// Clears up what an empty (or removed) tag leaves behind: "()", a doubled space, dash or comma,
+/// one at an end or just inside a bracket.
+fn tidy(mut s: String) -> String {
+    const LEFT: [(&str, &str); 10] =
+        [("()", ""), ("[]", ""), ("  ", " "), (" - - ", " - "), (", , ", ", "), ("[, ", "["), (", ]", "]"), ("(, ", "("), (", )", ")"), (" ,", ",")];
+    loop {
+        let mut t = LEFT.iter().fold(s.clone(), |t, (from, to)| t.replace(from, to));
+        t = t.trim().trim_start_matches("- ").trim_start_matches(", ").trim_end_matches(" -").trim_end_matches(',').to_string();
+        if t == s {
+            return s;
+        }
+        s = t;
+    }
+}
+
+/// A name template with a tag added at the end, or taken out if it's there.
+fn toggle_tag(template: &str, tag: &str) -> String {
+    let tag = format!("{{{tag}}}");
+    if template.contains(&tag) {
+        return tidy(template.replace(&tag, ""));
+    }
+    let t = template.trim_end();
+    format!("{t}{}{tag}", if t.is_empty() { "" } else { " " })
+}
+
+/// A path image's file name (without .png) from its template.
+fn image_name(template: &str, c: &Named, o: &Options) -> String {
+    let template = if template.trim().is_empty() { DEFAULT_NAME } else { template };
+    let precision = if o.precision { "precision" } else { "" }.to_string();
+    let lefty = if o.lefty { "lefty" } else { "" }.to_string();
+    let squeeze = format!("{}% squeeze", o.squeeze);
+    let early = format!("{}% early whammy", o.early_whammy);
+    let lazy = format!("{} ms lazy whammy", o.lazy_whammy_ms);
+    let delay = format!("{} ms whammy delay", o.whammy_delay_ms);
+    let speed = format!("{}% speed", o.speed);
+    // The name says the speed itself, unless the template does.
+    let suffix = format!(" ({}%)", o.speed);
+    let says_speed = template.contains("{speed}") || template.contains("{settings}");
+    let name = if says_speed { c.name.strip_suffix(suffix.as_str()).unwrap_or(c.name) } else { c.name };
+    let value = |tag: &str| -> Option<String> {
+        Some(match tag {
+            "artist" => crate::api::strip_tags(c.artist),
+            "name" => crate::api::strip_tags(name),
+            "charter" => crate::api::strip_tags(c.charter),
+            "instrument" => o.instrument.to_string(),
+            "difficulty" => o.difficulty.to_string(),
+            "score" => c.score.map_or("score".into(), |s| s.to_string()),
+            "precision" => precision.clone(),
+            "squeeze" => squeeze.clone(),
+            "earlywhammy" => early.clone(),
+            "lazywhammy" => lazy.clone(),
+            "whammydelay" => delay.clone(),
+            "speed" => speed.clone(),
+            "lefty" => lefty.clone(),
+            "settings" => {
+                let usual = Options::default();
+                [
+                    (o.precision, &precision),
+                    (o.squeeze != usual.squeeze, &squeeze),
+                    (o.early_whammy != usual.early_whammy, &early),
+                    (o.lazy_whammy_ms != usual.lazy_whammy_ms, &lazy),
+                    (o.whammy_delay_ms != usual.whammy_delay_ms, &delay),
+                    (o.speed != usual.speed, &speed),
+                    (o.lefty, &lefty),
+                ]
+                .into_iter()
+                .filter(|(changed, _)| *changed)
+                .map(|(_, s)| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+            }
+            _ => return None,
+        })
+    };
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        match rest.find('}').and_then(|end| Some((value(&rest[1..end])?, end))) {
+            Some((v, end)) => {
+                out.push_str(&v);
+                rest = &rest[end + 1..];
+            }
+            // Not a tag: as typed.
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    let out = tidy(out);
+    // Short enough that the folder and a " (2)" still fit.
+    let mut end = out.len().min(180);
+    while !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    let name = crate::download::sanitize_filename(&out[..end]);
+    if name.is_empty() { "path".into() } else { name }
+}
+
+/// Where path images go: the chosen folder, or Pictures\Truss (the Photos app can't open images
+/// from hidden folders such as AppData: it says the file was moved or renamed).
+fn image_folder(s: &Settings) -> Option<PathBuf> {
+    s.path_image_folder
+        .clone()
+        .or_else(|| directories::UserDirs::new().and_then(|u| u.picture_dir().map(|d| d.join("Truss"))))
+        .or_else(|| crate::settings::cache_dir().map(|d| d.join("path-images")))
+}
+
 pub struct Result_ {
     pub output: Output,
+    /// What it was found with (the controls may have moved since).
+    opts: Options,
     strips: Vec<image::Handle>,
     seconds: f64,
+}
+
+impl Result_ {
+    /// Its image's file name, without .png.
+    fn file_name(&self, template: &str) -> String {
+        let i = &self.output.image;
+        image_name(template, &Named { artist: &i.artist, name: &i.song_name, charter: &i.charter, score: Some(i.total_score) }, &self.opts)
+    }
 }
 
 impl std::fmt::Debug for Result_ {
@@ -31,7 +193,6 @@ pub struct PathTool {
     song: Option<Result<Arc<Song>, String>>,
     loading: bool,
     opts: Options,
-    video_lag: String,
     speed: String,
     lazy: String,
     delay: String,
@@ -55,7 +216,11 @@ pub enum Msg {
     Lefty(bool),
     Squeeze(u32),
     EarlyWhammy(u32),
-    VideoLag(String),
+    /// The activation opacity slider moved, then was let go (the path is drawn again then).
+    Opacity(u32),
+    OpacitySet,
+    /// The path of this run, drawn again.
+    Redrawn(u64, Arc<Result_>),
     Speed(String),
     Lazy(String),
     Delay(String),
@@ -67,6 +232,13 @@ pub enum Msg {
     /// Opens the full image in the system's image viewer.
     Open,
     Opened(Result<PathBuf, String>),
+    /// Choose where path images go, the folder chosen, or back to the usual one.
+    PickFolder,
+    FolderPicked(Option<PathBuf>),
+    ResetFolder,
+    /// How path images are named: typed, or a tag added to the end (or taken out).
+    Name(String),
+    ToggleTag(&'static str),
 }
 
 /// Reads a library chart's notes and song.ini (folder or .sng). Read only.
@@ -111,7 +283,6 @@ fn parse_num<T: std::str::FromStr>(s: &str) -> Option<T> {
 
 impl PathTool {
     fn reset_inputs(&mut self) {
-        self.video_lag = self.opts.video_lag_ms.to_string();
         self.speed = self.opts.speed.to_string();
         self.lazy = self.opts.lazy_whammy_ms.to_string();
         self.delay = self.opts.whammy_delay_ms.to_string();
@@ -123,14 +294,53 @@ impl PathTool {
         }
     }
 
-    /// `saved_lag` is the video calibration kept in settings; returns a new one to keep.
-    pub fn update(&mut self, m: Msg, saved_lag: i32) -> (Task<Msg>, Option<i32>) {
-        let mut keep = None;
-        let task = self.update_inner(m, saved_lag, &mut keep);
-        (task, keep)
+    /// Draws the path showing again if the activation opacity isn't the one it was drawn with.
+    fn redraw(&self) -> Task<Msg> {
+        let Some(Ok(res)) = &self.result else { return Task::none() };
+        let mut output = res.output.clone();
+        if !output.image.set_activation_opacity(self.opts.activation_opacity) {
+            return Task::none();
+        }
+        let (id, seconds, opts) = (self.run_id, res.seconds, res.opts.clone());
+        Task::future(async move {
+            tokio::task::spawn_blocking(move || {
+                let strips = render_strips(&output);
+                Msg::Redrawn(id, Arc::new(Result_ { output, opts, strips, seconds }))
+            })
+            .await
+            .ok()
+        })
+        .and_then(Task::done)
     }
 
-    fn update_inner(&mut self, m: Msg, saved_lag: i32, keep: &mut Option<i32>) -> Task<Msg> {
+    /// The options with the typed numbers read in.
+    fn typed_options(&self) -> Options {
+        Options {
+            speed: (parse_num::<u32>(&self.speed).unwrap_or(100).clamp(5, 5000) / 5) * 5,
+            lazy_whammy_ms: parse_num(&self.lazy).unwrap_or(0),
+            whammy_delay_ms: parse_num(&self.delay).unwrap_or(0),
+            ..self.opts.clone()
+        }
+    }
+
+    /// Returns a choice to keep in settings, when one was made.
+    pub fn update(&mut self, m: Msg, s: &Settings) -> (Task<Msg>, Option<Keep>) {
+        let keep = match &m {
+            Msg::OpacitySet if self.opts.activation_opacity != s.chopt_activation_opacity => Some(Keep::Opacity(self.opts.activation_opacity)),
+            Msg::FolderPicked(Some(f)) => Some(Keep::Folder(Some(f.clone()))),
+            Msg::ResetFolder => Some(Keep::Folder(None)),
+            Msg::Name(n) => Some(Keep::Name(n.clone())),
+            Msg::ToggleTag(tag) => Some(Keep::Name(toggle_tag(&s.path_image_name, tag))),
+            _ => None,
+        };
+        if matches!(keep, Some(Keep::Folder(_) | Keep::Name(_))) {
+            // The image already made has the old place or name.
+            self.opened = None;
+        }
+        (self.update_inner(m, s), keep)
+    }
+
+    fn update_inner(&mut self, m: Msg, s: &Settings) -> Task<Msg> {
         match m {
             Msg::Query(q) => self.query = q,
             Msg::Pick(c) => {
@@ -142,7 +352,7 @@ impl PathTool {
                 self.saved = None;
                 self.loading = true;
                 if self.speed.is_empty() {
-                    self.opts.video_lag_ms = saved_lag;
+                    self.opts.activation_opacity = s.chopt_activation_opacity.min(100);
                     self.reset_inputs();
                 }
                 return Task::perform(
@@ -195,24 +405,21 @@ impl PathTool {
             Msg::Lefty(b) => self.opts.lefty = b,
             Msg::Squeeze(v) => self.opts.squeeze = v,
             Msg::EarlyWhammy(v) => self.opts.early_whammy = v,
-            Msg::VideoLag(s) => {
-                if let Some(v) = parse_num::<i32>(&s)
-                    && (-200..=200).contains(&v)
-                    && v != saved_lag
-                {
-                    *keep = Some(v);
+            Msg::Opacity(v) => self.opts.activation_opacity = v,
+            Msg::OpacitySet => return self.redraw(),
+            Msg::Redrawn(id, res) => {
+                // Not if another path has been found since, or the slider has moved on.
+                if id == self.run_id && self.result.is_some() && !res.output.image.clone().set_activation_opacity(self.opts.activation_opacity) {
+                    self.result = Some(Ok(res));
+                    self.opened = None;
                 }
-                self.video_lag = s;
             }
             Msg::Speed(s) => self.speed = s,
             Msg::Lazy(s) => self.lazy = s,
             Msg::Delay(s) => self.delay = s,
             Msg::Run => {
                 let Some(Ok(song)) = self.song.clone() else { return Task::none() };
-                self.opts.video_lag_ms = parse_num::<i32>(&self.video_lag).unwrap_or(0).clamp(-200, 200);
-                self.opts.speed = (parse_num::<u32>(&self.speed).unwrap_or(100).clamp(5, 5000) / 5) * 5;
-                self.opts.lazy_whammy_ms = parse_num(&self.lazy).unwrap_or(0);
-                self.opts.whammy_delay_ms = parse_num(&self.delay).unwrap_or(0);
+                self.opts = self.typed_options();
                 self.reset_inputs();
                 self.stop();
                 let cancel = Arc::new(AtomicBool::new(false));
@@ -230,7 +437,7 @@ impl PathTool {
                             let output = chopt::run(song, &opts, &cancel)?;
                             let seconds = t.elapsed().as_secs_f64();
                             let strips = render_strips(&output);
-                            Ok(Arc::new(Result_ { output, strips, seconds }))
+                            Ok(Arc::new(Result_ { output, opts, strips, seconds }))
                         })
                         .await
                         .map_err(|e| e.to_string())
@@ -250,14 +457,21 @@ impl PathTool {
                 self.running = None;
                 self.result = Some(r);
                 self.opened = None;
+                // The slider may have moved while the path was being found.
+                return self.redraw();
             }
             Msg::Save => {
                 let Some(Ok(res)) = &self.result else { return Task::none() };
                 let res = res.clone();
-                let name = format!("{} - {} path.png", sanitize(&res.output.image.artist), sanitize(&res.output.image.song_name));
+                let name = format!("{}.png", res.file_name(&s.path_image_name));
+                let dir = image_folder(s).filter(|d| d.is_dir());
                 return Task::perform(
                     async move {
-                        let file = rfd::AsyncFileDialog::new().set_title("Save path image").set_file_name(name).add_filter("PNG image", &["png"]).save_file().await?;
+                        let mut dialog = rfd::AsyncFileDialog::new().set_title("Save path image").set_file_name(name).add_filter("PNG image", &["png"]);
+                        if let Some(d) = dir {
+                            dialog = dialog.set_directory(d);
+                        }
+                        let file = dialog.save_file().await?;
                         let path = file.path().to_path_buf();
                         let p2 = path.clone();
                         Some(
@@ -282,17 +496,13 @@ impl PathTool {
                     return Task::perform(async move { open_file(&p).map(|_| p) }, Msg::Opened);
                 }
                 let res = res.clone();
-                let base = format!("{} - {} path", sanitize(&res.output.image.artist), sanitize(&res.output.image.song_name));
+                let base = res.file_name(&s.path_image_name);
+                let dir = image_folder(s);
                 return Task::perform(
                     async move {
-                        // In Pictures\Truss: the Photos app can't open images from hidden folders
-                        // such as AppData (it says the file was moved or renamed).
-                        let dir = directories::UserDirs::new()
-                            .and_then(|u| u.picture_dir().map(|d| d.join("Truss")))
-                            .or_else(|| crate::settings::cache_dir().map(|d| d.join("path-images")))
-                            .ok_or("No folder to put the image in")?;
+                        let dir = dir.ok_or("No folder to put the image in")?;
                         tokio::task::spawn_blocking(move || {
-                            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
                             // A name that's free ("… (2).png" if taken), so an image a viewer has
                             // open is never replaced under it.
                             let path = (1..)
@@ -312,15 +522,29 @@ impl PathTool {
                 Ok(p) => self.opened = Some(p),
                 Err(e) => self.saved = Some(Err(format!("couldn't open the image: {e}"))),
             },
+            Msg::PickFolder => {
+                let from = image_folder(s).filter(|d| d.is_dir());
+                return Task::perform(
+                    async move {
+                        let mut dialog = rfd::AsyncFileDialog::new().set_title("Where path images are saved");
+                        if let Some(d) = from {
+                            dialog = dialog.set_directory(d);
+                        }
+                        dialog.pick_folder().await.map(|h| h.path().to_path_buf())
+                    },
+                    Msg::FolderPicked,
+                );
+            }
+            // Kept in settings (see `update`).
+            Msg::FolderPicked(_) | Msg::ResetFolder | Msg::Name(_) | Msg::ToggleTag(_) => {}
         }
         Task::none()
     }
 
-    pub fn view<'a>(&'a self, catalog: &'a [Arc<LocalChart>]) -> Element<'a, Msg> {
+    pub fn view<'a>(&'a self, catalog: &'a [Arc<LocalChart>], settings: &'a Settings) -> Element<'a, Msg> {
         let mut left = column![
             text("Pathing").size(15).font(crate::BOLD),
-            text("Finds the highest-scoring Star Power path for a chart in your library, using a port of CHOpt by GenericMadScientist. Charts are only read.")
-                .size(12),
+            text("Paths generated by CHOpt").size(12),
         ]
         .spacing(10)
         .width(340);
@@ -375,7 +599,10 @@ impl PathTool {
                 match &self.song {
                     None => left = left.push(text("Reading chart…").size(12)),
                     Some(Err(e)) => left = left.push(text(e.clone()).size(12).style(text::danger)),
-                    Some(Ok(song)) => left = left.push(self.options_view(song)),
+                    Some(Ok(song)) => {
+                        let options = column![self.options_view(song), rule::horizontal(1).style(crate::style::rule), self.images_view(song, settings)].spacing(12);
+                        left = left.push(scrollable(options).spacing(6).height(Length::Fill));
+                    }
                 }
             }
         }
@@ -411,6 +638,45 @@ impl PathTool {
         row![container(left).padding(16).height(Length::Fill), rule::vertical(1).style(crate::style::rule), container(right).width(Length::Fill).height(Length::Fill)]
             .height(Length::Fill)
             .into()
+    }
+
+    /// Where path images go and what they're called, with the name the next one gets.
+    fn images_view<'a>(&'a self, song: &'a Song, s: &'a Settings) -> Element<'a, Msg> {
+        let muted = |t: &iced::Theme| text::Style { color: Some(crate::style::muted(t)) };
+        let small = |label: &'static str, m: Msg| button(text(label).size(12)).padding([4, 10]).style(crate::style::secondary).on_press(m);
+        let folder = image_folder(s).map(|d| d.display().to_string()).unwrap_or_default();
+        let name = match &self.result {
+            Some(Ok(res)) => res.file_name(&s.path_image_name),
+            _ => {
+                let o = self.typed_options();
+                let title = if o.speed == 100 { song.name.clone() } else { format!("{} ({}%)", song.name, o.speed) };
+                image_name(&s.path_image_name, &Named { artist: &song.artist, name: &title, charter: &song.charter, score: None }, &o)
+            }
+        };
+        let tags = TAGS.iter().fold(row![].spacing(4), |r, (tag, label)| {
+            // Lit when it's in the name.
+            let used = s.path_image_name.contains(&format!("{{{tag}}}"));
+            r.push(button(text(*label).size(11).wrapping(text::Wrapping::None)).padding([2, 7]).style(crate::style::quiet_button(used)).on_press(Msg::ToggleTag(tag)))
+        });
+        column![
+            text("Path images").size(13).font(crate::BOLD),
+            row![
+                text("Folder").size(13).width(Length::Fill),
+                small("Change…", Msg::PickFolder),
+            ]
+            .push(s.path_image_folder.is_some().then(|| small("Reset", Msg::ResetFolder)))
+            .spacing(6)
+            .align_y(Alignment::Center),
+            text(folder).size(12).style(muted).wrapping(text::Wrapping::WordOrGlyph),
+            row![text("File name").size(13).width(Length::Fill)]
+                .push((s.path_image_name != DEFAULT_NAME).then(|| small("Reset", Msg::Name(DEFAULT_NAME.into()))))
+                .align_y(Alignment::Center),
+            text_input(DEFAULT_NAME, &s.path_image_name).on_input(Msg::Name).padding(6).size(13),
+            tags.wrap().vertical_spacing(4),
+            text(format!("{name}.png")).size(12).style(muted).wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(8)
+        .into()
     }
 
     fn options_view<'a>(&'a self, song: &'a Song) -> Element<'a, Msg> {
@@ -450,20 +716,22 @@ impl PathTool {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            row![label("Video calibration"), num_input(&self.video_lag, Msg::VideoLag, "ms")].spacing(8).align_y(Alignment::Center),
             row![label("Lazy whammy"), num_input(&self.lazy, Msg::Lazy, "ms")].spacing(8).align_y(Alignment::Center),
             row![label("Whammy delay"), num_input(&self.delay, Msg::Delay, "ms")].spacing(8).align_y(Alignment::Center),
             row![label("Song speed"), num_input(&self.speed, Msg::Speed, "%")].spacing(8).align_y(Alignment::Center),
+            row![
+                label("Activation opacity"),
+                slider(0..=100u32, o.activation_opacity, Msg::Opacity).on_release(Msg::OpacitySet),
+                text(format!("{}%", o.activation_opacity)).size(12).width(40)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
             toggler(o.lefty).label("Lefty flip").text_size(13).on_toggle(Msg::Lefty),
             go,
         ]
         .spacing(10)
         .into()
     }
-}
-
-fn sanitize(s: &str) -> String {
-    s.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect::<String>().trim().to_string()
 }
 
 /// Opens a file with the app Windows uses for its type (as double-clicking it would). Explorer
@@ -480,3 +748,112 @@ fn open_file(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Letting go of the opacity slider keeps the value and redraws only the activations.
+    /// TRUSS_OPACITY_OUT=<dir>: also saves the three pictures.
+    #[test]
+    fn activation_opacity_redraws_the_path() {
+        let mut chart = String::from("[Song]\n{\n  Resolution = 192\n}\n[SyncTrack]\n{\n  0 = TS 4\n  0 = B 120000\n}\n[ExpertSingle]\n{\n");
+        for i in 0..64 {
+            chart.push_str(&format!("  {} = N {} 0\n", i * 192, i % 5));
+            if i == 0 || i == 8 {
+                chart.push_str(&format!("  {} = S 2 200\n", i * 192));
+            }
+        }
+        chart.push_str("}\n");
+        let song = chopt::load(chart.as_bytes(), false, b"").unwrap();
+        let output = chopt::run(song, &Options::default(), &AtomicBool::new(false)).unwrap();
+        let picture = |percent: u32| {
+            let mut img = output.image.clone();
+            img.set_activation_opacity(percent);
+            if let Some(dir) = std::env::var_os("TRUSS_OPACITY_OUT") {
+                chopt::draw::save_png(&img, &PathBuf::from(dir).join(format!("opacity-{percent}.png"))).unwrap();
+            }
+            chopt::draw::render(&img, 0, chopt::draw::image_height(&img)).unwrap().2
+        };
+        let (none, usual, solid) = (picture(0), picture(33), picture(100));
+        assert!(none != usual && usual != solid, "the activation is drawn at each opacity");
+        assert_eq!(usual, chopt::draw::render(&output.image, 0, chopt::draw::image_height(&output.image)).unwrap().2, "33 % is what a path starts with");
+
+        let mut tool = PathTool { result: Some(Ok(Arc::new(Result_ { strips: render_strips(&output), output, opts: Options::default(), seconds: 1.0 }))), ..Default::default() };
+        // Moving it keeps nothing yet; letting go does, once.
+        let mut s = Settings::default();
+        assert_eq!(tool.update(Msg::Opacity(80), &s).1, None);
+        assert_eq!(tool.update(Msg::OpacitySet, &s).1, Some(Keep::Opacity(80)));
+        s.chopt_activation_opacity = 80;
+        assert_eq!(tool.update(Msg::OpacitySet, &s).1, None);
+        // A redraw for an earlier position (or another run) is dropped.
+        let drawn = |percent: u32| {
+            let mut output = tool.result.as_ref().unwrap().as_ref().unwrap().output.clone();
+            output.image.set_activation_opacity(percent);
+            Arc::new(Result_ { output, opts: Options::default(), strips: Vec::new(), seconds: 1.0 })
+        };
+        let (old, new) = (drawn(50), drawn(80));
+        let opacity = |t: &PathTool| t.result.as_ref().unwrap().as_ref().unwrap().output.image.activation_opacity;
+        let _ = tool.update(Msg::Redrawn(0, old), &s);
+        assert_eq!(opacity(&tool), 0.33);
+        let _ = tool.update(Msg::Redrawn(1, new.clone()), &s);
+        assert_eq!(opacity(&tool), 0.33);
+        let _ = tool.update(Msg::Redrawn(0, new), &s);
+        assert_eq!(opacity(&tool), 0.8);
+    }
+
+    #[test]
+    fn path_images_are_named_from_the_template() {
+        let usual = Options::default();
+        let custom = Options { precision: true, squeeze: 50, speed: 120, ..Options::default() };
+        let chart = |name| Named { artist: "AC/DC", name, charter: "<color=#ff0000>Me</color>", score: Some(123456) };
+        let name = |t: &str, o: &Options| image_name(t, &chart(if o.speed == 100 { "Song: One" } else { "Song: One (120%)" }), o);
+        assert_eq!(name(DEFAULT_NAME, &usual), "AC／DC - Song꞉ One path");
+        // Left empty, it's the usual name; the speed shows unless the template has it.
+        assert_eq!(name(" ", &custom), "AC／DC - Song꞉ One (120%) path");
+        assert_eq!(name("{name} [{settings}]", &custom), "Song꞉ One [precision, 50% squeeze, 120% speed]");
+        // Nothing changed: no empty brackets or stray dashes left.
+        assert_eq!(name("{name} [{settings}]", &usual), "Song꞉ One");
+        assert_eq!(name("{precision} - {name} - {lefty} - {score}", &usual), "Song꞉ One - 123456");
+        assert_eq!(name("{charter} {difficulty} {instrument} {squeeze}", &custom), "Me Expert Lead Guitar 50% squeeze");
+        // Something that isn't a tag stays as typed; nothing at all still gets a name.
+        assert_eq!(name("{nope} {name", &usual), "{nope} {name");
+        assert_eq!(name("{precision}", &usual), "path");
+        assert!(name(&"é".repeat(300), &usual).len() <= 180);
+        // Every tag the buttons add is one that works.
+        for (tag, _) in TAGS {
+            assert!(!name(&format!("x{{{tag}}}"), &custom).contains('{'), "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_tag_button_adds_its_tag_then_takes_it_out() {
+        let added = toggle_tag(DEFAULT_NAME, "score");
+        assert_eq!(added, "{artist} - {name} path {score}");
+        assert_eq!(toggle_tag(&added, "score"), DEFAULT_NAME);
+        // No stray separators or brackets where it was.
+        assert_eq!(toggle_tag(DEFAULT_NAME, "artist"), "{name} path");
+        assert_eq!(toggle_tag("{name} [{settings}]", "settings"), "{name}");
+        assert_eq!(toggle_tag("{name} [{squeeze}, {speed}, {lefty}]", "speed"), "{name} [{squeeze}, {lefty}]");
+        assert_eq!(toggle_tag("{name} [{squeeze}, {speed}]", "squeeze"), "{name} [{speed}]");
+        // Every copy of one typed twice, and the only one.
+        assert_eq!(toggle_tag("{name} {speed} {speed}", "speed"), "{name}");
+        assert_eq!(toggle_tag("{name}", "name"), "");
+        assert_eq!(toggle_tag("", "name"), "{name}");
+    }
+
+    #[test]
+    fn folder_and_name_are_kept_and_the_old_image_is_not_reused() {
+        let mut s = Settings::default();
+        assert!(image_folder(&s).is_some_and(|d| d.ends_with("Truss")));
+        let mut tool = PathTool { opened: Some("old.png".into()), ..Default::default() };
+        assert_eq!(tool.update(Msg::FolderPicked(None), &s).1, None);
+        assert!(tool.opened.is_some(), "a cancelled picker changes nothing");
+        assert_eq!(tool.update(Msg::FolderPicked(Some("D:/Paths".into())), &s).1, Some(Keep::Folder(Some("D:/Paths".into()))));
+        assert_eq!(tool.opened, None);
+        s.path_image_folder = Some("D:/Paths".into());
+        assert_eq!(image_folder(&s), Some("D:/Paths".into()));
+        assert_eq!(tool.update(Msg::ResetFolder, &s).1, Some(Keep::Folder(None)));
+        assert_eq!(tool.update(Msg::ToggleTag("settings"), &s).1, Some(Keep::Name(format!("{DEFAULT_NAME} {{settings}}"))));
+    }
+}

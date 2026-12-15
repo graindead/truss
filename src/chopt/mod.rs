@@ -43,11 +43,13 @@ pub struct Options {
     pub lazy_whammy_ms: u32,
     /// Milliseconds after an activation before whammy counts again.
     pub whammy_delay_ms: u32,
-    /// Calibration, -200..200 ms.
+    /// Calibration, -200..200 ms (not offered in Truss: only for comparing with CHOpt).
     pub video_lag_ms: i32,
     /// Song speed in %, a multiple of 5.
     pub speed: u32,
     pub lefty: bool,
+    /// How solid activations are drawn, 0-100 %.
+    pub activation_opacity: u32,
 }
 
 impl Default for Options {
@@ -63,6 +65,7 @@ impl Default for Options {
             video_lag_ms: 0,
             speed: 100,
             lefty: false,
+            activation_opacity: 33,
         }
     }
 }
@@ -99,6 +102,7 @@ pub fn run(mut song: Song, opts: &Options, cancel: &AtomicBool) -> Result<Output
     let tm = song.tempo_map.clone();
     let time_map = time::SpTimeMap::new(tm.clone(), engine.sp_mode());
     let mut image = PathImage::new(&song, &track, &format!("{} {}", opts.difficulty, opts.instrument), opts.lefty);
+    image.set_activation_opacity(opts.activation_opacity);
     let processed = processed::ProcessedSong::new(&track, &time_map, &[], &settings);
     let path = optimiser::Optimiser::new(&processed, cancel, settings.whammy_delay).optimal_path().ok_or("Cancelled")?;
     let summary = processed.path_summary(&path);

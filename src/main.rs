@@ -3506,8 +3506,12 @@ impl App {
                         self.settings.spreadsheet_output_path = b;
                         self.save_settings()
                     }
-                    tools_ui::Out::SetVideoLag(v) => {
-                        self.settings.chopt_video_lag_ms = v;
+                    tools_ui::Out::Pathing(keep) => {
+                        match keep {
+                            path_ui::Keep::Opacity(v) => self.settings.chopt_activation_opacity = v,
+                            path_ui::Keep::Folder(f) => self.settings.path_image_folder = f,
+                            path_ui::Keep::Name(n) => self.settings.path_image_name = n,
+                        }
                         self.save_settings()
                     }
                     tools_ui::Out::Theme(o) => self.custom_theme_change(o),
