@@ -12,6 +12,9 @@
 //! Star Power path optimiser: a Rust port of CHOpt's Clone Hero engine for five-fret
 //! instruments. Finds the activations that score the most and draws the path as an image.
 
+/// The CHOpt release this port matches.
+pub const VERSION: &str = "1.19";
+
 mod builder;
 pub mod draw;
 mod engine;
