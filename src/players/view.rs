@@ -209,7 +209,11 @@ fn card<'a>(l: &'a Loaded, across: usize, side: Side, other_fc: bool) -> El<'a> 
     let since = chrono::NaiveDate::parse_from_str(since, "%Y-%m-%d").map(|d| d.format("member since %B %Y").to_string()).unwrap_or_default();
     let main = list(s, "/player/instruments").first().map(|i| format!("{} player", instrument(word(i, "/instrument")))).unwrap_or_default();
     // On two lines, as next to skill points and the rank there's no room for one (comparing).
-    let about = column![line(main, 13).style(muted), line(since, 13).style(muted)].spacing(1);
+    // Comparing, each card links to its player's page (one player's has a button above it).
+    let page = (across < 4).then(|| {
+        button(line("Leaderboard page ↗", 13)).padding(0).style(style::nav_button(false)).on_press(Msg::Open(word(s, "/player/page").to_string()))
+    });
+    let about = column![line(main, 13).style(muted), line(since, 13).style(muted)].push(page).spacing(1);
     let mut head = row![
         picture,
         cell(column![line(l.name.clone(), 28).font(crate::BOLD), about].spacing(4), Length::Fill),
