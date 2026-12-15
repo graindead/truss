@@ -52,6 +52,8 @@ base64 = "0.22"
 blake3 = "1"
 log = "0.4"
 texture2ddecoder = "0.1.2"
+# Clone Hero's local scores name charts by the MD5 of their notes.
+md-5 = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 # Thread priority and DPAPI behind safe interfaces (no unsafe code in Truss for them).

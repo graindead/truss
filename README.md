@@ -49,8 +49,9 @@ highway length and lefty flip. Jump to a section, loop it, or slow it down to 50
 changing the pitch.
 
 **Leaderboards and your scores.** See the top Clone Hero scores for any chart, including
-RhythmVerse charts. The Library tab shows your own best score on every chart, and can list the
-ones you nearly full-combo'd and unplayed charts at your level.
+RhythmVerse charts. The Library tab shows your own best score on every chart, from the
+leaderboards and from the scores Clone Hero keeps on your computer, and can list the ones you
+nearly full-combo'd and unplayed charts at your level.
 
 **Player Stats.** Tools > Player Stats shows your Clone Hero player card, with averages, hardest
 FCs, near-FCs, accuracy by Fretwork tier and strong suits. Type any username to see theirs, or
