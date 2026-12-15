@@ -609,8 +609,10 @@ enum Message {
     /// Read this chart (md5) to work out its leaderboard hashes.
     FindScores(String),
     HashesFound(String, Result<trackhash::Computed, String>),
-    /// A search result rated for the Fretwork filter (generation, md5, reading).
-    FwRated(u64, String, Result<trackhash::Computed, String>),
+    /// A search result read for the Fretwork or no FC filter (md5, reading).
+    FwRated(String, Result<trackhash::Computed, String>),
+    /// Whether anyone has full-comboed a chart (its key in the no FC filter's answers).
+    FcChecked(String, Result<bool, String>),
     ToggleVersions,
     ToggleChangelog,
     DownloadChecked,
@@ -2029,6 +2031,7 @@ impl App {
                 }
                 self.advanced.error = None;
                 self.fw.filter = fw;
+                self.fw.no_fc = self.advanced.no_fc();
                 self.fw.like = None;
                 // An empty form means a normal search (which includes RhythmVerse).
                 self.active_advanced = (self.advanced.active_count() > 0).then(|| Arc::new(filters));
@@ -2369,6 +2372,7 @@ impl App {
                 self.active_advanced = None;
                 self.fw.like = None;
                 self.fw.filter = None;
+                self.fw.no_fc = false;
                 if self.advanced.active_count() > 0 { self.run_advanced(true) } else { self.search(false) }
             }
             Message::ToggleAdvanced => {
@@ -2391,6 +2395,7 @@ impl App {
                 self.fw.like = None;
                 self.active_advanced = None;
                 self.fw.filter = None;
+                self.fw.no_fc = false;
                 self.search(false)
             }
             Message::Advanced(msg) => {
@@ -2499,10 +2504,10 @@ impl App {
                 let art = self.refresh_art_window();
                 if rel > 0.85 && !self.searching() && self.more_available() {
                     if self.fw_active() {
-                        // Charts are still being rated, or another run of pages may follow.
+                        // Charts are still being checked, or another run of pages may follow.
                         self.fw_more();
                         if self.fw_pending() || self.encore_seen >= self.found {
-                            return art;
+                            return Task::batch([art, self.fw_pump()]);
                         }
                     }
                     if self.encore_seen < self.found {
@@ -3086,7 +3091,8 @@ impl App {
                 Task::none()
             }
             Message::FindScores(md5) => self.find_scores(md5),
-            Message::FwRated(generation, md5, result) => self.fw_rated(generation, md5, result),
+            Message::FwRated(md5, result) => self.fw_rated(md5, result),
+            Message::FcChecked(key, result) => self.fc_checked(key, result),
             Message::HashesFound(md5, result) => {
                 self.hashes.insert(md5, leaderboard::Hashes::Done(result));
                 self.load_board()

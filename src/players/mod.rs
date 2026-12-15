@@ -180,6 +180,18 @@ async fn prepare(p: fetch::Player) -> Result<Arc<Loaded>, String> {
     .map_err(|e| e.to_string())
 }
 
+/// Whether anyone has full-comboed any of these tracks (a drum chart has two boards), through
+/// the same one-at-a-time fetcher as everything else.
+pub async fn full_comboed(tracks: Vec<crate::leaderboard::Track>) -> Result<bool, String> {
+    let f = fetch::fetcher()?;
+    for t in &tracks {
+        if f.has_full_combo(t).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Loads a player: the kept copy, unless there's none or `refresh`.
 fn load(id: u64, refresh: bool) -> impl futures::Stream<Item = Event> {
     iced::stream::channel(16, async move |mut tx: Sender<Event>| {

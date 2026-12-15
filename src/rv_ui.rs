@@ -77,6 +77,7 @@ impl App {
             _ if self.rv_drum_filter().is_some() => self.rv_drum_filter().map(|f| Some(f.to_string())),
             None => None,
             Some(_) if self.fw.filter.is_some() => Some(Some("the Fretwork filter only works on Encore charts".to_string())),
+            Some(_) if self.fw.no_fc => Some(Some("the no FC filter only works on Encore charts".to_string())),
             Some(a) => match a.rv_unsupported() {
                 Some(what) => Some(Some(format!("{what} isn't available for them"))),
                 None if !self.rv.catalog.ready => Some(Some("their chart list hasn't finished copying yet".into())),
