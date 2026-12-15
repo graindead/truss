@@ -1064,11 +1064,41 @@ fn write_entry(dest: &Path, rel: &Path, reader: &mut dyn std::io::Read) -> Resul
     Ok(())
 }
 
+/// Shown for an archive that's encrypted (there's nowhere to get its password from).
+const NEEDS_PASSWORD: &str = "This archive needs a password, so Truss can't unpack it. If its page has another download, try that one.";
+
+fn zip_error(what: &str, e: zip::result::ZipError) -> String {
+    use zip::result::ZipError as Z;
+    match e {
+        Z::InvalidPassword | Z::UnsupportedArchive(Z::PASSWORD_REQUIRED) => NEEDS_PASSWORD.into(),
+        e => format!("{what}: {e}"),
+    }
+}
+
+/// Truss reads .7z files without the decryption feature, so an encrypted one shows up as an
+/// unsupported "compression method" called AES.
+fn sevenz_error(what: &str, e: sevenz_rust2::Error) -> String {
+    use sevenz_rust2::Error as S;
+    match e {
+        S::PasswordRequired => NEEDS_PASSWORD.into(),
+        S::UnsupportedCompressionMethod(m) if m.starts_with("AES") => NEEDS_PASSWORD.into(),
+        e => format!("{what}: {e}"),
+    }
+}
+
+fn rar_error(what: &str, e: unrar::error::UnrarError) -> String {
+    use unrar::error::Code;
+    match e.code {
+        Code::MissingPassword | Code::BadPassword => NEEDS_PASSWORD.into(),
+        _ => format!("{what}: {e}"),
+    }
+}
+
 fn unzip(file: &Path, dest: &Path, keep_video: bool) -> Result<(), String> {
     let f = std::fs::File::open(file).map_err(|e| e.to_string())?;
-    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(f)).map_err(|e| format!("The download isn't a valid .zip: {e}"))?;
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(f)).map_err(|e| zip_error("The download isn't a valid .zip", e))?;
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).map_err(|e| format!("Damaged .zip: {e}"))?;
+        let mut entry = zip.by_index(i).map_err(|e| zip_error("Damaged .zip", e))?;
         if entry.is_dir() {
             continue;
         }
@@ -1081,7 +1111,7 @@ fn unzip(file: &Path, dest: &Path, keep_video: bool) -> Result<(), String> {
 
 fn un7z(file: &Path, dest: &Path, keep_video: bool) -> Result<(), String> {
     let mut reader = sevenz_rust2::ArchiveReader::open(file, sevenz_rust2::Password::empty())
-        .map_err(|e| format!("The download isn't a valid .7z: {e}"))?;
+        .map_err(|e| sevenz_error("The download isn't a valid .7z", e))?;
     let mut err = None;
     reader
         .for_each_entries(|entry, data| {
@@ -1096,26 +1126,26 @@ fn un7z(file: &Path, dest: &Path, keep_video: bool) -> Result<(), String> {
             }
             Ok(true)
         })
-        .map_err(|e| format!("Couldn't unpack the .7z: {e}"))?;
+        .map_err(|e| sevenz_error("Couldn't unpack the .7z", e))?;
     err.map_or(Ok(()), Err)
 }
 
 fn unrar_all(file: &Path, dest: &Path, keep_video: bool) -> Result<(), String> {
     let mut archive = unrar::Archive::new(file)
         .open_for_processing()
-        .map_err(|e| format!("The download isn't a valid .rar: {e}"))?;
-    while let Some(header) = archive.read_header().map_err(|e| format!("Couldn't unpack the .rar: {e}"))? {
+        .map_err(|e| rar_error("The download isn't a valid .rar", e))?;
+    while let Some(header) = archive.read_header().map_err(|e| rar_error("Couldn't unpack the .rar", e))? {
         let (is_file, name) = {
             let entry = header.entry();
             (entry.is_file(), entry.filename.to_string_lossy().into_owned())
         };
         archive = match safe_rel(&name, keep_video).filter(|_| is_file) {
             Some(rel) => {
-                let (data, rest) = header.read().map_err(|e| format!("Couldn't unpack the .rar: {e}"))?;
+                let (data, rest) = header.read().map_err(|e| rar_error("Couldn't unpack the .rar", e))?;
                 write_entry(dest, &rel, &mut data.as_slice())?;
                 rest
             }
-            None => header.skip().map_err(|e| format!("Couldn't unpack the .rar: {e}"))?,
+            None => header.skip().map_err(|e| rar_error("Couldn't unpack the .rar", e))?,
         };
     }
     Ok(())
@@ -1159,6 +1189,59 @@ mod tests {
         let (tx, mut rx) = futures::channel::mpsc::channel(256);
         tokio::spawn(async move { while rx.next().await.is_some() {} });
         tx
+    }
+
+    /// Tiny encrypted archives: a .7z and a .rar whose file lists are encrypted, and a .zip with
+    /// an encrypted file.
+    #[test]
+    fn encrypted_archives_say_they_need_a_password() {
+        let dir = crate::test_dir().join(format!("truss-encrypted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let crc = |b: &[u8]| crc32fast::hash(b).to_le_bytes();
+
+        // .7z: 16 bytes of data, then an encoded header whose one coder is AES-256.
+        let head = [
+            0x17, 0x06, 0x00, 0x01, 0x09, 0x10, 0x00, // one packed stream of 16 bytes
+            0x07, 0x0b, 0x01, 0x00, 0x01, 0x24, 0x06, 0xf1, 0x07, 0x01, 0x02, 0x13, 0x00, // the AES coder
+            0x0c, 0x10, 0x00, 0x00, // unpacks to 16 bytes
+        ];
+        let mut start = Vec::new();
+        start.extend(16u64.to_le_bytes());
+        start.extend((head.len() as u64).to_le_bytes());
+        start.extend(crc(&head));
+        let mut sevenz = vec![0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0, 4];
+        sevenz.extend(crc(&start));
+        sevenz.extend(start);
+        sevenz.extend([0u8; 16]);
+        sevenz.extend(head);
+
+        // .rar (RAR5): an archive encryption header, then encrypted headers.
+        let mut enc = vec![0x15, 0x04, 0x00, 0x00, 0x00, 0x0f];
+        enc.extend([7u8; 16]);
+        let mut rar = b"Rar!\x1a\x07\x01\x00".to_vec();
+        rar.extend(crc(&enc));
+        rar.extend(enc);
+        rar.extend([9u8; 64]);
+
+        // .zip: an ordinary one, with its file then marked encrypted (in both its headers).
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        w.start_file("Song/song.ini", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+        std::io::Write::write_all(&mut w, b"[song]").unwrap();
+        let mut z = w.finish().unwrap().into_inner();
+        z[6] |= 1;
+        let central = z.windows(4).position(|b| b == b"PK\x01\x02").unwrap();
+        z[central + 8] |= 1;
+
+        type Unpack = fn(&Path, &Path, bool) -> Result<(), String>;
+        for (name, bytes, unpack) in [("a.7z", sevenz, un7z as Unpack), ("a.rar", rar, unrar_all), ("a.zip", z, unzip)] {
+            let f = dir.join(name);
+            std::fs::write(&f, bytes).unwrap();
+            assert_eq!(unpack(&f, &dir.join("out"), false), Err(NEEDS_PASSWORD.to_string()), "{name}");
+            // A file that's just broken still says so.
+            std::fs::write(&f, b"not an archive").unwrap();
+            assert!(unpack(&f, &dir.join("out"), false).is_err_and(|e| e != NEEDS_PASSWORD), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
