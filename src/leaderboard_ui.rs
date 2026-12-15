@@ -3,6 +3,8 @@
 
 use crate::api::Chart;
 use crate::leaderboard::{self, Hashes, Track};
+use crate::players::score_card;
+use std::sync::Arc;
 use crate::{App, Message, style};
 use iced::widget::{button, column, container, pick_list, row, scrollable, text};
 use iced::{Alignment, Border, Color, Element, Length, Task, Theme};
@@ -36,6 +38,24 @@ pub(crate) fn thousands(n: i64) -> String {
 fn muted(t: &Theme) -> text::Style {
     text::Style {
         color: Some(style::muted(t)),
+    }
+}
+
+/// A leaderboard score's card, over the page.
+pub struct ScoreCard {
+    pub score: open_chl_api::Score,
+    /// The picture, to save and to show, once it's drawn (None in it: it couldn't be).
+    picture: Option<Option<(Arc<score_card::Picture>, iced::widget::image::Handle)>>,
+    /// What the last copy or save did.
+    pub note: Option<Result<String, String>>,
+}
+
+impl ScoreCard {
+    pub fn drawn(&mut self, p: Option<Arc<score_card::Picture>>) {
+        self.picture = Some(p.map(|p| {
+            let handle = iced::widget::image::Handle::from_rgba(p.0, p.1, p.2.clone());
+            (p, handle)
+        }));
     }
 }
 
@@ -229,7 +249,8 @@ impl App {
     }
 
     /// A board's scores (in a scrolling panel) and its footer. `me`'s row is highlighted.
-    pub fn board_body(&self, board: &leaderboard::Board, me: Option<u64>) -> Element<'_, Message> {
+    /// Clicking a score opens its card.
+    pub fn board_body<'a>(&'a self, board: &'a leaderboard::Board, me: Option<u64>) -> Element<'a, Message> {
         let mut list = column![].spacing(2);
         for s in &board.scores {
             let badge: Element<_> = if s.is_pfc || s.is_fc {
@@ -256,7 +277,7 @@ impl App {
             }
             let acc = s.accuracy.as_deref().map(|a| format!("{}%", a.trim_end_matches(".0"))).unwrap_or_default();
             let mine = me.is_some_and(|id| id == s.account_id);
-            list = list.push(container(
+            list = list.push(button(
                 row![
                     text(s.placement.map(|p| format!("{p}.")).unwrap_or_default()).size(12).width(24).style(muted),
                     container(who).width(Length::Fill).clip(true),
@@ -268,12 +289,19 @@ impl App {
                 .align_y(Alignment::Center)
                 .padding(iced::Padding { top: 3.0, bottom: 3.0, left: 4.0, right: 10.0 }),
             )
+            .padding(0)
             // Your own row, tinted.
-            .style(move |t: &Theme| container::Style {
-                background: mine.then(|| style::accent(t).scale_alpha(0.14).into()),
+            .style(move |t: &Theme, st| button::Style {
+                background: if matches!(st, button::Status::Hovered | button::Status::Pressed) {
+                    Some(style::fg(t).scale_alpha(0.08).into())
+                } else {
+                    mine.then(|| style::accent(t).scale_alpha(0.14).into())
+                },
+                text_color: style::fg(t),
                 border: Border::default().rounded(4),
                 ..Default::default()
-            }));
+            })
+            .on_press_with(move || Message::OpenScore(Box::new(s.clone()))));
         }
         let list_panel = container(scrollable(list).spacing(4).height(Length::Shrink)).max_height(300).padding(4).style(style::panel);
 
@@ -291,6 +319,88 @@ impl App {
             );
         }
         column![list_panel, footer].spacing(8).into()
+    }
+
+    /// Shows a score's card: drawn in the background, in the theme's colours.
+    pub fn open_score(&mut self, score: open_chl_api::Score) -> Task<Message> {
+        let colors = crate::players::card_png::Colors::from_theme(&self.theme);
+        let (id, s) = (score.score_id, score.clone());
+        self.score_card = Some(ScoreCard { score, picture: None, note: None });
+        Task::perform(async move { tokio::task::spawn_blocking(move || score_card::draw(&s, colors).map(Arc::new)).await.ok().flatten() }, move |p| {
+            Message::ScoreDrawn(id, p)
+        })
+    }
+
+    pub fn save_score(&mut self) -> Task<Message> {
+        let Some(card) = &mut self.score_card else { return Task::none() };
+        let Some(Some((picture, _))) = &card.picture else { return Task::none() };
+        card.note = None;
+        let (id, picture, name) = (card.score.score_id, picture.clone(), score_card::file_name(&card.score));
+        Task::perform(
+            async move {
+                let file = rfd::AsyncFileDialog::new().set_title("Save score card").set_file_name(name).add_filter("PNG image", &["png"]).save_file().await?;
+                let path = file.path().to_path_buf();
+                let p = path.clone();
+                let saved = tokio::task::spawn_blocking(move || score_card::save(Arc::unwrap_or_clone(picture), &p)).await;
+                let saved = saved.map_err(|e| e.to_string()).and_then(|r| r);
+                Some(saved.map(|()| format!("Saved to {}", path.display())).map_err(|e| format!("Couldn't save it: {e}")))
+            },
+            move |r| Message::ScoreNote(id, r),
+        )
+    }
+
+    /// Copies the open card's picture.
+    pub fn copy_score(&mut self) -> Task<Message> {
+        let Some(card) = &mut self.score_card else { return Task::none() };
+        let Some(Some((picture, _))) = &card.picture else { return Task::none() };
+        card.note = None;
+        let (id, picture) = (card.score.score_id, picture.clone());
+        Task::perform(
+            async move {
+                let r = tokio::task::spawn_blocking(move || score_card::copy(&picture)).await.map_err(|e| e.to_string()).and_then(|r| r);
+                r.map(|()| "Copied".to_string()).map_err(|e| format!("Couldn't copy it: {e}"))
+            },
+            move |r| Message::ScoreNote(id, Some(r)),
+        )
+    }
+
+    /// The open score's card over the dimmed page. Clicking beside it closes it, as Esc does.
+    pub fn view_score(&self) -> Option<Element<'_, Message>> {
+        let card = self.score_card.as_ref()?;
+        // As wide as fits, with the buttons below.
+        let width = (self.win.width - 80.0).min((self.win.height - 170.0) * score_card::W / score_card::H).clamp(320.0, 1100.0);
+        let height = width * score_card::H / score_card::W;
+        let picture: Element<'_, Message> = match &card.picture {
+            Some(Some((_, handle))) => {
+                let img = iced::widget::image(handle.clone()).width(width).height(height).filter_method(iced::widget::image::FilterMethod::Linear);
+                iced::widget::mouse_area(img).on_right_press(Message::CopyScore).into()
+            }
+            Some(None) => iced::widget::center(text("Couldn't draw this score's card.").size(13)).width(width).height(height).into(),
+            None => iced::widget::space().width(width).height(height).into(),
+        };
+        let note = match &card.note {
+            Some(Ok(n)) => text(n).style(text::success),
+            Some(Err(e)) => text(e).style(text::danger),
+            None => text(""),
+        };
+        let ready = matches!(card.picture, Some(Some(_)));
+        let buttons = row![
+            note.size(12).width(Length::Fill),
+            button(text("Copy").size(13)).padding([6, 14]).style(style::secondary).on_press_maybe(ready.then_some(Message::CopyScore)),
+            button(text("Save as PNG").size(13)).padding([6, 14]).on_press_maybe(ready.then_some(Message::SaveScore)),
+            button(text("Close").size(13)).padding([6, 14]).style(style::secondary).on_press(Message::CloseScore),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let panel = container(column![picture, buttons].spacing(10).width(width)).padding(10).style(style::panel_solid);
+        Some(iced::widget::opaque(
+            iced::widget::mouse_area(
+                container(iced::widget::opaque(panel))
+                    .center(Length::Fill)
+                    .style(|_: &Theme| container::Style { background: Some(Color::from_rgba8(0, 0, 0, 0.6).into()), ..Default::default() }),
+            )
+            .on_press(Message::CloseScore),
+        ))
     }
 }
 

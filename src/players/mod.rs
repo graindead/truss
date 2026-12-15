@@ -5,6 +5,7 @@ pub(crate) mod card_png;
 mod fetch;
 mod places;
 mod ratings;
+pub(crate) mod score_card;
 mod skill;
 mod stats;
 mod versus;
