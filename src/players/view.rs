@@ -395,11 +395,12 @@ fn first_places<'a>(s: &'a Value, places: &'a super::Places) -> (String, El<'a>)
     let fc = |r: &Value| if r.pointer("/fc").and_then(Value::as_bool) == Some(true) { "FC".to_string() } else { String::new() };
     let date = |r: &Value| word(r, "/date").to_string();
     match places {
-        Places::None => (ask, small_button("Find first places", Some(Msg::FindPlaces(true)))),
+        Places::None => (ask, small_button("Find first places", Some(Msg::FindPlaces))),
         // Carries on from what was kept, if anything was.
-        Places::Failed(e) => (ask, column![text(e.clone()).size(12).style(text::danger), small_button("Try again", Some(Msg::FindPlaces(false)))].spacing(8).into()),
+        Places::Failed(e) => (ask, column![text(e.clone()).size(12).style(text::danger), small_button("Try again", Some(Msg::FindPlaces))].spacing(8).into()),
+        Places::Finding(_, 0, _) => ("Reading their newest scores…".into(), small_button("Stop", Some(Msg::StopPlaces))),
         Places::Finding(done, total, firsts) => {
-            let share = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
+            let share = *done as f32 / *total as f32;
             let left = (f64::from(total.saturating_sub(*done)) / 50.0).ceil();
             (
                 format!(
@@ -416,13 +417,13 @@ fn first_places<'a>(s: &'a Value, places: &'a super::Places) -> (String, El<'a>)
             let when = found.places.checked_at.get(..10).unwrap_or("");
             (
                 format!(
-                    "#1 on {} of the {} charts checked (last on {when}). Rows show the player's best run on the chart. Update looks up only charts played since and the first places held (Refresh the player first for their newest plays).",
+                    "#1 on {} of the {} charts checked (last on {when}).",
                     count(Some(found.places.firsts() as f64)),
                     count(Some(f64::from(found.places.checked))),
                 ),
                 column![
-                    run_table(&found.rows, &[("Accuracy", acc), ("", fc), ("Date", date)]),
-                    row![small_button("Update", Some(Msg::FindPlaces(false))), small_button("Check every chart again", Some(Msg::FindPlaces(true)))].spacing(8),
+                    small_button("Update", Some(Msg::FindPlaces)),
+                    scrolling_table(&found.rows, &[("Accuracy", acc), ("", fc), ("Date", date)]),
                 ]
                 .spacing(8)
                 .into(),
@@ -492,15 +493,38 @@ pub(super) fn speed_note(speed: f64, chart_tier: Option<f64>) -> String {
 
 // ---------- The stats ----------
 
-fn run_table<'a>(rows: &'a [Value], cols: &[(&'static str, fn(&Value) -> String)]) -> El<'a> {
+/// A table's columns after the song: the heading, and what each row shows.
+type Cols<'c> = &'c [(&'static str, fn(&Value) -> String)];
+
+fn run_table<'a>(rows: &'a [Value], cols: Cols) -> El<'a> {
     if rows.is_empty() {
         return note("None yet.");
     }
+    panel(column![table_head(cols), table_rows(rows, cols)].spacing(8))
+}
+
+/// The same for a long list: the rows scroll in a box of their own, under the headings.
+fn scrolling_table<'a>(rows: &'a [Value], cols: Cols) -> El<'a> {
+    const HEIGHT: f32 = 420.0;
+    /// Room for the scroll bar, beside the last column.
+    const BAR: iced::Padding = iced::Padding { top: 0.0, right: 18.0, bottom: 0.0, left: 0.0 };
+    if rows.is_empty() {
+        return note("None yet.");
+    }
+    let list = scrollable(container(table_rows(rows, cols)).padding(BAR)).width(Length::Fill);
+    panel(column![container(table_head(cols)).padding(BAR), container(list).max_height(HEIGHT)].spacing(8))
+}
+
+fn table_head<'a>(cols: Cols) -> El<'a> {
     let mut head = row![space().width(26), line("Song", 12).style(muted).width(Length::Fill)].spacing(12);
     for (name, _) in cols {
         head = head.push(line(*name, 12).style(muted).width(90).align_x(Alignment::End));
     }
-    let mut out = column![head].spacing(8);
+    head.into()
+}
+
+fn table_rows<'a>(rows: &'a [Value], cols: Cols) -> El<'a> {
+    let mut out = column![].spacing(8);
     for r in rows {
         let name: El = match r.pointer("/url").and_then(Value::as_str) {
             Some(u) => button(line(song(r), 14)).padding(0).style(style::nav_button(true)).on_press(Msg::Open(u.to_string())).into(),
@@ -514,7 +538,7 @@ fn run_table<'a>(rows: &'a [Value], cols: &[(&'static str, fn(&Value) -> String)
         }
         out = out.push(l);
     }
-    panel(out)
+    out.into()
 }
 
 fn tier_panel(t: &Value) -> El<'_> {

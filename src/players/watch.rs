@@ -562,7 +562,7 @@ impl WatchPage {
                 let save = self.save();
                 let Some(id) = self.account.filter(|_| look) else { return save };
                 self.scanning = Some((0, 0, 0));
-                let (task, handle) = Task::run(super::places::find(id, false), Msg::Scan).abortable();
+                let (task, handle) = Task::run(super::places::find(id), Msg::Scan).abortable();
                 self.scan_job = Some(handle.abort_on_drop());
                 Task::batch([save, task])
             }
@@ -576,6 +576,8 @@ impl WatchPage {
                 match r {
                     Ok(shown) => {
                         self.places = Arc::new(shown.places.places.clone());
+                        // It read your newest scores first: a #1 set just now is among them.
+                        self.mine = Mine::Ready(Arc::new(pickable(&shown.scores)));
                         let added = self.watch_firsts();
                         self.note_firsts(added);
                         self.save()

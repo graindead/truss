@@ -1,7 +1,7 @@
 //! Tools > Player Stats: any Clone Hero player's card and stats (your own to start with), and two
 //! players side by side. The fetching, ratings and maths are ported from Truss Stats.
 
-mod card_png;
+pub(crate) mod card_png;
 mod fetch;
 mod places;
 mod ratings;
@@ -83,9 +83,9 @@ pub enum Msg {
     Runs(view::RunList),
     /// First places kept from last time for a player just loaded (none if never looked for).
     PlacesKept(u64, Option<places::Shown>),
-    /// Look up the player shown's first places, chart by chart: every chart (true), or only what
-    /// can have changed since the last look.
-    FindPlaces(bool),
+    /// Look up the player shown's first places, chart by chart: what can have changed since the
+    /// last look.
+    FindPlaces,
     PlacesEvent(u64, places::Event),
     StopPlaces,
 }
@@ -192,15 +192,16 @@ pub async fn full_comboed(tracks: Vec<crate::leaderboard::Track>) -> Result<bool
     Ok(false)
 }
 
+/// Whether a kept player was read recently enough not to ask the server again.
+fn fresh(p: &fetch::Player) -> bool {
+    chrono::DateTime::parse_from_rfc3339(&p.fetched_at).is_ok_and(|t| chrono::Utc::now().timestamp() - t.timestamp() < REFRESH_AFTER_SECS)
+}
+
 /// Loads a player: the kept copy, unless there's none or `refresh`.
 fn load(id: u64, refresh: bool) -> impl futures::Stream<Item = Event> {
     iced::stream::channel(16, async move |mut tx: Sender<Event>| {
         let r = async {
             let f = fetch::fetcher()?;
-            let fresh = |p: &fetch::Player| {
-                chrono::DateTime::parse_from_rfc3339(&p.fetched_at)
-                    .is_ok_and(|t| chrono::Utc::now().timestamp() - t.timestamp() < REFRESH_AFTER_SECS)
-            };
             let player = match f.cached(id).await.filter(|p| !refresh || fresh(p)) {
                 Some(p) => p,
                 None => {
@@ -381,16 +382,17 @@ impl PlayersTool {
                 }
                 Task::none()
             }
-            Msg::FindPlaces(all) => {
+            Msg::FindPlaces => {
                 let Some(id) = self.main.as_ref().filter(|m| m.ready().is_some()).map(|m| m.id) else { return (Task::none(), None) };
                 // One look-up at a time: another player's stops.
                 self.places.retain(|_, p| !matches!(p, Places::Finding(..)));
                 self.places.insert(id, Places::Finding(0, 0, 0));
-                let (task, handle) = Task::run(places::find(id, all), move |e| Msg::PlacesEvent(id, e)).abortable();
+                let (task, handle) = Task::run(places::find(id), move |e| Msg::PlacesEvent(id, e)).abortable();
                 self.places_job = Some(handle.abort_on_drop());
                 task
             }
             Msg::PlacesEvent(id, e) => {
+                let mut task = Task::none();
                 if matches!(self.places.get(&id), Some(Places::Finding(..))) {
                     let p = match e {
                         places::Event::Progress(a, b, c) => Places::Finding(a, b, c),
@@ -400,9 +402,13 @@ impl PlayersTool {
                     if !matches!(p, Places::Finding(..)) {
                         self.places_job = None;
                     }
+                    // It read the player's newest scores: the rest of the page shows them too.
+                    if matches!(p, Places::Found(_)) && self.main.as_ref().is_some_and(|m| m.id == id) {
+                        task = Task::run(load(id, false), move |e| Msg::Event(Side::Main, id, e));
+                    }
                     self.places.insert(id, p);
                 }
-                Task::none()
+                task
             }
             Msg::StopPlaces => {
                 self.places_job = None;
