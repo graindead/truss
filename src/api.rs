@@ -513,13 +513,16 @@ impl Chart {
 
     pub fn length_str(&self) -> String {
         match self.song_length {
-            Some(ms) if ms > 0 => {
-                let s = ms / 1000;
-                format!("{}:{:02}", s / 60, s % 60)
-            }
+            Some(ms) if ms > 0 => clock(ms),
             _ => String::new(),
         }
     }
+}
+
+/// A length in ms as "4:05".
+pub fn clock(ms: i64) -> String {
+    let s = ms / 1000;
+    format!("{}:{:02}", s / 60, s % 60)
 }
 
 /// Formatting tags (`<color=#A7CEED>NEVER ENOUGH</color>`) and extra spaces are ignored, since a
