@@ -3,6 +3,27 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.53
+
+- **Score cards:** click any score on a leaderboard to see its card: what was played and how, the
+  stats, and where the points came from. Right-click it (or press Copy) to copy it as a picture,
+  or save it as a PNG.
+- **No FC yet:** a new Advanced search filter in Browse for charts nobody has full-comboed on the
+  leaderboards, or played at all, on the instrument and difficulty you've picked.
+- **Local scores in the Library:** full combos and plays that Clone Hero keeps on your computer
+  now count beside the ones from the leaderboards.
+- **Pathing:** choose how solid activations are drawn, which folder path images go in, and how
+  their files are named (with the song, the score and your path settings). The tab shows which
+  CHOpt version it uses. Video calibration is gone.
+- **First places:** one Update button that reads the newest scores first and also looks at second
+  places again, in case the score above was removed. Stopping an update no longer makes later ones
+  skip charts, and the list scrolls in a box of its own.
+- **Stats:** longest FCs show how long they took, and comparing players links to both of their
+  leaderboard pages.
+- **Searching for symbols** works: ✞ finds Justice's † album instead of every chart.
+- **Password-protected downloads** say so, instead of being reported as broken.
+- A leaderboard's website link is above its scores instead of below them.
+
 ## v0.1.52
 
 - **Watched tab:** keep an eye on your place on the leaderboards you pick. Watched scores are
