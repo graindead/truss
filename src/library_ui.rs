@@ -208,6 +208,8 @@ pub struct Ctx<'a> {
     pub busy: bool,
     /// Your Clone Hero scores, once known, and why they couldn't be fetched.
     pub scores: Option<&'a crate::scores::Scores>,
+    /// The scores Clone Hero keeps on this computer, once read.
+    pub local_scores: Option<&'a crate::local_scores::LocalScores>,
     pub scores_error: Option<&'a str>,
     /// Missed notes a play can have and still be a Near FC.
     pub near_fc_misses: u32,
@@ -310,7 +312,15 @@ impl Page {
             }
             self.dup_keys = count.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k.to_string()).collect();
         }
-        self.best = self.score_keys.iter().map(|k| cx.scores.and_then(|s| s.best_for_key(k)).cloned()).collect();
+        self.best = self
+            .score_keys
+            .iter()
+            .zip(cx.catalog)
+            .map(|(k, c)| {
+                let local = cx.local_scores.and_then(|l| l.get(c.chart_hash.as_ref()?)).map_or(&[][..], Vec::as_slice);
+                crate::scores::with_local(cx.scores.and_then(|s| s.best_for_key(k)), local)
+            })
+            .collect();
         self.played = self.best.iter().flatten().count();
         self.full_combos = self.best.iter().flatten().filter(|b| b.is_fc).count();
         self.almost_fc = self.best.iter().flatten().filter(|b| b.near_fc(cx.near_fc_misses)).count();
@@ -1006,6 +1016,7 @@ mod tests {
             notice: None,
             busy: false,
             scores: None,
+            local_scores: None,
             scores_error: None,
             near_fc_misses: 5,
             tiers: None,

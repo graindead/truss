@@ -64,6 +64,7 @@ mod color_editor;
 mod color_profile;
 mod scores;
 mod library_fretwork;
+mod local_scores;
 
 /// A scratch folder for tests (under `target`, not the system's shared temp folder).
 #[cfg(test)]
@@ -488,6 +489,11 @@ struct App {
     /// Your Clone Hero scores (the kept copy until fresh ones arrive), and when they were
     /// last asked for.
     my_scores: Option<Arc<scores::Scores>>,
+    /// The scores Clone Hero keeps on this computer, what they were read from (the catalog's
+    /// `catalog_rev` and the files), and whether they're being read now.
+    local_scores: Option<Arc<local_scores::LocalScores>>,
+    local_scores_for: Option<(u64, local_scores::Stamp)>,
+    local_scores_busy: bool,
     scores_asked: Option<std::time::Instant>,
     /// Fretwork tiers of the library's charts, the catalog they're for (its `catalog_rev`), and
     /// how far rating them is.
@@ -672,6 +678,8 @@ enum Message {
     LibraryRating(library_fretwork::Event),
     /// An account's scores arrived (or couldn't be fetched).
     ScoresFetched(u64, Result<Arc<scores::Scores>, String>),
+    /// The local scores read for this `catalog_rev` (None: nothing changed).
+    LocalScores(u64, Option<(local_scores::Stamp, Arc<local_scores::LocalScores>)>),
     /// An account's name was looked up.
     AccountName(u64, Result<String, String>),
     /// The account whose scores Library shows was picked.
@@ -1065,6 +1073,9 @@ impl App {
             like_reading: None,
             tiers_progress: None,
             scores_error: None,
+            local_scores: None,
+            local_scores_for: None,
+            local_scores_busy: false,
             catalog_stale: false,
             library_error: None,
             library_notice: None,
@@ -1296,6 +1307,7 @@ impl App {
             notice: self.library_notice.as_deref(),
             busy: self.library_busy,
             scores: self.my_scores.as_deref(),
+            local_scores: self.local_scores.as_deref(),
             scores_error: self.scores_error.as_deref(),
             near_fc_misses: self.settings.near_fc_misses,
             tiers: self.library_tiers.as_deref(),
@@ -1360,8 +1372,24 @@ impl App {
         Task::perform(lyrics::scan(self.catalog.clone()), Message::LyricsScanned)
     }
 
-    /// Asks for your scores (at most every ten minutes).
+    /// Reads the scores on this computer, if they or the library changed since last time.
+    fn read_local_scores(&mut self) -> Task<Message> {
+        if self.local_scores_busy || self.catalog.is_empty() {
+            return Task::none();
+        }
+        self.local_scores_busy = true;
+        let rev = self.catalog_rev;
+        let last = self.local_scores_for.as_ref().filter(|(r, _)| *r == rev).map(|(_, s)| s.clone());
+        Task::perform(local_scores::read(self.catalog.clone(), last), move |r| Message::LocalScores(rev, r))
+    }
+
+    /// Gets your scores: the ones on this computer, and the server's (at most every ten minutes).
     fn fetch_scores(&mut self) -> Task<Message> {
+        let local = self.read_local_scores();
+        Task::batch([local, self.fetch_server_scores()])
+    }
+
+    fn fetch_server_scores(&mut self) -> Task<Message> {
         if self.scores_asked.is_some_and(|t| t.elapsed() <= std::time::Duration::from_secs(600)) {
             return Task::none();
         }
@@ -3168,7 +3196,8 @@ impl App {
                     self.find_pack_duplicates(Some(packs))
                 };
                 let rate = if self.screen == Screen::Library || self.library_tiers.is_some() { self.rate_library() } else { Task::none() };
-                let dup_check = Task::batch([dup_check, rate]);
+                let local = if self.screen == Screen::Library || self.local_scores.is_some() { self.read_local_scores() } else { Task::none() };
+                let dup_check = Task::batch([dup_check, rate, local]);
                 if matches!(self.screen, Screen::Library | Screen::Tools) || !self.lyrics_map.is_empty() {
                     return Task::batch([dup_check, self.scan_lyrics()]);
                 }
@@ -3219,6 +3248,16 @@ impl App {
                 }
                 self.refresh_pages();
                 Task::none()
+            }
+            Message::LocalScores(rev, r) => {
+                self.local_scores_busy = false;
+                if let Some((stamp, s)) = r {
+                    self.local_scores = Some(s);
+                    self.local_scores_for = Some((rev, stamp));
+                    self.refresh_pages();
+                }
+                // The library was read again meanwhile: its new charts' too.
+                if rev != self.catalog_rev { self.read_local_scores() } else { Task::none() }
             }
             Message::LibraryPage(m) => {
                 let mut page = std::mem::take(&mut self.library_page);

@@ -1,5 +1,5 @@
-//! Your own Clone Hero scores, for the Library page. Since Clone Hero 1.1 they're kept on its
-//! leaderboard server, not on this computer: Truss finds your account numbers in the game's
+//! Your own Clone Hero scores, for the Library page: the ones on its leaderboard server (the
+//! ones on this computer are `local_scores`). Truss finds your account numbers in the game's
 //! logs (they're in every leaderboard request the game makes), remembers them, and asks the
 //! server for your best score on each chart, the same list your player page on the leaderboard
 //! site shows. A copy is kept for each account, so they show while offline.
@@ -86,6 +86,14 @@ impl Scores {
     }
 }
 
+/// Your best play of a chart from both places: `web` is the server's (its accuracy is finer, and
+/// it knows the notes missed), so a local play only counts when it's a full combo, or when the
+/// server has none.
+pub fn with_local(web: Option<&Best>, local: &[Best]) -> Option<Best> {
+    // The server's comes last, so it wins a tie.
+    local.iter().filter(|l| l.is_fc || web.is_none()).chain(web).max_by_key(|b| b.rank()).cloned()
+}
+
 /// A chart as scores are matched to it: artist, name and charter without colour tags, in lower
 /// case, with spaces evened out.
 pub fn key(artist: &str, name: &str, charter: &str) -> String {
@@ -94,7 +102,7 @@ pub fn key(artist: &str, name: &str, charter: &str) -> String {
 }
 
 /// Clone Hero's own folder of logs and caches (AppData\LocalLow\srylain Inc_\Clone Hero).
-fn game_data_dir() -> Option<PathBuf> {
+pub fn game_data_dir() -> Option<PathBuf> {
     let home = directories::UserDirs::new()?.home_dir().to_path_buf();
     Some(home.join("AppData").join("LocalLow").join("srylain Inc_").join("Clone Hero"))
 }
@@ -189,6 +197,24 @@ mod tests {
         assert!(b(100, false).near_fc(0) && !b(100, true).near_fc(5));
         // Unknown note counts don't count.
         assert!(!Best::default().near_fc(5));
+    }
+
+    #[test]
+    fn local_plays_add_full_combos_and_unsent_plays() {
+        let (fc, better, worse) = (best("expert", "99", true), best("expert", "99", false), best("expert", "90", false));
+        let mut web = best("expert", "98.3", false);
+        web.note_count = 100;
+        // A full combo the server doesn't have counts; a play that isn't one leaves the server's.
+        assert!(with_local(Some(&web), std::slice::from_ref(&fc)).unwrap().is_fc);
+        assert_eq!(with_local(Some(&web), std::slice::from_ref(&better)).unwrap().note_count, 100);
+        // Only played offline: the best of those.
+        assert_eq!(with_local(None, &[worse, better]).unwrap().accuracy, "99");
+        // The same full combo in both: the server's, with its details.
+        let same = Best { note_count: 100, ..fc.clone() };
+        assert_eq!(with_local(Some(&same), &[fc]).unwrap().note_count, 100);
+        // An easier full combo doesn't replace a play on a harder difficulty.
+        assert_eq!(with_local(Some(&web), &[best("hard", "100", true)]).unwrap().difficulty, "expert");
+        assert!(with_local(None, &[]).is_none());
     }
 
     #[test]
