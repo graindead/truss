@@ -311,6 +311,7 @@ static NO_PLACES: super::Places = super::Places::None;
 fn top_runs<'a>(s: &'a Value, shown: RunList, places: &'a super::Places) -> El<'a> {
     let notes = |r: &Value| count(num(r, "/notes"));
     let date = |r: &Value| word(r, "/date").to_string();
+    let time = |r: &Value| show(num(r, "/time"), |ms| crate::api::clock(ms as i64));
     let acc = |r: &Value| pct1(num(r, "/accuracy"));
     let harder = |r: &Value| pct1(num(r, "/harderThan"));
     let missed = |r: &Value| count(num(r, "/missed"));
@@ -362,7 +363,7 @@ fn top_runs<'a>(s: &'a Value, shown: RunList, places: &'a super::Places) -> El<'
             ),
             run_table(near, &[("Missed", missed), (over_head, over), ("Accuracy", acc)]),
         ),
-        RunList::Longest => ("By number of notes, rated or not.".into(), run_table(list(s, "/longestFcs"), &[("Notes", notes), ("Date", date)])),
+        RunList::Longest => ("By number of notes, rated or not.".into(), run_table(list(s, "/longestFcs"), &[("Notes", notes), ("Duration", time), ("Date", date)])),
         RunList::Firsts => first_places(s, places),
     };
     let tab = |label: &'static str, l: RunList| crate::style::tab(label, shown == l, 14, Msg::Runs(l));

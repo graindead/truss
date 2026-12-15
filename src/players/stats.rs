@@ -51,6 +51,8 @@ impl Run<'_> {
             "instrument": s.instrument, "difficulty": s.difficulty,
             "accuracy": self.acc, "missed": self.missed(), "notes": s.note_count, "excess": s.excess_hits,
             "speed": s.speed, "modifiers": s.modifiers, "stars": s.stars, "score": s.total_score, "fc": s.is_fc,
+            // How long the run took (ms): the server gives the song's length at normal speed.
+            "time": (s.duration > 0).then(|| s.duration * 100 / u64::from(s.speed.max(1))),
             "failed": s.failed_in_run, "date": s.created_at.get(..10).unwrap_or(""),
             "tier": self.rating.map(|_| self.tier), "d": self.rating.map(|_| self.d),
             // The chart's own tier, when it was played at another speed.
@@ -412,6 +414,15 @@ mod tests {
         assert_eq!(o["simple"], 90.0); // the run with no accuracy counts in neither
         assert!((o["weighted"].as_f64().unwrap() - 100.0 * 900.0 / 1100.0).abs() < 1e-9);
         assert_eq!((o["charts"].as_u64(), o["withAccuracy"].as_u64(), o["fcs"].as_u64()), (Some(3), Some(2), Some(1)));
+    }
+
+    #[test]
+    fn longest_fcs_say_how_long_they_took() {
+        let run = |name: &str, notes, speed, ms| Score { speed, duration: ms, ..score(name, notes, notes) };
+        let v = build(&player(vec![run("plain", 300, 100, 245_000), run("fast", 200, 125, 250_000), run("unknown", 100, 100, 0)]), &Ratings::default());
+        let times: Vec<_> = v["longestFcs"].as_array().unwrap().iter().map(|r| r["time"].as_u64()).collect();
+        assert_eq!(times, [Some(245_000), Some(200_000), None]);
+        assert_eq!(crate::api::clock(245_000), "4:05");
     }
 
     #[test]
