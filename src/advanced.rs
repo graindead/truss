@@ -151,6 +151,8 @@ pub struct AdvancedForm {
     ranges: [(String, String); 4],
     modified_after: String,
     flags: [Option<bool>; 11],
+    /// Only charts nobody has full-comboed on Clone Hero's leaderboards (looked up by Truss).
+    no_fc: bool,
     /// Fretwork tier range and the instrument it applies to.
     fw_min: String,
     fw_max: String,
@@ -175,6 +177,7 @@ pub enum Msg {
     Max(usize, String),
     Modified(String),
     CycleFlag(usize),
+    NoFc,
     FwMin(String),
     FwMax(String),
     FwInstrument(FwInstrument),
@@ -218,6 +221,7 @@ impl AdvancedForm {
                     Some(false) => None,
                 }
             }
+            Msg::NoFc => self.no_fc = !self.no_fc,
             Msg::MyLevel => {
                 if let Some(l) = self.my_level {
                     self.set_level((!self.at_level(l)).then_some(l));
@@ -247,6 +251,7 @@ impl AdvancedForm {
             + self.ranges.iter().map(|(a, b)| (!a.trim().is_empty()) as usize + (!b.trim().is_empty()) as usize).sum::<usize>()
             + (!self.modified_after.trim().is_empty()) as usize
             + self.flags.iter().filter(|f| f.is_some()).count()
+            + self.no_fc as usize
             + [&self.fw_min, &self.fw_max].iter().filter(|s| !s.trim().is_empty()).count()
             + if self.fw_drums() {
                 (self.fw_kicks != 0) as usize + [&self.fw_2x.0, &self.fw_2x.1].iter().filter(|s| !s.trim().is_empty()).count()
@@ -256,6 +261,11 @@ impl AdvancedForm {
             + (self.fw_vs != 0) as usize
             + (self.fw_moves != 0) as usize
             + (self.fw_shape != 0) as usize
+    }
+
+    /// Only charts without a full combo on the leaderboards.
+    pub fn no_fc(&self) -> bool {
+        self.no_fc
     }
 
     fn fw_drums(&self) -> bool {
@@ -533,6 +543,15 @@ impl AdvancedForm {
             let label = if *state == Some(true) { format!("✓ {}", FLAG_LABELS[i]) } else { FLAG_LABELS[i].to_string() };
             r.push(crate::style::pill_state(None, label.to_lowercase(), *state, Some(Msg::CycleFlag(i))))
         });
+        let no_fc = iced::widget::tooltip(
+            crate::style::pill_state(None, if self.no_fc { "✓ no fc yet" } else { "no fc yet" }, self.no_fc.then_some(true), Some(Msg::NoFc)),
+            container(text("Nobody has full-comboed it on Clone Hero's leaderboards, or played it at all. Charts are looked up as results load.").size(12))
+                .padding([6, 10])
+                .max_width(300)
+                .style(crate::style::panel_solid),
+            iced::widget::tooltip::Position::Top,
+        );
+        let flags = flags.push(no_fc);
         let features = row![
             iced::widget::tooltip(
                 row![heading("Features"), hint("ⓘ")].spacing(4).align_y(Alignment::Center),

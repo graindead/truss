@@ -203,6 +203,16 @@ impl Fetcher {
         Ok(Standing { mine: mine(&board.top).or_else(|| board.near.as_ref().and_then(mine)), leader })
     }
 
+    /// Whether anyone has full-comboed a track, at normal speed or faster. One request: a full
+    /// combo hits every note, so the most accurate runs are enough to tell.
+    pub async fn has_full_combo(&self, t: &crate::leaderboard::Track) -> Result<bool, String> {
+        let Some(hash) = t.hashes.first() else { return Ok(false) };
+        let mut q = open_chl_api::ScoresQuery::track(hash, &t.instrument, &t.difficulty).top(100).sort("accuracy");
+        (q.min_speed, q.max_speed) = (Some(100), Some(5000));
+        let board: open_chl_api::Scores = self.get("/scores", &q.pairs()).await?;
+        Ok(board.top.score_data.iter().any(|s| s.is_fc || s.has_previous_fc))
+    }
+
     fn watched_file(&self, id: u64) -> PathBuf {
         self.cache.join(format!("{id}.watched.json"))
     }
