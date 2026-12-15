@@ -3,8 +3,9 @@
 //! controller the score was set on, sorted by score: the board the game shows), one request at
 //! a time through the same gentle fetcher as everything else. Only when asked (a button), and
 //! the answers are kept so the list shows straight away next time. An update after that only
-//! looks up what can have changed: charts not checked before, plays set or bettered since, and
-//! the first places held (someone may have taken them).
+//! looks up what can have changed: charts not checked before, plays set or bettered since, the
+//! first places held (someone may have taken them), and the second places (the score above may
+//! have been removed).
 
 use super::fetch;
 use futures::SinkExt;
@@ -78,6 +79,8 @@ pub fn key(s: &Score) -> String {
 #[derive(Debug, Clone)]
 pub struct Shown {
     pub places: Places,
+    /// The player's scores they were found for.
+    pub scores: std::sync::Arc<Vec<Score>>,
     pub rows: Vec<Value>,
 }
 
@@ -85,7 +88,7 @@ pub struct Shown {
 pub fn shown(player: &fetch::Player, places: Places) -> Shown {
     let ratings = super::ratings::Ratings::bundled().with_local(crate::library_fretwork::local_ratings());
     let rows = super::stats::rows_for(player, &ratings, |s| places.places.get(&key(s)) == Some(&1));
-    Shown { places, rows }
+    Shown { places, rows, scores: std::sync::Arc::new(player.scores.clone()) }
 }
 
 #[derive(Debug, Clone)]
@@ -97,37 +100,51 @@ pub enum Event {
 
 /// The charts to look up: every board the player has a score on once, or, after a look before
 /// (`before`), only the boards not checked then, those with a play set since, and those the
-/// player was #1 on.
+/// player was #1 or #2 on. The ones never checked come first, so a look that's stopped early
+/// each time still gets through them.
 fn to_check<'a>(scores: &'a [Score], before: Option<&Places>) -> Vec<&'a Score> {
     let time = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
     let since = before.and_then(|b| time(&b.checked_at));
     let mut seen = std::collections::HashSet::new();
-    scores
+    let mut todo: Vec<&Score> = scores
         .iter()
         .filter(|s| seen.insert(key(s)))
         .filter(|s| match (before, since) {
             (Some(b), Some(at)) => match b.places.get(&key(s)) {
-                None | Some(1) => true,
+                None | Some(1 | 2) => true,
                 Some(_) => time(&s.created_at).is_none_or(|t| t > at),
             },
             _ => true,
         })
-        .collect()
+        .collect();
+    todo.sort_by_key(|s| before.is_some_and(|b| b.places.contains_key(&key(s))));
+    todo
 }
 
-/// Looks up player `id`'s charts (as kept on disk): all of them (`all`), or only what can have
-/// changed since the last look. Reports as it goes, and keeps the answers.
-pub fn find(id: u64, all: bool) -> impl futures::Stream<Item = Event> {
+/// The time to keep with answers saved part-way through a look started at `started`: the last
+/// finished look's, so the plays since then that weren't reached are still looked at next time.
+/// (The first time there are none: whatever isn't kept hasn't been reached.)
+fn part_way(before: Option<&Places>, started: &str) -> String {
+    before.map(|b| b.checked_at.as_str()).filter(|t| !t.is_empty()).unwrap_or(started).to_string()
+}
+
+/// Looks up the charts of player `id` (with their newest scores) that can have changed since
+/// the last look, or all of them the first time. Reports as it goes, and keeps the answers.
+pub fn find(id: u64) -> impl futures::Stream<Item = Event> {
     iced::stream::channel(16, async move |mut tx: Sender<Event>| {
         let r = async {
             let _running = Running::claim().ok_or("First places are already being looked up (on Stats or Watched).")?;
             let f = fetch::fetcher()?;
-            let player = f.cached(id).await.ok_or("Load the player first.")?;
-            let before = if all { None } else { f.cached_places(id).await };
+            let player = match f.cached(id).await.filter(super::fresh) {
+                Some(p) => p,
+                None => f.player(id, |_, _| {}).await?,
+            };
+            let before = f.cached_places(id).await;
             let todo = to_check(&player.scores, before.as_ref());
             let total = todo.len() as u32;
             // Plays set after this started may not be counted: the next update looks at them.
             let started = chrono::Utc::now().to_rfc3339();
+            let part_way = part_way(before.as_ref(), &started);
             let mut places = before.unwrap_or_default();
             for (i, s) in todo.iter().enumerate() {
                 let place = f.placement(id, s).await?.unwrap_or(0);
@@ -137,7 +154,7 @@ pub fn find(id: u64, all: bool) -> impl futures::Stream<Item = Event> {
                 // from there next time.
                 if (i + 1) % SAVE_EVERY == 0 {
                     places.checked = places.places.len() as u32;
-                    places.checked_at = started.clone();
+                    places.checked_at = part_way.clone();
                     let _ = f.save_places(id, &places).await;
                 }
             }
@@ -186,8 +203,26 @@ mod tests {
             before.places.insert(key(&s(k, old)), p);
         }
         let names: Vec<&str> = to_check(&scores, Some(&before)).iter().map(|s| s.track_hash.as_str()).collect();
-        // Held first places, never checked, and played since; not the unchanged third or the none.
-        assert_eq!(names, ["first", "new", "bettered"]);
+        // Never checked (first), held first places, and played since; not the unchanged third or
+        // the none.
+        assert_eq!(names, ["new", "first", "bettered"]);
+        // Second: looked at again, as the score above may be gone.
+        before.places.insert(key(&s("third", old)), 2);
+        assert!(to_check(&scores, Some(&before)).iter().any(|s| s.track_hash == "third"));
+    }
+
+    #[test]
+    fn a_stopped_update_does_not_skip_what_it_missed() {
+        let s = |t: &str, at: &str| Score { track_hash: t.into(), instrument: "guitar".into(), difficulty: "expert".into(), created_at: at.into(), ..Default::default() };
+        let scores = [s("bettered", "2026-12-12T10:00:00.000Z")];
+        let mut kept = Places { checked_at: "2026-12-10T00:00:00+00:00".into(), ..Default::default() };
+        kept.places.insert(key(&scores[0]), 5);
+        // An update started on the 13th and stopped before reaching it: still to check.
+        kept.checked_at = part_way(Some(&kept), "2026-12-13T00:00:00+00:00");
+        assert_eq!(to_check(&scores, Some(&kept)).len(), 1);
+        // The first look has no earlier time to keep.
+        assert_eq!(part_way(None, "now"), "now");
+        assert_eq!(part_way(Some(&Places::default()), "now"), "now");
     }
 }
 
