@@ -248,7 +248,7 @@ impl App {
         col.push(self.board_body(board, None)).into()
     }
 
-    /// A board's scores (in a scrolling panel) and its footer. `me`'s row is highlighted.
+    /// A board's scores (in a scrolling panel), under how many there are and the website's link. `me`'s row is highlighted.
     /// Clicking a score opens its card.
     pub fn board_body<'a>(&'a self, board: &'a leaderboard::Board, me: Option<u64>) -> Element<'a, Message> {
         let mut list = column![].spacing(2);
@@ -312,13 +312,13 @@ impl App {
             thousands(board.players as i64),
             if board.players == 1 { "player" } else { "players" }
         );
-        let mut footer = row![text(players).size(11).style(muted).width(Length::Fill)].align_y(Alignment::Center);
+        let mut about = row![text(players).size(11).style(muted).width(Length::Fill)].align_y(Alignment::Center);
         if let Some(page) = &board.page {
-            footer = footer.push(
+            about = about.push(
                 button(text("View on website ↗").size(11)).padding([2, 6]).style(style::subtle).on_press(Message::OpenUrl(page.clone())),
             );
         }
-        column![list_panel, footer].spacing(8).into()
+        column![about, list_panel].spacing(6).into()
     }
 
     /// Shows a score's card: drawn in the background, in the theme's colours.
