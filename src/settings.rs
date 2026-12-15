@@ -80,8 +80,12 @@ pub struct Settings {
     pub window_backdrop: String,
     /// How see-through the window is with frosted glass on, 0.1 (barely) to 0.8 (very).
     pub glass_transparency: f32,
-    /// Tools > Star Power paths: the player's video calibration (ms), kept between runs.
-    pub chopt_video_lag_ms: i32,
+    /// Tools > Pathing: how solid activations are drawn, 0 to 100 %.
+    pub chopt_activation_opacity: u32,
+    /// Tools > Pathing: where path images go (Pictures\Truss when not set), and how their files
+    /// are named (see `path_ui::TAGS`; empty for the usual name).
+    pub path_image_folder: Option<PathBuf>,
+    pub path_image_name: String,
 }
 
 impl Default for Settings {
@@ -125,7 +129,9 @@ impl Default for Settings {
             // Frosted glass needs Windows' blur; elsewhere it would only be see-through.
             window_backdrop: if cfg!(windows) { "frosted" } else { "off" }.into(),
             glass_transparency: 0.5,
-            chopt_video_lag_ms: 0,
+            chopt_activation_opacity: 33,
+            path_image_folder: None,
+            path_image_name: crate::path_ui::DEFAULT_NAME.into(),
             custom_themes: Vec::new(),
         }
     }

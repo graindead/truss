@@ -42,8 +42,8 @@ pub enum Out {
     None,
     Open(PathBuf),
     SetIssuePaths(Option<PathBuf>, Option<PathBuf>),
-    /// Keep the Star Power paths video calibration.
-    SetVideoLag(i32),
+    /// Keep one of Pathing's choices.
+    Pathing(crate::path_ui::Keep),
     /// Save, delete or import custom themes.
     Theme(crate::theme_maker::Out),
     /// Charts changed on disk: read the library again.
@@ -418,8 +418,8 @@ impl Page {
             Msg::Scenes(m) => (self.scenes.update(m).map(Msg::Scenes), Out::None),
             Msg::Colors(m) => (self.colors.update(m).map(Msg::Colors), Out::None),
             Msg::Paths(m) => {
-                let (t, lag) = self.paths.update(m, cx.settings.chopt_video_lag_ms);
-                (t.map(Msg::Paths), lag.map_or(Out::None, Out::SetVideoLag))
+                let (t, keep) = self.paths.update(m, cx.settings);
+                (t.map(Msg::Paths), keep.map_or(Out::None, Out::Pathing))
             }
             Msg::Repair(m) => {
                 let (t, rescan) = self.repair.update(m, cx.settings);
@@ -494,7 +494,7 @@ impl Page {
         let body: Element<'a, Msg> = match self.tab {
             Tab::Issues => self.issues.view(cx).map(Msg::Issues),
             Tab::Scenes => self.scenes.view().map(Msg::Scenes),
-            Tab::Paths => self.paths.view(cx.catalog).map(Msg::Paths),
+            Tab::Paths => self.paths.view(cx.catalog, cx.settings).map(Msg::Paths),
             Tab::Themes => self.themes.view(&cx.settings.custom_themes, cx.theme, cx.glass_window).map(Msg::Themes),
             Tab::Colors => self.colors.view(cx.settings).map(Msg::Colors),
             Tab::Repair => self.repair.view(cx.settings).map(Msg::Repair),
