@@ -16,14 +16,14 @@ type Rgb = [u8; 3];
 /// (`TIERS`) on every theme.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Colors {
-    bg: Rgb,
+    pub(super) bg: Rgb,
     /// The top band of the single-player card.
     tint: Rgb,
     accent: Rgb,
-    raised: Rgb,
-    line: Rgb,
-    text: Rgb,
-    muted: Rgb,
+    pub(super) raised: Rgb,
+    pub(super) line: Rgb,
+    pub(super) text: Rgb,
+    pub(super) muted: Rgb,
     /// The tier number on its coloured chip.
     chip_text: Rgb,
     /// The other player's part of the head-to-head bar.
@@ -82,13 +82,13 @@ const TIERS: [Rgb; 7] = [
 ];
 
 #[derive(Clone, Copy, PartialEq)]
-enum Align {
+pub(super) enum Align {
     Left,
     Center,
     Right,
 }
 
-struct Card {
+pub(super) struct Card {
     pix: Pixmap,
     k: Colors,
 }
@@ -118,19 +118,24 @@ fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
 }
 
 impl Card {
+    /// An empty card, its size in card units.
+    pub(super) fn new(w: f32, h: f32, k: Colors) -> Option<Card> {
+        Some(Card { pix: Pixmap::new((w * SCALE) as u32, (h * SCALE) as u32)?, k })
+    }
+
     /// The finished picture: `(width, height, RGBA)`.
-    fn finish(self) -> (u32, u32, Vec<u8>) {
+    pub(super) fn finish(self) -> (u32, u32, Vec<u8>) {
         let (w, h) = (self.pix.width(), self.pix.height());
         (w, h, self.pix.take())
     }
 
-    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgb) {
+    pub(super) fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgb) {
         if let Some(r) = Rect::from_xywh(x * SCALE, y * SCALE, w * SCALE, h * SCALE) {
             self.pix.fill_rect(r, &paint(c), Transform::identity(), None);
         }
     }
 
-    fn rounded(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: Rgb, outline: Option<Rgb>) {
+    pub(super) fn rounded(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: Rgb, outline: Option<Rgb>) {
         let Some(path) = rounded(x, y, w, h, r) else { return };
         self.pix.fill_path(&path, &paint(fill), FillRule::Winding, Transform::identity(), None);
         if let Some(o) = outline {
@@ -180,7 +185,7 @@ impl Card {
 
     /// Text with its baseline at `y`, cut short with "…" to fit `max` wide. How wide it came out.
     #[allow(clippy::too_many_arguments)]
-    fn text(&mut self, s: &str, x: f32, y: f32, size: f32, bold: bool, c: Rgb, max: f32, align: Align) -> f32 {
+    pub(super) fn text(&mut self, s: &str, x: f32, y: f32, size: f32, bold: bool, c: Rgb, max: f32, align: Align) -> f32 {
         let mut guard = crate::chopt::draw::fonts().lock().unwrap_or_else(|e| e.into_inner());
         let (fs, cache) = &mut *guard;
         let attrs = Attrs::new().family(Family::Name("Segoe UI")).weight(if bold { Weight::BOLD } else { Weight::NORMAL });
@@ -231,7 +236,7 @@ impl Card {
 pub fn draw(l: &Loaded, other_fc: bool, k: Colors) -> Option<(u32, u32, Vec<u8>)> {
     use super::view::{instrument, num, thousands, word};
     let s = &l.stats;
-    let mut c = Card { pix: Pixmap::new((W * SCALE) as u32, (H * SCALE) as u32)?, k };
+    let mut c = Card::new(W, H, k)?;
     let count = |v: Option<f64>| v.map_or("–".to_string(), thousands);
     c.rect(0.0, 0.0, W, H, k.bg);
     c.rect(0.0, 0.0, W, 196.0, k.tint);
@@ -431,7 +436,7 @@ fn lead(s: &super::versus::Shared, mine: (f64, bool), theirs: (f64, bool)) -> St
 /// Draws two players side by side, and how they do on the charts both played.
 pub fn draw_versus(a: &Loaded, b: &Loaded, other_fc: [bool; 2], k: Colors) -> Option<(u32, u32, Vec<u8>)> {
     use super::view::{num, thousands, word};
-    let mut c = Card { pix: Pixmap::new((W * SCALE) as u32, (H * SCALE) as u32)?, k };
+    let mut c = Card::new(W, H, k)?;
     c.rect(0.0, 0.0, W, H, k.bg);
 
     // Higher is better on each; a tie marks neither.
@@ -499,7 +504,7 @@ pub fn draw_versus(a: &Loaded, b: &Loaded, other_fc: [bool; 2], k: Colors) -> Op
     Some(c.finish())
 }
 
-fn write_png((w, h, px): (u32, u32, Vec<u8>), path: &std::path::Path) -> Result<(), String> {
+pub(super) fn write_png((w, h, px): (u32, u32, Vec<u8>), path: &std::path::Path) -> Result<(), String> {
     let img = image::RgbaImage::from_raw(w, h, px).ok_or("Couldn't draw the card.")?;
     img.save_with_format(path, image::ImageFormat::Png).map_err(|e| e.to_string())
 }

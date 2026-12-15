@@ -434,6 +434,8 @@ struct App {
     fw: fretwork_filter::FwSearch,
     /// Leaderboards fetched this session, by track.
     boards: HashMap<leaderboard::Track, Result<leaderboard::Board, String>>,
+    /// The leaderboard score whose card is open.
+    score_card: Option<leaderboard_ui::ScoreCard>,
     /// The leaderboard last picked (instrument, difficulty), kept as you move between charts.
     board_pick: Option<(String, String)>,
     /// Leaderboard hashes Truss worked out from charts' notes, by chart md5.
@@ -608,6 +610,14 @@ enum Message {
     LeaderboardLoaded(leaderboard::Track, Result<leaderboard::Board, String>),
     /// Read this chart (md5) to work out its leaderboard hashes.
     FindScores(String),
+    /// A leaderboard score was clicked: show its card. Then its picture (with its score id).
+    OpenScore(Box<open_chl_api::Score>),
+    ScoreDrawn(u64, Option<Arc<players::score_card::Picture>>),
+    SaveScore,
+    CopyScore,
+    /// What copying or saving a card did (its score id; None: not saved after all).
+    ScoreNote(u64, Option<Result<String, String>>),
+    CloseScore,
     HashesFound(String, Result<trackhash::Computed, String>),
     /// A search result read for the Fretwork or no FC filter (md5, reading).
     FwRated(String, Result<trackhash::Computed, String>),
@@ -1040,6 +1050,7 @@ impl App {
             show_changelog: false,
             fw: Default::default(),
             boards: HashMap::new(),
+            score_card: None,
             board_pick: None,
             hashes: HashMap::new(),
             library: HashMap::new(),
@@ -1218,6 +1229,9 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         let modifiers = iced::event::listen_with(|e, _, _| match e {
             iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(m)) => Some(Message::ModifiersChanged(m)),
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), ..
+            }) => Some(Message::CloseScore),
             iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
             // Chart files dragged onto the window (drop_install.rs).
             iced::Event::Window(iced::window::Event::FileHovered(_)) => Some(Message::FileHovered),
@@ -3091,6 +3105,25 @@ impl App {
                 Task::none()
             }
             Message::FindScores(md5) => self.find_scores(md5),
+            Message::OpenScore(s) => self.open_score(*s),
+            Message::ScoreDrawn(id, picture) => {
+                if let Some(c) = self.score_card.as_mut().filter(|c| c.score.score_id == id) {
+                    c.drawn(picture);
+                }
+                Task::none()
+            }
+            Message::SaveScore => self.save_score(),
+            Message::CopyScore => self.copy_score(),
+            Message::ScoreNote(id, r) => {
+                if let Some(c) = self.score_card.as_mut().filter(|c| c.score.score_id == id) {
+                    c.note = r;
+                }
+                Task::none()
+            }
+            Message::CloseScore => {
+                self.score_card = None;
+                Task::none()
+            }
             Message::FwRated(md5, result) => self.fw_rated(md5, result),
             Message::FcChecked(key, result) => self.fc_checked(key, result),
             Message::HashesFound(md5, result) => {
@@ -3931,7 +3964,7 @@ impl App {
         let advanced =
             if self.advanced_open && self.screen == Screen::Browse { self.advanced.view().map(Message::Advanced) } else { none() };
         let base = column![self.view_topbar(), advanced, offer, body];
-        iced::widget::stack![base, self.view_corner().unwrap_or_else(none)].into()
+        iced::widget::stack![base, self.view_corner().unwrap_or_else(none), self.view_score().unwrap_or_else(none)].into()
     }
 
     /// The page tabs, in the title bar (nothing while first-run setup is showing).
