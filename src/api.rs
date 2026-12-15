@@ -219,6 +219,10 @@ pub struct AdvancedFilters {
 }
 
 impl AdvancedFilters {
+    fn texts_mut(&mut self) -> [&mut TextFilter; 6] {
+        [&mut self.name, &mut self.artist, &mut self.album, &mut self.genre, &mut self.year, &mut self.charter]
+    }
+
     /// The first filter RhythmVerse's chart list can't answer (it only has names, length,
     /// difficulties and dates), for "RhythmVerse charts are hidden: … isn't available".
     pub fn rv_unsupported(&self) -> Option<&'static str> {
@@ -592,12 +596,80 @@ pub fn strip_tags(s: &str) -> String {
     out.trim().to_string()
 }
 
+/// Whether a search is only symbols ("\u{2020}", "???"). Encore drops those when it looks for words,
+/// which leaves an empty search that finds every chart.
+fn only_symbols(q: &str) -> bool {
+    let q = q.trim();
+    !q.is_empty() && q != "*" && !q.chars().any(char::is_alphanumeric)
+}
+
+/// A search with the crosses people type (\u{271e} \u{271d} \u{271f}) as the dagger charts are listed with (Justice's
+/// album \u{2020}); None when it has none.
+pub fn with_daggers(q: &str) -> Option<String> {
+    const CROSSES: [char; 3] = ['\u{271e}', '\u{271d}', '\u{271f}'];
+    q.contains(CROSSES).then(|| q.replace(CROSSES, "\u{2020}"))
+}
+
+/// Charts whose name, artist, album or charter is exactly `value` (the only way Encore finds
+/// symbols), in that order.
+async fn search_exact(value: &str, common: &Common) -> Result<SearchResponse, String> {
+    let is = |v: &str| TextFilter { value: v.to_string(), exact: true, exclude: false };
+    let fields = [
+        AdvancedFilters { name: is(value), ..Default::default() },
+        AdvancedFilters { artist: is(value), ..Default::default() },
+        AdvancedFilters { album: is(value), ..Default::default() },
+        AdvancedFilters { charter: is(value), ..Default::default() },
+    ];
+    let pages = futures::future::try_join_all(
+        fields.iter().map(|f| async move { post_search("search/advanced", &AdvancedRequest { filters: f, common: common.clone() }).await }),
+    )
+    .await?;
+    Ok(merge(pages))
+}
+
+/// Pages of several searches as one, each chart once.
+fn merge(pages: Vec<SearchResponse>) -> SearchResponse {
+    // All of it here: count what's left without the repeats.
+    let whole = pages.iter().all(|p| p.found <= p.data.len() as u64);
+    let found: u64 = pages.iter().map(|p| p.found).sum();
+    let mut seen = std::collections::HashSet::new();
+    let data: Vec<Arc<Chart>> = pages.into_iter().flat_map(|p| p.data).filter(|c| seen.insert(c.md5.clone())).collect();
+    SearchResponse { found: if whole { data.len() as u64 } else { found }, data }
+}
+
 pub async fn search(query: String, common: Common) -> Result<SearchResponse, String> {
+    if only_symbols(&query) {
+        // (Without the invisible "draw it as text / as an emoji" mark some keyboards add.)
+        let q = query.trim().replace(['\u{fe0e}', '\u{fe0f}'], "");
+        let r = search_exact(&q, &common).await?;
+        return match with_daggers(&q) {
+            Some(q) if r.found == 0 => search_exact(&q, &common).await,
+            _ => Ok(r),
+        };
+    }
     let body = SearchRequest { search: if query.trim().is_empty() { "*" } else { query.trim() }, common };
     post_search("search", &body).await
 }
 
 pub async fn advanced_search(filters: Arc<AdvancedFilters>, common: Common) -> Result<SearchResponse, String> {
+    let mut filters = Arc::unwrap_or_clone(filters);
+    // Encore only finds symbols as an exact match (see `only_symbols`).
+    let mut daggers = false;
+    for f in filters.texts_mut().into_iter().filter(|f| only_symbols(&f.value)) {
+        f.exact = true;
+        match with_daggers(&f.value) {
+            // Left out: the way charts are listed is the one that matters.
+            Some(v) if f.exclude => f.value = v,
+            v => daggers |= v.is_some(),
+        }
+    }
+    let r = post_search("search/advanced", &AdvancedRequest { filters: &filters, common: common.clone() }).await?;
+    if !daggers || r.found > 0 {
+        return Ok(r);
+    }
+    for f in filters.texts_mut().into_iter().filter(|f| only_symbols(&f.value)) {
+        f.value = with_daggers(&f.value).unwrap_or_else(|| f.value.clone());
+    }
     post_search("search/advanced", &AdvancedRequest { filters: &filters, common }).await
 }
 
@@ -671,6 +743,40 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn symbols_are_searched_for_exactly() {
+        for q in ["\u{271e}", " \u{2020}\u{2020}\u{2020} ", "???", "\u{2665}\u{fe0f}"] {
+            assert!(only_symbols(q), "{q}");
+        }
+        // Words in any script, with or without symbols, are searched for as before; so is "all".
+        for q in ["", "*", "\u{3c9}", "+44", "Justice \u{2020}", "\u{6771}\u{65b9}"] {
+            assert!(!only_symbols(q), "{q}");
+        }
+        assert_eq!(with_daggers("\u{271e}\u{271d} a"), Some("\u{2020}\u{2020} a".into()));
+        assert_eq!(with_daggers("\u{2020}"), None);
+    }
+
+    #[test]
+    fn merged_searches_list_each_chart_once() {
+        let page = |found, ids: &[&str]| SearchResponse { found, data: ids.iter().map(|i| Arc::new(Chart { md5: i.to_string(), ..Default::default() })).collect() };
+        let r = merge(vec![page(2, &["a", "b"]), page(0, &[]), page(2, &["b", "c"])]);
+        assert_eq!((r.found, r.data.iter().map(|c| c.md5.as_str()).collect::<Vec<_>>()), (3, vec!["a", "b", "c"]));
+        // More pages to come: what Encore counts.
+        assert_eq!(merge(vec![page(60, &["a"]), page(1, &["b"])]).found, 61);
+    }
+
+    /// Not a check: the real searches (TRUSS_SEARCH=<text>).
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn live_symbols() {
+        let q = std::env::var("TRUSS_SEARCH").unwrap();
+        let c = || Common::new(1, None, None, None);
+        let show = |r: SearchResponse| (r.found, r.data.iter().take(3).map(|c| format!("{:?} {:?} {:?}", c.name, c.artist, c.album)).collect::<Vec<_>>());
+        println!("SEARCH {:?}", show(search(q.clone(), c()).await.unwrap()));
+        let f = AdvancedFilters { album: TextFilter { value: q, ..Default::default() }, ..Default::default() };
+        println!("ALBUM {:?}", show(advanced_search(Arc::new(f), c()).await.unwrap()));
+    }
+
     #[test]
     fn chart_hash_takes_links_and_bare_hashes() {
         let h = "0123456789abcdef0123456789ABCDEF";
