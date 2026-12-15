@@ -342,8 +342,16 @@ pub fn search(
     let like = |w: &str| format!("%{}%", w.replace(['%', '_'], ""));
     let mut sql_where = Vec::new();
     for w in query.split_whitespace() {
-        let n = param(Box::new(like(w)));
-        sql_where.push(format!("(name LIKE ?{n} OR artist LIKE ?{n} OR album LIKE ?{n} OR charter LIKE ?{n})"));
+        // (A typed cross finds the dagger too.)
+        let any = std::iter::once(w.to_string())
+            .chain(crate::api::with_daggers(w))
+            .map(|w| {
+                let n = param(Box::new(like(&w)));
+                format!("name LIKE ?{n} OR artist LIKE ?{n} OR album LIKE ?{n} OR charter LIKE ?{n}")
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        sql_where.push(format!("({any})"));
     }
     if let Some(a) = advanced {
         for (col, f) in [
