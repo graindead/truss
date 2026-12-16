@@ -3,6 +3,12 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.54
+
+- **Fixed:** a chart preview kept playing for a while after closing Truss.
+- **Fixed:** a preview playing in Library kept going when you jumped to Browse by searching or
+  opening Advanced.
+
 ## v0.1.53
 
 - **Score cards:** click any score on a leaderboard to see its card: what was played and how, the
