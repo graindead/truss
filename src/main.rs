@@ -166,6 +166,8 @@ fn main() -> iced::Result {
             transparent,
             // Truss draws its own title bar (title_bar.rs).
             decorations: false,
+            // Truss closes it itself, once a playing preview is stopped (Message::TitleBar).
+            exit_on_close_request: false,
             ..Default::default()
         })
         .antialiasing(false)
@@ -1233,6 +1235,8 @@ impl App {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), ..
             }) => Some(Message::CloseScore),
             iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
+            // Closed from the taskbar or with Alt+F4: the same as the title bar's ×.
+            iced::Event::Window(iced::window::Event::CloseRequested) => Some(Message::TitleBar(title_bar::Msg::Close)),
             // Chart files dragged onto the window (drop_install.rs).
             iced::Event::Window(iced::window::Event::FileHovered(_)) => Some(Message::FileHovered),
             iced::Event::Window(iced::window::Event::FilesHoveredLeft) => Some(Message::FilesHoveredLeft),
@@ -1423,7 +1427,7 @@ impl App {
     /// Shows charts like `c` in Browse.
     fn start_like(&mut self, c: &Chart, ratings: &[(String, fretwork::Rating)]) -> Task<Message> {
         self.like_reading = None;
-        let show = if self.screen != Screen::Browse { self.update(Message::ShowScreen(Screen::Browse)) } else { Task::none() };
+        let show = self.go_to_browse();
         Task::batch([show, self.fw_start_like(c, ratings)])
     }
 
@@ -2319,6 +2323,11 @@ impl App {
         }
     }
 
+    /// Changes to Browse the usual way if another tab is open (a preview there stops).
+    fn go_to_browse(&mut self) -> Task<Message> {
+        if self.screen == Screen::Browse { Task::none() } else { self.update(Message::ShowScreen(Screen::Browse)) }
+    }
+
     /// Closes the preview (stopping audio).
     fn close_preview(&mut self) -> Task<Message> {
         ch_sprites::release_chart_textures();
@@ -2349,7 +2358,7 @@ impl App {
             Message::RefreshResults => {
                 // From another tab: go to Browse the usual way (a preview there stops, as when
                 // changing tabs).
-                let show = if self.screen != Screen::Browse { self.update(Message::ShowScreen(Screen::Browse)) } else { Task::none() };
+                let show = self.go_to_browse();
                 #[cfg(feature = "rhythmverse")]
                 let sync = if self.rv_enabled() { self.rv_start_sync() } else { Task::none() };
                 #[cfg(not(feature = "rhythmverse"))]
@@ -2391,12 +2400,12 @@ impl App {
             }
             Message::ToggleAdvanced => {
                 self.advanced_open = !self.advanced_open;
-                self.screen = Screen::Browse;
+                let show = self.go_to_browse();
                 // Opening it works out your level (for its "my level" pill) if that isn't known yet.
                 if self.advanced_open && self.advanced.my_level.is_none() {
-                    return Task::batch([self.fetch_scores(), self.rate_library()]);
+                    return Task::batch([show, self.fetch_scores(), self.rate_library()]);
                 }
-                Task::none()
+                show
             }
             Message::Advanced(advanced::Msg::Close) => {
                 self.advanced_open = false;
@@ -2424,12 +2433,12 @@ impl App {
             Message::AdvancedDebounced(_) => Task::none(),
             Message::QueryChanged(q) => {
                 self.query = q;
-                self.screen = Screen::Browse;
+                let show = self.go_to_browse();
                 // Typing in the main box switches back to quick search.
                 self.active_advanced = None;
                 self.generation += 1;
                 let g = self.generation;
-                Task::perform(tokio::time::sleep(Duration::from_millis(220)), move |_| Message::Debounced(g))
+                Task::batch([show, Task::perform(tokio::time::sleep(Duration::from_millis(220)), move |_| Message::Debounced(g))])
             }
             Message::ClearSearch => {
                 let cleared = self.update(Message::QueryChanged(String::new()));
@@ -2443,10 +2452,10 @@ impl App {
             }
             Message::SearchFor(q) => {
                 self.query = q;
-                self.screen = Screen::Browse;
+                let show = self.go_to_browse();
                 self.active_advanced = None;
                 self.generation += 1;
-                self.search(false)
+                Task::batch([show, self.search(false)])
             }
             Message::InstrumentPicked(o) => {
                 self.settings.instrument = o.key.map(String::from);
@@ -3075,7 +3084,12 @@ impl App {
                 self.win = size;
                 title_bar::TitleBar::check_maximized().map(Message::TitleBar)
             }
-            Message::TitleBar(m) => self.title_bar.update(m),
+            Message::TitleBar(m) => {
+                // Truss waits for background work to finish after its window closes, so the
+                // preview is stopped first.
+                let stop = if matches!(m, title_bar::Msg::Close) { self.close_preview() } else { Task::none() };
+                Task::batch([stop, self.title_bar.update(m)])
+            }
             Message::ModifiersChanged(m) => {
                 self.modifiers = m;
                 Task::none()
