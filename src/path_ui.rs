@@ -1,7 +1,7 @@
 //! Tools > Star Power paths: finds the best Star Power path for a library chart with the
 //! CHOpt port (`crate::chopt`) and shows CHOpt's summary and path image.
 
-use crate::chopt::{self, Difficulty, Instrument, Options, Output, Song};
+use crate::chopt::{self, Difficulty, Instrument, Options, Output, Song, Version};
 use crate::library::LocalChart;
 use crate::settings::Settings;
 use iced::widget::{button, column, container, image, pick_list, row, rule, scrollable, slider, text, text_input, toggler};
@@ -14,11 +14,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const ROWS_PER_STRIP: u32 = 20;
 
 /// What path image files are called until the player changes it.
-pub const DEFAULT_NAME: &str = "{artist} - {name} path";
+pub const DEFAULT_NAME: &str = "{artist} - {name} path [{settings}]";
+/// What that was before the settings were in it.
+pub const FIRST_DEFAULT_NAME: &str = "{artist} - {name} path";
 
 /// What can go in a path image's name: the tag, and its button. Settings spell themselves out
 /// ("50% squeeze"); `settings` is every one that isn't at its usual value.
-const TAGS: [(&str, &str); 14] = [
+const TAGS: [(&str, &str); 15] = [
     ("artist", "Artist"),
     ("name", "Song"),
     ("charter", "Charter"),
@@ -33,11 +35,13 @@ const TAGS: [(&str, &str); 14] = [
     ("whammydelay", "Whammy delay"),
     ("speed", "Speed"),
     ("lefty", "Lefty"),
+    ("chopt", "CHOpt version"),
 ];
 
 /// A choice to keep in settings.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Keep {
+    Version(Version),
     Opacity(u32),
     Folder(Option<PathBuf>),
     Name(String),
@@ -68,13 +72,14 @@ fn tidy(mut s: String) -> String {
     }
 }
 
-/// A name template with a tag added at the end, or taken out if it's there.
+/// A name template with a tag added at the end (the settings in brackets), or taken out if it's there.
 fn toggle_tag(template: &str, tag: &str) -> String {
     let tag = format!("{{{tag}}}");
     if template.contains(&tag) {
         return tidy(template.replace(&tag, ""));
     }
     let t = template.trim_end();
+    let tag = if tag == "{settings}" { format!("[{tag}]") } else { tag };
     format!("{t}{}{tag}", if t.is_empty() { "" } else { " " })
 }
 
@@ -88,6 +93,7 @@ fn image_name(template: &str, c: &Named, o: &Options) -> String {
     let lazy = format!("{} ms lazy whammy", o.lazy_whammy_ms);
     let delay = format!("{} ms whammy delay", o.whammy_delay_ms);
     let speed = format!("{}% speed", o.speed);
+    let chopt = format!("CHOpt {}", o.version.number());
     // The name says the speed itself, unless the template does.
     let suffix = format!(" ({}%)", o.speed);
     let says_speed = template.contains("{speed}") || template.contains("{settings}");
@@ -107,6 +113,7 @@ fn image_name(template: &str, c: &Named, o: &Options) -> String {
             "whammydelay" => delay.clone(),
             "speed" => speed.clone(),
             "lefty" => lefty.clone(),
+            "chopt" => chopt.clone(),
             "settings" => {
                 let usual = Options::default();
                 [
@@ -117,6 +124,7 @@ fn image_name(template: &str, c: &Named, o: &Options) -> String {
                     (o.whammy_delay_ms != usual.whammy_delay_ms, &delay),
                     (o.speed != usual.speed, &speed),
                     (o.lefty, &lefty),
+                    (o.version != usual.version, &chopt),
                 ]
                 .into_iter()
                 .filter(|(changed, _)| *changed)
@@ -153,6 +161,11 @@ fn image_name(template: &str, c: &Named, o: &Options) -> String {
     }
     let name = crate::download::sanitize_filename(&out[..end]);
     if name.is_empty() { "path".into() } else { name }
+}
+
+/// The CHOpt version chosen.
+fn version_of(s: &Settings) -> Version {
+    if s.chopt_1_13 { Version::V1_13 } else { Version::V1_19 }
 }
 
 /// Where path images go: the chosen folder, or Pictures\Truss (the Photos app can't open images
@@ -192,6 +205,8 @@ pub struct PathTool {
     chart: Option<Arc<LocalChart>>,
     song: Option<Result<Arc<Song>, String>>,
     loading: bool,
+    /// Find the path again once the chart's been read: the CHOpt version changed with one showing.
+    rerun: bool,
     opts: Options,
     speed: String,
     lazy: String,
@@ -209,7 +224,9 @@ pub enum Msg {
     Query(String),
     Pick(Arc<LocalChart>),
     Change,
-    Loaded(Result<Arc<Song>, String>),
+    Version(Version),
+    /// The chart, read for this CHOpt version.
+    Loaded(Version, Result<Arc<Song>, String>),
     Instrument(Instrument),
     Difficulty(Difficulty),
     Precision(bool),
@@ -241,8 +258,8 @@ pub enum Msg {
     ToggleTag(&'static str),
 }
 
-/// Reads a library chart's notes and song.ini (folder or .sng). Read only.
-fn load_chart(c: &LocalChart) -> Result<Song, String> {
+/// Reads a library chart's notes and song.ini (folder or .sng) as a CHOpt version does. Read only.
+fn load_chart(c: &LocalChart, version: Version) -> Result<Song, String> {
     let file = c.chart_file.clone().ok_or("This chart has no notes file.")?;
     let is_midi = file.to_ascii_lowercase().ends_with(".mid");
     let (notes, ini) = if c.is_sng() {
@@ -258,7 +275,7 @@ fn load_chart(c: &LocalChart) -> Result<Song, String> {
             .unwrap_or_default();
         (notes, ini)
     };
-    chopt::load(&notes, is_midi, &ini)
+    chopt::load(&notes, is_midi, &ini, version)
 }
 
 fn render_strips(out: &Output) -> Vec<image::Handle> {
@@ -313,6 +330,19 @@ impl PathTool {
         .and_then(Task::done)
     }
 
+    /// Reads the chosen chart for the chosen CHOpt version.
+    fn read_chart(&mut self) -> Task<Msg> {
+        let Some(c) = self.chart.clone() else { return Task::none() };
+        self.loading = true;
+        let version = self.opts.version;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || load_chart(&c, version).map(Arc::new)).await.map_err(|e| e.to_string()).and_then(|r| r)
+            },
+            move |r| Msg::Loaded(version, r),
+        )
+    }
+
     /// The options with the typed numbers read in.
     fn typed_options(&self) -> Options {
         Options {
@@ -327,6 +357,7 @@ impl PathTool {
     pub fn update(&mut self, m: Msg, s: &Settings) -> (Task<Msg>, Option<Keep>) {
         let keep = match &m {
             Msg::OpacitySet if self.opts.activation_opacity != s.chopt_activation_opacity => Some(Keep::Opacity(self.opts.activation_opacity)),
+            Msg::Version(v) if *v != version_of(s) => Some(Keep::Version(*v)),
             Msg::FolderPicked(Some(f)) => Some(Keep::Folder(Some(f.clone()))),
             Msg::ResetFolder => Some(Keep::Folder(None)),
             Msg::Name(n) => Some(Keep::Name(n.clone())),
@@ -350,17 +381,24 @@ impl PathTool {
                 self.result = None;
                 self.opened = None;
                 self.saved = None;
-                self.loading = true;
+                self.rerun = false;
+                self.opts.version = version_of(s);
                 if self.speed.is_empty() {
                     self.opts.activation_opacity = s.chopt_activation_opacity.min(100);
                     self.reset_inputs();
                 }
-                return Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || load_chart(&c).map(Arc::new)).await.map_err(|e| e.to_string()).and_then(|r| r)
-                    },
-                    Msg::Loaded,
-                );
+                return self.read_chart();
+            }
+            Msg::Version(v) => {
+                if v == self.opts.version || self.chart.is_none() {
+                    return Task::none();
+                }
+                // The versions read charts differently, so it's read again, then the path that
+                // was showing (or being found) is found again.
+                self.rerun |= self.running.is_some() || self.result.is_some();
+                self.stop();
+                self.opts.version = v;
+                return self.read_chart();
             }
             Msg::Change => {
                 self.stop();
@@ -370,7 +408,10 @@ impl PathTool {
                 self.opened = None;
                 self.saved = None;
             }
-            Msg::Loaded(r) => {
+            Msg::Loaded(version, r) => {
+                if version != self.opts.version {
+                    return Task::none();
+                }
                 self.loading = false;
                 if let Ok(song) = &r {
                     // Keep the chosen part when the chart has it, else its first part.
@@ -388,6 +429,9 @@ impl PathTool {
                     }
                 }
                 self.song = Some(r);
+                if std::mem::take(&mut self.rerun) {
+                    return self.update_inner(Msg::Run, s);
+                }
             }
             Msg::Instrument(i) => {
                 self.opts.instrument = i;
@@ -544,7 +588,12 @@ impl PathTool {
     pub fn view<'a>(&'a self, catalog: &'a [Arc<LocalChart>], settings: &'a Settings) -> Element<'a, Msg> {
         let mut left = column![
             text("Pathing").size(15).font(crate::BOLD),
-            text(format!("Paths generated by CHOpt {}", chopt::VERSION)).size(12),
+            row![
+                text("Paths generated by CHOpt").size(12).width(Length::Fill),
+                pick_list(Version::ALL, Some(version_of(settings)), Msg::Version).text_size(12).padding([4, 8]),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         ]
         .spacing(10)
         .width(340);
@@ -614,7 +663,7 @@ impl PathTool {
             Some(Ok(res)) => {
                 let mut top = column![
                     row![
-                        text(format!("Found in {:.2} s", res.seconds)).size(12).width(Length::Fill),
+                        text(format!("Found in {:.2} s with CHOpt {}", res.seconds, res.opts.version.number())).size(12).width(Length::Fill),
                         button(text("Open image").size(13)).padding([6, 12]).style(crate::style::secondary).on_press(Msg::Open),
                         button(text("Save image…").size(13)).padding([6, 12]).on_press(Msg::Save),
                     ]
@@ -765,7 +814,7 @@ mod tests {
             }
         }
         chart.push_str("}\n");
-        let song = chopt::load(chart.as_bytes(), false, b"").unwrap();
+        let song = chopt::load(chart.as_bytes(), false, b"", Version::default()).unwrap();
         let output = chopt::run(song, &Options::default(), &AtomicBool::new(false)).unwrap();
         let picture = |percent: u32| {
             let mut img = output.image.clone();
@@ -809,9 +858,13 @@ mod tests {
         let chart = |name| Named { artist: "AC/DC", name, charter: "<color=#ff0000>Me</color>", score: Some(123456) };
         let name = |t: &str, o: &Options| image_name(t, &chart(if o.speed == 100 { "Song: One" } else { "Song: One (120%)" }), o);
         assert_eq!(name(DEFAULT_NAME, &usual), "AC／DC - Song꞉ One path");
+        assert_eq!(name(DEFAULT_NAME, &custom), "AC／DC - Song꞉ One path [precision, 50% squeeze, 120% speed]");
         // Left empty, it's the usual name; the speed shows unless the template has it.
-        assert_eq!(name(" ", &custom), "AC／DC - Song꞉ One (120%) path");
+        assert_eq!(name(" ", &custom), "AC／DC - Song꞉ One path [precision, 50% squeeze, 120% speed]");
+        assert_eq!(name(FIRST_DEFAULT_NAME, &custom), "AC／DC - Song꞉ One (120%) path");
         assert_eq!(name("{name} [{settings}]", &custom), "Song꞉ One [precision, 50% squeeze, 120% speed]");
+        let old = Options { version: Version::V1_13, ..Options::default() };
+        assert_eq!(name("{name} [{settings}]", &old), "Song꞉ One [CHOpt 1.13.2]");
         // Nothing changed: no empty brackets or stray dashes left.
         assert_eq!(name("{name} [{settings}]", &usual), "Song꞉ One");
         assert_eq!(name("{precision} - {name} - {lefty} - {score}", &usual), "Song꞉ One - 123456");
@@ -829,10 +882,13 @@ mod tests {
     #[test]
     fn a_tag_button_adds_its_tag_then_takes_it_out() {
         let added = toggle_tag(DEFAULT_NAME, "score");
-        assert_eq!(added, "{artist} - {name} path {score}");
+        assert_eq!(added, "{artist} - {name} path [{settings}] {score}");
         assert_eq!(toggle_tag(&added, "score"), DEFAULT_NAME);
         // No stray separators or brackets where it was.
-        assert_eq!(toggle_tag(DEFAULT_NAME, "artist"), "{name} path");
+        assert_eq!(toggle_tag(DEFAULT_NAME, "artist"), "{name} path [{settings}]");
+        // The settings go out with their brackets, and come back with them.
+        assert_eq!(toggle_tag(DEFAULT_NAME, "settings"), FIRST_DEFAULT_NAME);
+        assert_eq!(toggle_tag(FIRST_DEFAULT_NAME, "settings"), DEFAULT_NAME);
         assert_eq!(toggle_tag("{name} [{settings}]", "settings"), "{name}");
         assert_eq!(toggle_tag("{name} [{squeeze}, {speed}, {lefty}]", "speed"), "{name} [{squeeze}, {lefty}]");
         assert_eq!(toggle_tag("{name} [{squeeze}, {speed}]", "squeeze"), "{name} [{speed}]");
@@ -840,6 +896,28 @@ mod tests {
         assert_eq!(toggle_tag("{name} {speed} {speed}", "speed"), "{name}");
         assert_eq!(toggle_tag("{name}", "name"), "");
         assert_eq!(toggle_tag("", "name"), "{name}");
+    }
+
+    #[test]
+    fn changing_the_chopt_version_reads_the_chart_again_then_finds_the_path() {
+        let chart = "[Song]\n{\n  Resolution = 192\n}\n[SyncTrack]\n{\n  0 = TS 4\n  0 = B 120000\n}\n[ExpertSingle]\n{\n  0 = N 0 0\n}\n";
+        let song = |v| Ok(Arc::new(chopt::load(chart.as_bytes(), false, b"", v).unwrap()));
+        let mut s = Settings::default();
+        let mut tool = PathTool { chart: Some(Arc::new(crate::library::test_chart("Me", "Test", 0))), song: Some(song(Version::V1_19)), ..Default::default() };
+        tool.result = Some(Err("a path".into()));
+        assert_eq!(tool.update(Msg::Version(Version::V1_13), &s).1, Some(Keep::Version(Version::V1_13)));
+        s.chopt_1_13 = true;
+        // A chart still being read for the other version is dropped.
+        let _ = tool.update(Msg::Loaded(Version::V1_19, song(Version::V1_19)), &s);
+        assert!(tool.running.is_none());
+        let _ = tool.update(Msg::Loaded(Version::V1_13, song(Version::V1_13)), &s);
+        assert!(tool.running.is_some(), "the path showing is found again");
+        assert_eq!(tool.song.as_ref().unwrap().as_ref().unwrap().version, Version::V1_13);
+        // With no path showing, nothing's found until it's asked for.
+        let mut tool = PathTool { chart: Some(Arc::new(crate::library::test_chart("Me", "Test", 0))), ..Default::default() };
+        let _ = tool.update(Msg::Version(Version::V1_13), &s);
+        let _ = tool.update(Msg::Loaded(Version::V1_13, song(Version::V1_13)), &s);
+        assert!(tool.running.is_none() && tool.song.is_some());
     }
 
     #[test]
@@ -854,6 +932,6 @@ mod tests {
         s.path_image_folder = Some("D:/Paths".into());
         assert_eq!(image_folder(&s), Some("D:/Paths".into()));
         assert_eq!(tool.update(Msg::ResetFolder, &s).1, Some(Keep::Folder(None)));
-        assert_eq!(tool.update(Msg::ToggleTag("settings"), &s).1, Some(Keep::Name(format!("{DEFAULT_NAME} {{settings}}"))));
+        assert_eq!(tool.update(Msg::ToggleTag("settings"), &s).1, Some(Keep::Name(FIRST_DEFAULT_NAME.into())));
     }
 }

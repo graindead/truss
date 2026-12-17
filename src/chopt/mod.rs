@@ -12,9 +12,6 @@
 //! Star Power path optimiser: a Rust port of CHOpt's Clone Hero engine for five-fret
 //! instruments. Finds the activations that score the most and draws the path as an image.
 
-/// The CHOpt release this port matches.
-pub const VERSION: &str = "1.19";
-
 mod builder;
 pub mod draw;
 mod engine;
@@ -27,6 +24,7 @@ mod sprites;
 mod time;
 
 pub use builder::PathImage;
+pub use engine::Version;
 pub use song::{Difficulty, Instrument, Song};
 
 use std::sync::atomic::AtomicBool;
@@ -34,6 +32,8 @@ use std::sync::atomic::AtomicBool;
 /// Which game rules and how the player plays (all as in CHOpt's options).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
+    /// The CHOpt release to match. A song is read for one (see `load`), and its paths are too.
+    pub version: Version,
     pub instrument: Instrument,
     pub difficulty: Difficulty,
     /// Clone Hero's precision mode (tighter timing windows).
@@ -58,6 +58,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
+            version: Version::default(),
             instrument: Instrument::Guitar,
             difficulty: Difficulty::Expert,
             precision: false,
@@ -80,20 +81,21 @@ pub struct Output {
     pub image: PathImage,
 }
 
-/// Reads a chart: `notes` is a notes.chart or notes.mid, `ini` the song.ini (may be empty).
-pub fn load(notes: &[u8], is_midi: bool, ini: &[u8]) -> Result<Song, String> {
+/// Reads a chart as this CHOpt release does: `notes` is a notes.chart or notes.mid, `ini` the
+/// song.ini (may be empty).
+pub fn load(notes: &[u8], is_midi: bool, ini: &[u8], version: Version) -> Result<Song, String> {
     let meta = song::parse_ini(ini);
-    if is_midi { song::parse_midi(notes, &meta) } else { song::parse_chart(notes, &meta) }
+    if is_midi { song::parse_midi(notes, &meta, version) } else { song::parse_chart(notes, &meta, version) }
 }
 
-/// Finds the best path. `cancel` stops it early (returning an error).
+/// Finds the best path, by the rules the song was read for. `cancel` stops it early (returning an error).
 pub fn run(mut song: Song, opts: &Options, cancel: &AtomicBool) -> Result<Output, String> {
     let Some(track) = song.tracks.get(&(opts.instrument, opts.difficulty)).cloned() else {
         return Err(format!("This chart has no {} {} part.", opts.difficulty, opts.instrument));
     };
     let speed = (opts.speed.clamp(5, 5000) / 5 * 5) as i32;
     song.speedup(speed);
-    let engine = engine::Engine::clone_hero(opts.precision);
+    let engine = engine::Engine::clone_hero(opts.precision, song.version);
     let mut settings = points::PathingSettings::new(engine);
     settings.squeeze = (opts.squeeze.min(100) as f64 / 100.0).max(0.001);
     // Independent of squeeze, as in CHOpt.
@@ -107,7 +109,10 @@ pub fn run(mut song: Song, opts: &Options, cancel: &AtomicBool) -> Result<Output
     let mut image = PathImage::new(&song, &track, &format!("{} {}", opts.difficulty, opts.instrument), opts.lefty);
     image.set_activation_opacity(opts.activation_opacity);
     let processed = processed::ProcessedSong::new(&track, &time_map, &[], &settings);
-    let path = optimiser::Optimiser::new(&processed, cancel, settings.whammy_delay).optimal_path().ok_or("Cancelled")?;
+    let optimiser = optimiser::Optimiser::new(&processed, cancel, &settings);
+    let Some(path) = optimiser.optimal_path() else {
+        return Err(if optimiser.gave_up() { "This chart has too many possible paths to look through." } else { "Cancelled" }.into());
+    };
     let summary = processed.path_summary(&path);
     image.add_sp_phrases(&track, &tm, &[]);
     image.add_sp_acts(&processed.points, &tm, &path);

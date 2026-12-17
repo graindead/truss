@@ -34,7 +34,8 @@ impl SpBar {
 
 #[derive(Debug, Clone, Copy)]
 struct SpSustain {
-    note_position: i32,
+    /// Where its note is: in ticks, or in beats by the 1.13.2 rules (see `note_position`).
+    note_position: f64,
     whammy_start: SpPosition,
     whammy_end: SpPosition,
     burst_position: SpPosition,
@@ -54,6 +55,8 @@ pub struct SpData {
     initial_guesses: Vec<usize>,
     sp_gain_rate: f64,
     default_net_sp_gain_rate: f64,
+    /// CHOpt 1.13.2's rules: overlapping sustains count as one, with no bursts.
+    old_rules: bool,
 }
 
 fn is_note_part_of_phrase(track: &NoteTrack, note: &Note) -> bool {
@@ -132,7 +135,7 @@ fn whammy_spans(track: &NoteTrack, s: &PathingSettings, tm: &SpTimeMap) -> Vec<S
                 burst.sp_measure = tm.beats_to_sp_measures(burst.beat);
             }
             spans.push(SpSustain {
-                note_position: note.position,
+                note_position: note.position as f64,
                 whammy_start,
                 whammy_end,
                 burst_position: burst,
@@ -141,6 +144,42 @@ fn whammy_spans(track: &NoteTrack, s: &PathingSettings, tm: &SpTimeMap) -> Vec<S
         }
     }
     spans
+}
+
+/// CHOpt 1.13.2's whammy: one stretch for each run of overlapping Star Power sustains.
+fn merged_whammy_spans(track: &NoteTrack, s: &PathingSettings, tm: &SpTimeMap) -> Vec<SpSustain> {
+    let notes = &track.notes;
+    let seconds = |n: &Note| tm.beats_to_seconds(tm.tick_to_beats(n.position));
+    // (start, end, note), in beats.
+    let mut ranges: Vec<(f64, f64, f64)> = Vec::new();
+    for (i, note) in notes.iter().enumerate().filter(|(_, n)| is_note_part_of_phrase(track, n)) {
+        let t = seconds(note);
+        let early_gap = if i > 0 { t - seconds(&notes[i - 1]) } else { f64::INFINITY };
+        let late_gap = notes.get(i + 1).map_or(f64::INFINITY, |n| seconds(n) - t);
+        let early_window = s.engine.early_timing_window(early_gap, late_gap) * s.early_whammy;
+        let start = tm.seconds_to_beats(t - early_window + s.lazy_whammy + s.video_lag);
+        for &length in note.lengths.iter().filter(|l| **l > 0) {
+            let end = tm.tick_to_beats(note.position + length);
+            if start < end {
+                ranges.push((start, end, tm.tick_to_beats(note.position)));
+            }
+        }
+    }
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2)));
+    let mut merged: Vec<(f64, f64, f64)> = Vec::new();
+    for r in ranges {
+        match merged.last_mut() {
+            Some(m) if r.0 <= m.1 => m.1 = m.1.max(r.1),
+            _ => merged.push(r),
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(start, end, note)| {
+            let end = tm.pos(end);
+            SpSustain { note_position: note, whammy_start: tm.pos(start), whammy_end: end, burst_position: end, releasable_for_burst: false }
+        })
+        .collect()
 }
 
 impl SpData {
@@ -156,12 +195,18 @@ impl SpData {
                 BeatRate { position: tm.tick_to_beats(ts.position), net_sp_gain_rate: gain - 1.0 / (MEASURES_PER_BAR * measure_rate) }
             })
             .collect();
-        let mut sustains = whammy_spans(track, s, time_map);
-        for sus in &mut sustains {
-            let secs = time_map.beats_to_seconds(sus.whammy_start.beat) + s.lazy_whammy + s.video_lag;
-            sus.whammy_start = time_map.pos(time_map.seconds_to_beats(secs));
-        }
-        sustains.retain(|s| s.whammy_start.beat < s.whammy_end.beat);
+        let old_rules = engine.version.is_old();
+        let sustains = if old_rules {
+            merged_whammy_spans(track, s, time_map)
+        } else {
+            let mut sustains = whammy_spans(track, s, time_map);
+            for sus in &mut sustains {
+                let secs = time_map.beats_to_seconds(sus.whammy_start.beat) + s.lazy_whammy + s.video_lag;
+                sus.whammy_start = time_map.pos(time_map.seconds_to_beats(secs));
+            }
+            sustains.retain(|s| s.whammy_start.beat < s.whammy_end.beat);
+            sustains
+        };
         let mut d = SpData {
             beat_rates,
             sustains,
@@ -169,6 +214,7 @@ impl SpData {
             initial_guesses: Vec::new(),
             sp_gain_rate: gain,
             default_net_sp_gain_rate: gain - 1.0 / 32.0,
+            old_rules,
         };
         if d.sustains.is_empty() {
             return d;
@@ -307,9 +353,21 @@ impl SpData {
         (end - start) * self.sp_gain_rate
     }
 
-    /// Whammy available in [start, end) from notes before `note_pos`.
-    pub fn available_whammy(&self, mut start: f64, end: f64, note_pos: i32) -> f64 {
+    /// What `available_whammy` takes for a note at this beat.
+    pub fn note_position(&self, time_map: &SpTimeMap, beat: f64) -> f64 {
+        if self.old_rules { beat } else { time_map.beats_to_ticks(beat) as f64 }
+    }
+
+    /// Whammy available in [start, end) from notes before `note_pos` (see `note_position`).
+    pub fn available_whammy(&self, mut start: f64, end: f64, note_pos: f64) -> f64 {
         let mut total = 0.0;
+        if self.old_rules {
+            // Negative when `start` is after `end`; the caller adds that stretch back.
+            return self.sustains[self.first_sp_sustain_after(start)..]
+                .iter()
+                .take_while(|s| s.whammy_start.beat < end && s.note_position < note_pos)
+                .fold(total, |t, s| t + (s.whammy_end.beat.min(end) - s.whammy_start.beat.max(start)) * self.sp_gain_rate);
+        }
         let mut last_burst = f64::NEG_INFINITY;
         let mut p = self.first_sp_sustain_after(start);
         while p < self.sustains.len() && self.sustains[p].whammy_start.beat < end && self.sustains[p].note_position < note_pos && start < end {
@@ -326,7 +384,7 @@ impl SpData {
     }
 
     pub fn available_whammy_all(&self, start: f64, end: f64) -> f64 {
-        self.available_whammy(start, end, i32::MAX)
+        self.available_whammy(start, end, f64::INFINITY)
     }
 
     pub fn next_whammy_point(&self, pos: f64) -> f64 {

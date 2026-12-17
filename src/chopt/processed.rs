@@ -189,26 +189,26 @@ impl ProcessedSong {
     ) -> (SpBar, SpPosition) {
         const EPS: f64 = 0.0001;
         let act_beat = self.points.get(act_start).position.beat;
-        let note_tick = self.time_map.beats_to_ticks(act_beat);
+        let note_pos = self.sp_data.note_position(&self.time_map, act_beat);
         let mut bar = self.sp_from_phrases(first_point, act_start);
-        bar.max = (bar.max + self.sp_data.available_whammy(start, earliest_potential_pos.beat, note_tick)).min(1.0);
+        bar.max = (bar.max + self.sp_data.available_whammy(start, earliest_potential_pos.beat, note_pos)).min(1.0);
         if bar.full_enough_to_activate() {
             return (bar, earliest_potential_pos);
         }
         let extra = self.values.minimum_to_activate - bar.max;
         let (mut first, mut last) = (earliest_potential_pos.beat, act_beat);
-        if self.sp_data.available_whammy(first, last, note_tick) < extra {
+        if self.sp_data.available_whammy(first, last, note_pos) < extra {
             return (bar, earliest_potential_pos);
         }
         while last - first > EPS {
             let mid = (first + last) * 0.5;
-            if self.sp_data.available_whammy(earliest_potential_pos.beat, mid, note_tick) < extra {
+            if self.sp_data.available_whammy(earliest_potential_pos.beat, mid, note_pos) < extra {
                 first = mid;
             } else {
                 last = mid;
             }
         }
-        bar.max = (bar.max + self.sp_data.available_whammy(earliest_potential_pos.beat, last, note_tick)).min(1.0);
+        bar.max = (bar.max + self.sp_data.available_whammy(earliest_potential_pos.beat, last, note_pos)).min(1.0);
         (bar, self.time_map.pos(last))
     }
 

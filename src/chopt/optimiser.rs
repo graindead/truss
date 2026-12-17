@@ -8,11 +8,24 @@
 //! edges are activations weighted by the points they add. The best path is the heaviest path
 //! through this graph, found depth first with memoised subpath values.
 
+mod old_search;
+
+use super::points::PathingSettings;
 use super::processed::{ActValidity, Activation, ActivationCandidate, Path, ProcessedSong, ProtoActivation};
 use super::sp::SpBar;
 use super::time::SpPosition;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
+/// The most a search may keep before giving up, counted in activations of 16 bytes (so
+/// around 3 GB). The longest full albums stay well below it; a chart that ends on a giant sustain
+/// at 999999 BPM would otherwise go on until the memory ran out.
+const MOST_KEPT: isize = 200_000_000;
+/// What an edge counts as while its state is being worked out, and once it's in the graph.
+const EDGE: isize = 12;
+const GRAPH_EDGE: isize = 6;
+/// How much one state keeps between telling the search.
+const KEPT_STEP: isize = 1024;
 
 #[derive(Debug, Clone, Copy)]
 struct Vertex {
@@ -129,6 +142,8 @@ struct AggEdge {
 struct OutEdgeAggregate {
     edges: Vec<AggEdge>,
     index: HashMap<VertexKey, usize>,
+    /// What's been kept since the search was last told (see `MOST_KEPT`).
+    untold: isize,
 }
 
 impl OutEdgeAggregate {
@@ -136,6 +151,7 @@ impl OutEdgeAggregate {
         match self.index.get(&dest.key()) {
             None => {
                 self.index.insert(dest.key(), self.edges.len());
+                self.untold += EDGE;
                 self.edges.push(AggEdge { dest, weight, acts: act.into_iter().collect() });
             }
             Some(&i) => {
@@ -144,10 +160,12 @@ impl OutEdgeAggregate {
                     return;
                 }
                 if e.weight < weight {
+                    self.untold -= e.acts.len() as isize;
                     e.acts.clear();
                     e.weight = weight;
                 }
                 e.acts.extend(act);
+                self.untold += 1;
             }
         }
     }
@@ -242,6 +260,12 @@ pub struct Optimiser<'a> {
     cancel: &'a AtomicBool,
     whammy_delay: f64,
     next_candidate_points: Vec<usize>,
+    /// Search the way CHOpt 1.13.2 does.
+    old_search: bool,
+    /// How much has been kept so far.
+    kept: AtomicIsize,
+    /// `MOST_KEPT`, or less in tests.
+    pub(super) most: isize,
 }
 
 /// Threads for the search: half the cores (at least one), so games, OBS and the rest of Truss
@@ -260,7 +284,7 @@ fn lower_priority() {
 }
 
 impl<'a> Optimiser<'a> {
-    pub fn new(song: &'a ProcessedSong, cancel: &'a AtomicBool, whammy_delay: f64) -> Self {
+    pub fn new(song: &'a ProcessedSong, cancel: &'a AtomicBool, s: &PathingSettings) -> Self {
         let pts = &song.points.points;
         let n = pts.len();
         let mut next = vec![n; n + 1];
@@ -272,16 +296,35 @@ impl<'a> Optimiser<'a> {
             }
             next[i] = cand;
         }
-        Optimiser { song, cancel, whammy_delay, next_candidate_points: next }
+        Optimiser { song, cancel, whammy_delay: s.whammy_delay, next_candidate_points: next, old_search: s.engine.version.is_old(), kept: AtomicIsize::new(0), most: MOST_KEPT }
     }
 
     fn n(&self) -> usize {
         self.song.points.len()
     }
 
-    /// The best path, or `None` if cancelled.
+    /// Whether the search gave up because there was too much to look through.
+    pub fn gave_up(&self) -> bool {
+        self.kept.load(Ordering::Relaxed) > self.most
+    }
+
+    /// Whether to stop looking: cancelled, or too much kept.
+    fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed) || self.gave_up()
+    }
+
+    /// Counts what's been kept; whether to go on.
+    fn keep(&self, n: isize) -> bool {
+        self.kept.fetch_add(n, Ordering::Relaxed);
+        !self.stopped()
+    }
+
+    /// The best path, or `None` if cancelled (or given up on: see `gave_up`).
     pub fn optimal_path(&self) -> Option<Path> {
         let root = self.advance_graph_vertex(Vertex { point: 0, position: SpPosition::NEG_INF, is_max_sp_vertex: false });
+        if self.old_search {
+            return self.old_optimal_path(root);
+        }
         let graph = self.path_graph(root)?;
         Some(self.optimal_path_from_graph(&graph))
     }
@@ -299,6 +342,7 @@ impl<'a> Optimiser<'a> {
             let results = self.expand(&vertices, &mut scratches)?;
             let mut next = Vec::new();
             for (&id, agg) in frontier.iter().zip(results) {
+                self.keep((GRAPH_EDGE - EDGE) * agg.edges.len() as isize);
                 for e in agg.edges {
                     let (dest, new) = graph.insert_vertex(e.dest);
                     if new {
@@ -320,12 +364,12 @@ impl<'a> Optimiser<'a> {
         if scratches.len() == 1 || vertices.len() == 1 {
             let mut out = Vec::with_capacity(vertices.len());
             for v in vertices {
-                if self.cancel.load(Ordering::Relaxed) {
+                if self.stopped() {
                     return None;
                 }
                 out.push(self.out_edges(*v, &mut scratches[0]));
             }
-            return Some(out);
+            return (!self.stopped()).then_some(out);
         }
         let next = std::sync::atomic::AtomicUsize::new(0);
         let mut done: Vec<(usize, OutEdgeAggregate)> = std::thread::scope(|s| {
@@ -339,7 +383,7 @@ impl<'a> Optimiser<'a> {
                         let mut mine = Vec::new();
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
-                            if i >= vertices.len() || self.cancel.load(Ordering::Relaxed) {
+                            if i >= vertices.len() || self.stopped() {
                                 break;
                             }
                             mine.push((i, self.out_edges(vertices[i], scratch)));
@@ -350,7 +394,7 @@ impl<'a> Optimiser<'a> {
                 .collect();
             handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         });
-        if self.cancel.load(Ordering::Relaxed) || done.len() != vertices.len() {
+        if self.stopped() || done.len() != vertices.len() {
             return None;
         }
         done.sort_unstable_by_key(|(i, _)| *i);
@@ -406,24 +450,33 @@ impl<'a> Optimiser<'a> {
             }
             // Skip ends too early for even the earliest activation.
             if !lower_bound_set {
-                let act_length = 8.0 * bar.min.max(song.values.minimum_to_activate);
-                let earliest_act_end = starting_pos.sp_measure + act_length;
-                let mut q = p + 1;
-                while q < n && song.points.get(q).hit_window_end.sp_measure <= earliest_act_end {
-                    q += 1;
-                }
-                attained.reset(q - 1);
+                attained.reset(self.first_possible_end(p, starting_pos, &bar));
                 lower_bound_set = true;
             }
-            self.add_acts_from_starting_point(p, starting_pos, bar, &mut attained, &mut out);
+            if !self.add_acts_from_starting_point(p, starting_pos, bar, &mut attained, &mut out) {
+                break;
+            }
             if song.points.get(p).is_sp_granting_note {
                 attained.clear_temporary_elements();
             }
         }
+        self.keep(std::mem::take(&mut out.untold));
         out
     }
 
-    fn add_acts_from_starting_point(&self, start: usize, starting_pos: SpPosition, bar: SpBar, attained: &mut ActivationEndSet<'_>, out: &mut OutEdgeAggregate) {
+    /// The first point an activation from `p`, as early as possible, could end on.
+    fn first_possible_end(&self, p: usize, starting_pos: SpPosition, bar: &SpBar) -> usize {
+        let pts = &self.song.points;
+        let earliest_act_end = starting_pos.sp_measure + 8.0 * bar.min.max(self.song.values.minimum_to_activate);
+        let mut q = p + 1;
+        while q < self.n() && pts.get(q).hit_window_end.sp_measure <= earliest_act_end {
+            q += 1;
+        }
+        q - 1
+    }
+
+    /// Whether to go on to the next starting point (see `keep`).
+    fn add_acts_from_starting_point(&self, start: usize, starting_pos: SpPosition, bar: SpBar, attained: &mut ActivationEndSet<'_>, out: &mut OutEdgeAggregate) -> bool {
         let song = self.song;
         let n = self.n();
         let mut q = attained.lowest_absent_element();
@@ -433,7 +486,7 @@ impl<'a> Optimiser<'a> {
             match result.validity {
                 ActValidity::InsufficientSp => {
                     if !song.points.get(q).is_hold_point {
-                        return;
+                        return true;
                     }
                     q = song.points.next_non_hold_point(q) - 1;
                     q = attained.next_absent_element(q);
@@ -457,8 +510,12 @@ impl<'a> Optimiser<'a> {
                 is_max_sp_vertex: false,
             });
             out.add_activation(dest, Some(ProtoActivation { act_start: start, act_end: q }), score);
+            if out.untold >= KEPT_STEP && !self.keep(std::mem::take(&mut out.untold)) {
+                return false;
+            }
             q = attained.next_absent_element(q);
         }
+        true
     }
 
     fn act_contains_sp_phrase(&self, start: usize, end: usize) -> bool {
@@ -476,27 +533,35 @@ impl<'a> Optimiser<'a> {
                 src = edge.dest;
                 continue;
             }
-            let mut best = edge.acts[0];
-            let mut best_sqz = self.act_squeeze_level(best, act_start_vertex);
-            for &a in &edge.acts[1..] {
-                let s = self.act_squeeze_level(a, act_start_vertex);
-                if s < best_sqz {
-                    best = a;
-                    best_sqz = s;
-                }
-            }
-            let min_whammy_force = self.forced_whammy_end(best, act_start_vertex, best_sqz);
-            let (sp_start, sp_end) = self.act_duration(best, act_start_vertex, best_sqz, min_whammy_force);
-            let mut act = Activation { act_start: best.act_start, act_end: best.act_end, whammy_end: min_whammy_force.beat, sp_start, sp_end };
+            let (best, sqz) = self.easiest(edge.acts.iter().copied(), act_start_vertex);
             let end_vertex = graph.vertices[edge.dest];
-            if end_vertex.point != self.n() {
-                act.sp_end = act.sp_end.min(self.song.sp_data.next_whammy_point(end_vertex.position.beat));
-            }
-            path.activations.push(act);
+            path.activations.push(self.activation(edge.acts[best], act_start_vertex, sqz, end_vertex));
             src = edge.dest;
             act_start_vertex = end_vertex;
         }
         path
+    }
+
+    /// Which of these equally good activations needs the least squeeze, and how much.
+    fn easiest(&self, acts: impl Iterator<Item = ProtoActivation>, from: Vertex) -> (usize, f64) {
+        let mut best = (0, f64::INFINITY);
+        for (i, a) in acts.enumerate() {
+            let s = self.act_squeeze_level(a, from);
+            if s < best.1 {
+                best = (i, s);
+            }
+        }
+        best
+    }
+
+    /// An activation of the path in full: when to activate, and where Star Power ends.
+    fn activation(&self, act: ProtoActivation, from: Vertex, sqz: f64, to: Vertex) -> Activation {
+        let min_whammy_force = self.forced_whammy_end(act, from, sqz);
+        let (sp_start, mut sp_end) = self.act_duration(act, from, sqz, min_whammy_force);
+        if to.point != self.n() {
+            sp_end = sp_end.min(self.song.sp_data.next_whammy_point(to.position.beat));
+        }
+        Activation { act_start: act.act_start, act_end: act.act_end, whammy_end: min_whammy_force.beat, sp_start, sp_end }
     }
 
     fn act_squeeze_level(&self, act: ProtoActivation, v: Vertex) -> f64 {
