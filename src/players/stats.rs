@@ -493,11 +493,15 @@ mod tests {
         let name = |o: bool| super::super::view::hardest_fc(&v, o);
         assert_eq!((name(false).0.unwrap()["name"].as_str(), name(false).1), (Some("six"), "HARDEST FC AT 100%"));
         assert_eq!((name(true).0.unwrap()["name"].as_str(), name(true).1), (Some("five"), "HARDEST SPED-UP FC"));
+        // A saved card has both.
+        let both = super::super::view::both_fcs(&v).unwrap().map(|f| f["name"].as_str().unwrap());
+        assert_eq!(both, ["six", "five"]);
         // Only one speed: nothing to switch to.
         let v = build(&player(vec![score("six", 10, 10)]), &rs);
         let one = super::super::view::hardest_fc(&v, true);
         assert_eq!((one.0.unwrap()["name"].as_str(), one.1), (Some("six"), "HARDEST FC"));
         assert_eq!(super::super::view::hardest_fc(&v, false).1, "HARDEST FC");
+        assert_eq!(super::super::view::both_fcs(&v), None);
     }
 
     #[test]

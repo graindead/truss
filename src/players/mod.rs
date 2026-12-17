@@ -179,7 +179,7 @@ pub struct PlayersTool {
     played_job: Option<iced::task::Handle>,
     /// How long the game has been open on this computer, and whose card it goes with (yours).
     open_time: Option<(u64, crate::game_time::OpenTime)>,
-    /// Your card's hours played box shows that instead (the saved card follows it).
+    /// Your card's hours played box shows that instead (a saved card has both).
     show_open: bool,
 }
 
@@ -534,7 +534,7 @@ impl PlayersTool {
                 // Each card as it shows: loaded, and which hardest FC its box is on.
                 let shown = |s: &Option<Slot>| s.as_ref().and_then(|s| s.ready().cloned().map(|l| (l, s.other_fc)));
                 let Some((l, fc)) = shown(&self.main) else { return (Task::none(), None) };
-                let open = self.main.as_ref().filter(|_| self.show_open).and_then(|m| self.open_time_of(m.id)).cloned();
+                let open = self.main.as_ref().and_then(|m| self.open_time_of(m.id)).cloned();
                 // With another player loaded, the comparison card; else this player's own.
                 let versus = shown(&self.other);
                 self.saving = true;
@@ -556,7 +556,7 @@ impl PlayersTool {
                         let p = path.clone();
                         let draw = move || match versus {
                             Some((o, ofc)) => card_png::save_versus(&l, &o, [fc, ofc], colors, &p),
-                            None => card_png::save(&l, fc, open.as_ref(), colors, &p),
+                            None => card_png::save(&l, open.as_ref(), colors, &p),
                         };
                         Some(tokio::task::spawn_blocking(draw).await.map_err(|e| e.to_string()).and_then(|r| r).map(|_| path))
                     },

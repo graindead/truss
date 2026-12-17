@@ -9,8 +9,10 @@ Each release's notes on GitHub are taken from its section here (see
   long that comes to, and you can sort by either.
 - **Most played:** a new list on Stats of the songs you've spent the most time on, from every run
   you've submitted.
-- **Hours open:** click the hours played box on your card to see how long Clone Hero has been open
-  instead, menus and restarts included. Saving the card keeps whichever is showing.
+- **Hours open:** click the hours played box on your own card to see how long Clone Hero has been
+  open instead, menus and restarts included.
+- **Saved player cards** show your hardest FC at 100% and your hardest sped-up one together, and
+  your hours played and open on your own card. Long song titles shrink to fit.
 
 ## v0.1.55
 
