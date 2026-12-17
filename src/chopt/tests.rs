@@ -1,13 +1,19 @@
 // Tests ported from CHOpt's optimiser_unittest.cpp (overlap guitar paths).
 // Copyright (C) 2020-2026 Raymond Wright. Licensed under the GNU GPL v3.0 or later.
 
-use super::engine::Engine;
+use super::engine::{Engine, Version};
 use super::optimiser::Optimiser;
 use super::points::PathingSettings;
 use super::processed::{Path, ProcessedSong};
 use super::song::*;
 use super::time::{SpMode, SpTimeMap, TempoMap};
 use std::sync::atomic::AtomicBool;
+
+/// The CHOpt release the comparisons below run as: CHOPT_VERSION, else the usual one.
+fn version() -> Version {
+    let wanted = std::env::var("CHOPT_VERSION").unwrap_or_default();
+    Version::ALL.into_iter().find(|v| v.number() == wanted).unwrap_or_default()
+}
 
 fn note(pos: i32) -> Note {
     make_note(pos, 0, GREEN)
@@ -23,7 +29,7 @@ fn sp(position: i32, length: i32) -> StarPower {
 }
 
 fn track(notes: Vec<Note>, phrases: Vec<StarPower>) -> NoteTrack {
-    let mut t = NoteTrack::new(notes, 192, false, false, 65);
+    let mut t = NoteTrack::new(notes, 192, false, false, 65, Version::V1_19);
     t.set_sp_phrases(phrases);
     t
 }
@@ -33,12 +39,12 @@ fn optimise_with(notes: Vec<Note>, phrases: Vec<StarPower>, s: PathingSettings) 
     let tm = SpTimeMap::new(TempoMap::default(), SpMode::Measure);
     let song = ProcessedSong::new(&t, &tm, &[], &s);
     let cancel = AtomicBool::new(false);
-    let path = Optimiser::new(&song, &cancel, s.whammy_delay).optimal_path().unwrap();
+    let path = Optimiser::new(&song, &cancel, &s).optimal_path().unwrap();
     (path, song)
 }
 
 fn optimise(notes: Vec<Note>, phrases: Vec<StarPower>) -> Path {
-    optimise_with(notes, phrases, PathingSettings::new(Engine::clone_hero(false))).0
+    optimise_with(notes, phrases, PathingSettings::new(Engine::clone_hero(false, Version::V1_19))).0
 }
 
 fn check_act(path: &Path, i: usize, start: usize, end: usize, sp_start: f64, sp_end: f64) {
@@ -189,7 +195,7 @@ fn early_whammy_from_a_note_cannot_be_obtained_until_the_note_is_hit() {
 
 #[test]
 fn does_not_crash_with_positive_video_lag() {
-    let mut s = PathingSettings::new(Engine::clone_hero(false));
+    let mut s = PathingSettings::new(Engine::clone_hero(false, Version::V1_19));
     s.video_lag = 0.1;
     let (p, _) = optimise_with(vec![sus(192, 192)], vec![sp(192, 1)], s);
     assert_eq!(p.score_boost, 0);
@@ -199,7 +205,7 @@ fn does_not_crash_with_positive_video_lag() {
 fn whammy_delay_is_handled_correctly() {
     let mut notes = vec![note(0), note(192), note(768), sus(3840, 1420), note(5376)];
     notes.extend((0..7).map(|i| note(13056 + 192 * i)));
-    let mut s = PathingSettings::new(Engine::clone_hero(false));
+    let mut s = PathingSettings::new(Engine::clone_hero(false, Version::V1_19));
     s.whammy_delay = 0.1;
     let (p, _) = optimise_with(notes, vec![sp(0, 1), sp(192, 1), sp(3840, 1728)], s);
     assert_eq!(p.activations.len(), 2);
@@ -230,12 +236,104 @@ fn summary_matches_chopt_format() {
     let (p, song) = optimise_with(
         vec![note(0), note(192), gry(384), note(3840), note(4032), gry(10368)],
         vec![sp(0, 50), sp(192, 50), sp(3840, 50), sp(4032, 50)],
-        PathingSettings::new(Engine::clone_hero(false)),
+        PathingSettings::new(Engine::clone_hero(false, Version::V1_19)),
     );
     let s = song.path_summary(&p);
     assert!(s.starts_with("Path: 2-2\nNo SP score: "), "{s}");
     assert!(s.contains("Average multiplier: "), "{s}");
     assert!(s.contains("\n2: NN (GRY)"), "{s}");
+}
+
+// ---------- CHOpt 1.13.2 ----------
+
+/// A track and its song, by the 1.13.2 rules.
+fn old_song(notes: Vec<Note>, phrases: Vec<StarPower>) -> (ProcessedSong, PathingSettings) {
+    let mut t = NoteTrack::new(notes, 192, false, false, 65, Version::V1_13);
+    t.set_sp_phrases(phrases);
+    let tm = SpTimeMap::new(TempoMap::default().with_old_arithmetic(), SpMode::Measure);
+    let s = PathingSettings::new(Engine::clone_hero(false, Version::V1_13));
+    (ProcessedSong::new(&t, &tm, &[], &s), s)
+}
+
+fn old_optimise(notes: Vec<Note>, phrases: Vec<StarPower>) -> Path {
+    let (song, s) = old_song(notes, phrases);
+    Optimiser::new(&song, &AtomicBool::new(false), &s).optimal_path().unwrap()
+}
+
+#[test]
+fn old_rules_place_sustain_ticks_as_1_13_2_did() {
+    let (song, _) = old_song(vec![sus(768, 15)], vec![]);
+    let points: Vec<(f64, i32)> = song.points.points.iter().map(|p| (p.position.beat, p.value)).collect();
+    assert_eq!(points, [(4.0, 50), (768.5 / 192.0, 3)]);
+    // Uneven sustains, and no clean play bonus.
+    let (song, _) = old_song(vec![make_chord(0, &[(GREEN, 1504), (RED, 1504), (YELLOW, 736)])], vec![]);
+    assert_eq!(song.no_sp_score(), 686);
+}
+
+#[test]
+fn old_search_finds_the_same_simple_paths() {
+    let p = old_optimise(vec![note(0), note(192), note(384)], vec![sp(0, 50), sp(192, 50)]);
+    assert_eq!(p.score_boost, 50);
+    check_act(&p, 0, 2, 2, 2.0, 18.0);
+    let p = old_optimise(
+        vec![note(0), note(192), gry(384), note(3840), note(4032), gry(10368)],
+        vec![sp(0, 50), sp(192, 50), sp(3840, 50), sp(4032, 50)],
+    );
+    assert_eq!(p.score_boost, 300);
+    check_act(&p, 0, 2, 2, 2.0, 18.0);
+    check_act(&p, 1, 5, 5, 54.0, 70.0);
+    let p = old_optimise(vec![note(0), note(192), note(768), sus(3840, 192), note(4224), sus(19200, 192), note(38400), note(41990)], vec![
+        sp(0, 1),
+        sp(192, 1),
+        sp(3840, 576),
+        sp(19200, 1),
+    ]);
+    assert_eq!(p.score_boost, 200);
+}
+
+#[test]
+fn old_search_survives_a_marathon() {
+    // A phrase every four measures for about nine hours at 120 BPM.
+    let notes = (0..16000).map(|i| note(i * 768)).collect();
+    let phrases = (0..4000).map(|i| sp(i * 3072, 1)).collect();
+    assert!(old_optimise(notes, phrases).activations.len() > 1000);
+}
+
+/// A long Star Power sustain, as charts that end on a 999999 BPM section have: every tick could
+/// start or end an activation.
+#[test]
+fn both_searches_give_up_on_endless_choices() {
+    let notes = vec![note(0), note(192), sus(384, 8_000)];
+    let phrases = vec![sp(0, 1), sp(192, 1), sp(384, 1)];
+    let (new, s_new) = {
+        let s = PathingSettings::new(Engine::clone_hero(false, Version::V1_19));
+        (optimise_with(notes.clone(), phrases.clone(), s.clone()).1, s)
+    };
+    let (old, s_old) = old_song(notes, phrases);
+    for (song, s) in [(new, s_new), (old, s_old)] {
+        let cancel = AtomicBool::new(false);
+        let mut o = Optimiser::new(&song, &cancel, &s);
+        assert!(o.optimal_path().is_some() && !o.gave_up());
+        o.most = 100;
+        assert!(o.optimal_path().is_none() && o.gave_up());
+    }
+}
+
+#[test]
+fn versions_read_charts_differently() {
+    let chart = "[Song]\n{\n  Resolution = 192\n}\n[SyncTrack]\n{\n  0 = TS 4\n  0 = B 120000\n}\n[ExpertSingle]\n{\n  0 = N 0 0\n  0 = N 7 0\n  192 = N 1 0\n}\n";
+    let notes = |v| {
+        let s = super::load(chart.as_bytes(), false, b"", v).unwrap();
+        s.tracks[&(Instrument::Guitar, Difficulty::Expert)].notes.iter().map(|n| n.colours()).collect::<Vec<_>>()
+    };
+    // Clone Hero v1.0 has no open chords: a fret with an open is just the open.
+    assert_eq!(notes(Version::V1_19), [1 << GREEN | 1 << OPEN, 1 << RED]);
+    assert_eq!(notes(Version::V1_13), [1 << OPEN, 1 << RED]);
+    let total = |v| {
+        let song = super::load(chart.as_bytes(), false, b"", v).unwrap();
+        super::run(song, &super::Options::default(), &AtomicBool::new(false)).unwrap().image.total_score
+    };
+    assert_eq!((total(Version::V1_19), total(Version::V1_13)), (50 * 3 + 2 * 2, 50 * 2));
 }
 
 /// Runs the optimiser over real charts when TRUSS_TEST_LIBRARY is set (read only), printing
@@ -251,7 +349,7 @@ fn real_library_paths() {
         let Some(f) = c.chart_file.as_ref() else { continue };
         let Ok(notes) = std::fs::read(c.path.join(f)) else { continue };
         let ini = std::fs::read(c.path.join("song.ini")).unwrap_or_default();
-        let song = match super::load(&notes, f.to_lowercase().ends_with(".mid"), &ini) {
+        let song = match super::load(&notes, f.to_lowercase().ends_with(".mid"), &ini, version()) {
             Ok(s) => s,
             Err(e) => {
                 println!("LOAD {}: {e}", c.path.display());
@@ -283,7 +381,7 @@ fn real_library_paths() {
 /// A chart folder's notes.mid (or notes.chart) and song.ini.
 fn load_dir(dir: &std::path::Path) -> Song {
     let (f, midi) = if dir.join("notes.mid").exists() { ("notes.mid", true) } else { ("notes.chart", false) };
-    super::load(&std::fs::read(dir.join(f)).unwrap(), midi, &std::fs::read(dir.join("song.ini")).unwrap_or_default()).unwrap()
+    super::load(&std::fs::read(dir.join(f)).unwrap(), midi, &std::fs::read(dir.join("song.ini")).unwrap_or_default(), version()).unwrap()
 }
 
 /// About `n` loose (not .sng) charts spread evenly over the library at `lib`.
@@ -299,7 +397,7 @@ fn load_library_chart(c: &crate::library::LocalChart) -> (std::path::PathBuf, Re
     let f = c.chart_file.as_ref().unwrap();
     let file = c.path.join(f);
     let ini = std::fs::read(c.path.join("song.ini")).unwrap_or_default();
-    let song = super::load(&std::fs::read(&file).unwrap(), f.to_lowercase().ends_with(".mid"), &ini);
+    let song = super::load(&std::fs::read(&file).unwrap(), f.to_lowercase().ends_with(".mid"), &ini, version());
     (file, song)
 }
 
@@ -405,7 +503,8 @@ fn midi_event_counts() {
     }
 }
 
-/// Runs the "file|instrument|difficulty" lines in CHOPT_LIST, writing ours.txt beside it.
+/// Runs the "file|instrument|difficulty" lines in CHOPT_LIST, writing ours.txt beside it. Lines
+/// can go on with "|speed|squeeze|early whammy".
 #[test]
 fn run_list() {
     let Some(list) = std::env::var_os("CHOPT_LIST") else { return };
@@ -423,9 +522,17 @@ fn run_list() {
         };
         let diff = Difficulty::ALL.into_iter().find(|d| d.label().eq_ignore_ascii_case(parts[2])).unwrap();
         let ini = std::fs::read(file.parent().unwrap().join("song.ini")).unwrap_or_default();
-        let summary = super::load(&std::fs::read(file).unwrap(), parts[0].to_lowercase().ends_with(".mid"), &ini)
+        let summary = super::load(&std::fs::read(file).unwrap(), parts[0].to_lowercase().ends_with(".mid"), &ini, version())
             .and_then(|song| {
-                let mut o = super::Options { instrument: inst, difficulty: diff, ..Default::default() };
+                let number = |i: usize| parts.get(i).map_or(100, |n| n.parse().unwrap());
+                let mut o = super::Options {
+                    instrument: inst,
+                    difficulty: diff,
+                    speed: number(3),
+                    squeeze: number(4),
+                    early_whammy: number(5),
+                    ..Default::default()
+                };
                 if std::env::var_os("CHOPT_SQZ_EW").is_some() {
                     o = super::Options { squeeze: 30, early_whammy: 100, ..o };
                 }

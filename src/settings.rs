@@ -80,12 +80,16 @@ pub struct Settings {
     pub window_backdrop: String,
     /// How see-through the window is with frosted glass on, 0.1 (barely) to 0.8 (very).
     pub glass_transparency: f32,
+    /// Tools > Pathing: paths as CHOpt 1.13.2 finds them (Clone Hero v1.0), not the latest.
+    pub chopt_1_13: bool,
     /// Tools > Pathing: how solid activations are drawn, 0 to 100 %.
     pub chopt_activation_opacity: u32,
     /// Tools > Pathing: where path images go (Pictures\Truss when not set), and how their files
     /// are named (see `path_ui::TAGS`; empty for the usual name).
     pub path_image_folder: Option<PathBuf>,
     pub path_image_name: String,
+    /// The usual name has had the changed settings put in it (once, so taking them out lasts).
+    pub path_name_has_settings: bool,
 }
 
 impl Default for Settings {
@@ -129,9 +133,11 @@ impl Default for Settings {
             // Frosted glass needs Windows' blur; elsewhere it would only be see-through.
             window_backdrop: if cfg!(windows) { "frosted" } else { "off" }.into(),
             glass_transparency: 0.5,
+            chopt_1_13: false,
             chopt_activation_opacity: 33,
             path_image_folder: None,
             path_image_name: crate::path_ui::DEFAULT_NAME.into(),
+            path_name_has_settings: false,
             custom_themes: Vec::new(),
         }
     }
@@ -228,8 +234,17 @@ impl Settings {
         settings_file()
             .and_then(|p| std::fs::read(p).ok())
             // Hand-edited files (e.g. saved by PowerShell or Notepad) can start with a BOM.
-            .and_then(|b| serde_json::from_slice(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).ok())
+            .and_then(|b| serde_json::from_slice::<Self>(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).ok())
             .unwrap_or_default()
+            .updated()
+    }
+
+    /// Settings saved by an older version, brought up to date.
+    fn updated(mut self) -> Self {
+        if !std::mem::replace(&mut self.path_name_has_settings, true) && self.path_image_name == crate::path_ui::FIRST_DEFAULT_NAME {
+            self.path_image_name = crate::path_ui::DEFAULT_NAME.into();
+        }
+        self
     }
 
     /// Writes settings to disk. Called off the UI thread.
@@ -259,6 +274,18 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"refined_ui": false, "download_videos": true}"#).unwrap();
         assert!(old.download_videos && old.show_fretwork && old.text_colors);
         assert!(old.pack_path.is_none());
+    }
+
+    #[test]
+    fn the_usual_path_name_gains_the_settings_once() {
+        use crate::path_ui::{DEFAULT_NAME, FIRST_DEFAULT_NAME};
+        let saved = |name: &str| serde_json::from_value::<Settings>(serde_json::json!({ "path_image_name": name })).unwrap().updated();
+        let mut s = saved(FIRST_DEFAULT_NAME);
+        assert_eq!(s.path_image_name, DEFAULT_NAME);
+        // Taken out after that, they stay out; a name of the player's own is left alone.
+        s.path_image_name = FIRST_DEFAULT_NAME.into();
+        assert_eq!(s.updated().path_image_name, FIRST_DEFAULT_NAME);
+        assert_eq!(saved("{name}").path_image_name, "{name}");
     }
 }
 

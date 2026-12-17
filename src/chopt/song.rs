@@ -5,6 +5,7 @@
 //! Songs as CHOpt sees them: note tracks with Star Power phrases and solos, read from .chart
 //! and .mid files the way Clone Hero reads them (five-fret instruments).
 
+use super::engine::Version;
 use super::time::{Bpm, TempoMap, TimeSignature};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -145,14 +146,19 @@ pub struct NoteTrack {
     pub bres: Vec<BigRockEnding>,
     pub resolution: i32,
     base_score_ticks: i32,
+    version: Version,
 }
 
 impl NoteTrack {
-    pub fn new(notes: Vec<Note>, resolution: i32, is_from_midi: bool, allow_open_chords: bool, max_hopo_gap: i32) -> Self {
-        let mut t = NoteTrack { notes, sp_phrases: Vec::new(), solos: Vec::new(), bres: Vec::new(), resolution, base_score_ticks: 0 };
+    pub fn new(notes: Vec<Note>, resolution: i32, is_from_midi: bool, allow_open_chords: bool, max_hopo_gap: i32, version: Version) -> Self {
+        let mut t = NoteTrack { notes, sp_phrases: Vec::new(), solos: Vec::new(), bres: Vec::new(), resolution, base_score_ticks: 0, version };
         t.notes.sort_by_key(|n| n.position);
-        t.merge_same_time_notes();
-        t.fix_note_overlaps();
+        if version.is_old() {
+            t.merge_same_time_notes_old();
+        } else {
+            t.merge_same_time_notes();
+            t.fix_note_overlaps();
+        }
         t.compute_base_score_ticks();
         if !allow_open_chords {
             for n in &mut t.notes {
@@ -170,6 +176,29 @@ impl NoteTrack {
                 Some(m) if m.position == n.position => {
                     for i in 0..7 {
                         m.lengths[i] = m.lengths[i].max(n.lengths[i]);
+                    }
+                }
+                _ => merged.push(*n),
+            }
+        }
+        self.notes = merged;
+    }
+
+    /// CHOpt 1.13.2's merging: where a colour is there twice, the later one counts (and overlaps
+    /// are left as they are).
+    fn merge_same_time_notes_old(&mut self) {
+        let mut merged: Vec<Note> = Vec::with_capacity(self.notes.len());
+        for (i, n) in self.notes.iter().enumerate() {
+            // Of the same note several times in a row, only the last.
+            if self.notes.get(i + 1).is_some_and(|q| q.position == n.position && q.colours() == n.colours()) {
+                continue;
+            }
+            match merged.last_mut() {
+                Some(m) if m.position == n.position => {
+                    for (length, new) in m.lengths.iter_mut().zip(n.lengths) {
+                        if new != ABSENT {
+                            *length = new;
+                        }
                     }
                 }
                 _ => merged.push(*n),
@@ -247,6 +276,10 @@ impl NoteTrack {
     }
 
     pub fn set_sp_phrases(&mut self, mut phrases: Vec<StarPower>) {
+        if self.version.is_old() {
+            self.sp_phrases = old_sp_phrases(&phrases);
+            return;
+        }
         phrases.sort_by_key(|p| p.position);
         phrases.dedup_by_key(|p| p.position);
         for i in 0..phrases.len().saturating_sub(1) {
@@ -279,6 +312,26 @@ impl NoteTrack {
         let i = self.sp_phrases.partition_point(|p| p.position + p.length <= position);
         i < self.sp_phrases.len() && position >= self.sp_phrases[i].position
     }
+}
+
+/// CHOpt 1.13.2's way with overlapping phrases: the nth start goes with the nth end.
+fn old_sp_phrases(phrases: &[StarPower]) -> Vec<StarPower> {
+    let mut starts: Vec<i32> = phrases.iter().map(|p| p.position).collect();
+    let mut ends: Vec<i32> = phrases.iter().map(|p| p.position + p.length).collect();
+    starts.sort_unstable();
+    ends.sort_unstable();
+    let mut out = Vec::with_capacity(phrases.len());
+    for i in 0..phrases.len() {
+        let mut position = starts[i];
+        if i > 0 {
+            if starts[i] == starts[i - 1] && ends[i] == ends[i - 1] {
+                continue;
+            }
+            position = position.max(ends[i - 1]);
+        }
+        out.push(StarPower { position, length: ends[i] - position });
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default)]
@@ -430,6 +483,8 @@ pub struct PracticeSection {
 
 #[derive(Debug, Clone)]
 pub struct Song {
+    /// The CHOpt release it was read as.
+    pub version: Version,
     pub tempo_map: TempoMap,
     pub resolution: i32,
     pub name: String,
@@ -440,8 +495,9 @@ pub struct Song {
 }
 
 impl Song {
-    fn new(meta: &Metadata) -> Self {
-        Song {
+    fn new(meta: &Metadata, version: Version) -> Self {
+        let mut song = Song {
+            version,
             tempo_map: TempoMap::default(),
             resolution: 192,
             name: meta.name.clone(),
@@ -449,7 +505,13 @@ impl Song {
             charter: meta.charter.clone(),
             practice_sections: Vec::new(),
             tracks: BTreeMap::new(),
-        }
+        };
+        song.set_tempo_map(TempoMap::default());
+        song
+    }
+
+    fn set_tempo_map(&mut self, map: TempoMap) {
+        self.tempo_map = if self.version.is_old() { map.with_old_arithmetic() } else { map };
     }
 
     fn add_track(&mut self, inst: Instrument, diff: Difficulty, track: NoteTrack) {
@@ -510,7 +572,8 @@ fn combine_solo_events(on: &[i32], off: &[i32], behaviour: SoloBehaviour) -> Vec
     ranges
 }
 
-fn form_solos(on: &[i32], off: &[i32], notes: &[Note], behaviour: SoloBehaviour, is_midi: bool) -> Vec<Solo> {
+fn form_solos(on: &[i32], off: &[i32], notes: &[Note], is_midi: bool, version: Version) -> Vec<Solo> {
+    let behaviour = if is_midi || version.is_old() { SoloBehaviour::PreferEarlierStarts } else { SoloBehaviour::PreferLaterStarts };
     let mut ranges = combine_solo_events(on, off, behaviour);
     if !is_midi {
         for r in &mut ranges {
@@ -518,9 +581,11 @@ fn form_solos(on: &[i32], off: &[i32], notes: &[Note], behaviour: SoloBehaviour,
         }
     }
     ranges.sort();
-    for i in 0..ranges.len().saturating_sub(1) {
-        ranges[i + 1].1 = ranges[i + 1].1.max(ranges[i].1);
-        ranges[i].1 = ranges[i].1.min(ranges[i + 1].0);
+    if !version.is_old() {
+        for i in 0..ranges.len().saturating_sub(1) {
+            ranges[i + 1].1 = ranges[i + 1].1.max(ranges[i].1);
+            ranges[i].1 = ranges[i].1.min(ranges[i + 1].0);
+        }
     }
     ranges
         .into_iter()
@@ -628,10 +693,10 @@ fn practice_section_name(s: &str) -> Option<&str> {
     ["section ", "section_", "prc_"].into_iter().find_map(|p| s.strip_prefix(p))
 }
 
-pub fn parse_chart(data: &[u8], meta: &Metadata) -> Result<Song, String> {
+pub fn parse_chart(data: &[u8], meta: &Metadata, version: Version) -> Result<Song, String> {
     let text = to_utf8(data);
     let sections = parse_chart_sections(&text)?;
-    let mut song = Song::new(meta);
+    let mut song = Song::new(meta, version);
     let mut coda: Option<i32> = None;
     for sec in &sections {
         match sec.name {
@@ -659,7 +724,7 @@ pub fn parse_chart(data: &[u8], meta: &Metadata) -> Result<Song, String> {
                     }
                     tses.push(TimeSignature { position: p, numerator: n, denominator: den });
                 }
-                song.tempo_map = TempoMap::new(tses, bpms, vec![], song.resolution);
+                song.set_tempo_map(TempoMap::new(tses, bpms, vec![], song.resolution));
             }
             "Events" => {
                 for (pos, data) in &sec.events {
@@ -710,8 +775,9 @@ pub fn parse_chart(data: &[u8], meta: &Metadata) -> Result<Song, String> {
                 let mut off: Vec<i32> = sec.events.iter().filter(|e| e.1 == "soloend").map(|e| e.0).collect();
                 on.sort_unstable();
                 off.sort_unstable();
-                let solos = form_solos(&on, &off, &notes, SoloBehaviour::PreferLaterStarts, false);
-                let mut track = NoteTrack::new(notes, song.resolution, false, true, meta.hopo.chart_max_gap(song.resolution));
+                let solos = form_solos(&on, &off, &notes, false, version);
+                let gap = meta.hopo.chart_max_gap(song.resolution);
+                let mut track = NoteTrack::new(notes, song.resolution, false, !version.is_old(), gap, version);
                 track.set_sp_phrases(sp);
                 track.set_solos(solos);
                 song.add_track(inst, diff, track);
@@ -750,6 +816,14 @@ impl OnOff {
     fn add_off(&mut self, position: i32, velocity: u8, channel: u8) {
         self.last_rank += 1;
         self.off.push(Toggle { position, velocity, channel, rank: self.last_rank });
+    }
+    /// (position, length) of each on/off pair, as this CHOpt release matches them.
+    fn pairs(&self, version: Version) -> Vec<(i32, i32)> {
+        if !version.is_old() {
+            return self.combined(false).into_iter().map(|(p, l, _)| (p, l)).collect();
+        }
+        let events = |v: &[Toggle]| v.iter().map(|e| (e.position, e.rank)).collect::<Vec<_>>();
+        pair_in_order(&events(&self.on), &events(&self.off)).into_iter().map(|(start, end)| (start, end - start)).collect()
     }
     /// (position, length, velocity) of each matched on/off pair.
     fn combined(&self, expand_zero: bool) -> Vec<(i32, i32, u8)> {
@@ -806,6 +880,13 @@ impl IntervalSet {
 
 /// (tick, order within the track)
 type EventPos = (i32, i32);
+
+/// CHOpt 1.13.2's pairs: each on with the first off after it that isn't taken. (It gives up on a
+/// chart with an on left over; that one's just left out here.)
+fn pair_in_order(on: &[EventPos], off: &[EventPos]) -> Vec<(i32, i32)> {
+    let mut offs = off.iter();
+    on.iter().map_while(|start| offs.find(|end| *end > start).map(|end| (start.0, end.0))).collect()
+}
 
 fn combine_positions(on: &[EventPos], off: &[EventPos], expand_zero: bool) -> Vec<(i32, i32)> {
     let mut out = Vec::new();
@@ -1023,6 +1104,7 @@ fn midi_note_tracks(
     meta: &Metadata,
     resolution: i32,
     coda: Option<i32>,
+    version: Version,
 ) -> Result<BTreeMap<Difficulty, NoteTrack>, String> {
     let t = read_instrument_track(events);
     if t.open_on.keys().any(|d| !t.open_off.contains_key(d)) {
@@ -1031,24 +1113,35 @@ fn midi_note_tracks(
     if t.tap_on.keys().any(|d| !t.tap_off.contains_key(d)) {
         return Err("No tap Note Off events".into());
     }
-    let sustain_cutoff = meta.sustain_cutoff_threshold.unwrap_or(resolution / 3 + 1);
+    // CHOpt 1.13.2 doesn't read the threshold for Clone Hero.
+    let sustain_cutoff =
+        if version.is_old() { resolution / 3 } else { meta.sustain_cutoff_threshold.unwrap_or(resolution / 3 + 1) };
     let bres: Vec<BigRockEnding> = t
         .key(120)
         .combined(false)
         .into_iter()
-        .filter(|(p, _, _)| coda.is_some_and(|c| c <= *p))
+        .filter(|(p, _, _)| !version.is_old() && coda.is_some_and(|c| c <= *p))
         .map(|(p, l, _)| BigRockEnding { start: p, end: p + l })
         .collect();
     let open_events: BTreeMap<Difficulty, IntervalSet> = t
         .open_on
         .iter()
-        .map(|(d, ons)| (*d, IntervalSet::new(combine_positions(ons, t.open_off.get(d).map_or(&[][..], |v| v), true))))
+        .map(|(d, ons)| {
+            let offs = t.open_off.get(d).map_or(&[][..], |v| v);
+            let ranges = if version.is_old() {
+                // A note right at the end is open too.
+                pair_in_order(ons, offs).into_iter().map(|(start, end)| (start, end + 1)).collect()
+            } else {
+                combine_positions(ons, offs, true)
+            };
+            (*d, IntervalSet::new(ranges))
+        })
         .collect();
     let mut notes: BTreeMap<Difficulty, Vec<Note>> = BTreeMap::new();
     for (key, ev) in &t.keys {
         let Some(diff) = midi_difficulty(*key, t.enhanced_opens) else { continue };
         let Some(base) = midi_colour(*key, t.enhanced_opens) else { continue };
-        for (pos, len, _) in ev.combined(false) {
+        for (pos, len) in ev.pairs(version) {
             let length = if len > sustain_cutoff { len } else { 0 };
             let colour = if open_events.get(&diff).is_some_and(|s| s.contains(pos)) { OPEN } else { base };
             notes.entry(diff).or_default().push(Note::new(pos, colour, length, FLAGS_FIVE_FRET_GUITAR));
@@ -1084,15 +1177,15 @@ fn midi_note_tracks(
         set.sort_by_key(|n| (n.position, n.colours()));
     }
     let sp_key = if t.use_solos_for_sp() { 103 } else { 116 };
-    let sp: Vec<StarPower> = t.key(sp_key).combined(false).into_iter().map(|(p, l, _)| StarPower { position: p, length: l }).collect();
+    let sp: Vec<StarPower> = t.key(sp_key).pairs(version).into_iter().map(|(p, l)| StarPower { position: p, length: l }).collect();
     let solo_events = if t.use_solos_for_sp() { OnOff::default() } else { t.key(103) };
     let solo_on: Vec<i32> = solo_events.on.iter().map(|e| e.position).collect();
     let solo_off: Vec<i32> = solo_events.off.iter().map(|e| e.position).collect();
     let tracks = notes
         .into_iter()
         .map(|(diff, set)| {
-            let solos = form_solos(&solo_on, &solo_off, &set, SoloBehaviour::PreferEarlierStarts, true);
-            let mut track = NoteTrack::new(set, resolution, true, true, meta.hopo.midi_max_gap(resolution));
+            let solos = form_solos(&solo_on, &solo_off, &set, true, version);
+            let mut track = NoteTrack::new(set, resolution, true, !version.is_old(), meta.hopo.midi_max_gap(resolution), version);
             track.set_sp_phrases(sp.clone());
             track.set_solos(solos);
             track.bres = bres.clone();
@@ -1102,12 +1195,12 @@ fn midi_note_tracks(
     Ok(tracks)
 }
 
-pub fn parse_midi(data: &[u8], meta: &Metadata) -> Result<Song, String> {
+pub fn parse_midi(data: &[u8], meta: &Metadata, version: Version) -> Result<Song, String> {
     let (resolution, tracks) = read_smf(data)?;
     if resolution == 0 {
         return Err("Resolution must be > 0".into());
     }
-    let mut song = Song::new(meta);
+    let mut song = Song::new(meta, version);
     song.resolution = resolution;
     let Some(first) = tracks.first() else { return Err("This chart has no guitar, bass, rhythm or keys notes.".into()) };
     let (mut bpms, mut tses) = (Vec::new(), Vec::new());
@@ -1138,7 +1231,7 @@ pub fn parse_midi(data: &[u8], meta: &Metadata) -> Result<Song, String> {
     if tses.iter().any(|t| t.numerator <= 0 || t.denominator <= 0) {
         return Err("Time signatures must be positive/positive".into());
     }
-    song.tempo_map = TempoMap::new(tses, bpms, vec![], resolution);
+    song.set_tempo_map(TempoMap::new(tses, bpms, vec![], resolution));
     let mut named: BTreeMap<String, usize> = BTreeMap::new();
     for (i, tr) in tracks.iter().enumerate() {
         let name = tr.iter().find_map(|(_, ev)| match ev {
@@ -1186,7 +1279,7 @@ pub fn parse_midi(data: &[u8], meta: &Metadata) -> Result<Song, String> {
             "PART KEYS" => Instrument::Keys,
             _ => continue,
         };
-        for (diff, track) in midi_note_tracks(&tracks[i], meta, resolution, coda)? {
+        for (diff, track) in midi_note_tracks(&tracks[i], meta, resolution, coda, version)? {
             song.add_track(inst, diff, track);
         }
     }
@@ -1221,7 +1314,7 @@ mod tests {
 
     #[test]
     fn reads_a_chart() {
-        let song = parse_chart(CHART.as_bytes(), &parse_ini(b"[song]\nname = Test\nartist = Me\n")).unwrap();
+        let song = parse_chart(CHART.as_bytes(), &parse_ini(b"[song]\nname = Test\nartist = Me\n"), Version::V1_19).unwrap();
         assert_eq!(song.name, "Test");
         assert_eq!(song.practice_sections[0].name, "Intro");
         let t = &song.tracks[&(Instrument::Guitar, Difficulty::Expert)];
