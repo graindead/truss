@@ -529,6 +529,24 @@ pub fn clock(ms: i64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+/// Time spent playing: "46 min", "3 h 5 min".
+pub fn play_time(ms: u64) -> String {
+    let min = (ms + 30_000) / 60_000;
+    match (min / 60, min % 60) {
+        (0, 0) => "<1 min".into(),
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn play_times_read_well() {
+    let t = |min: f64| play_time((min * 60_000.0) as u64);
+    assert_eq!([t(0.0), t(0.4), t(46.2), t(59.6), t(185.0)], ["<1 min", "<1 min", "46 min", "1 h", "3 h 5 min"]);
+}
+
 /// Formatting tags (`<color=#A7CEED>NEVER ENOUGH</color>`) and extra spaces are ignored, since a
 /// song.ini often has them where Chorus lists the plain text.
 pub fn library_key(artist: &str, name: &str, charter: &str) -> String {

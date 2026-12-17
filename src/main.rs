@@ -65,6 +65,7 @@ mod color_profile;
 mod scores;
 mod library_fretwork;
 mod local_scores;
+mod game_time;
 
 /// A scratch folder for tests (under `target`, not the system's shared temp folder).
 #[cfg(test)]
@@ -339,6 +340,9 @@ impl std::fmt::Display for GraphInst {
 /// A library chart opened on the Library page (`chart` once its song.ini is read).
 struct LibDetails {
     path: PathBuf,
+    /// Its `chart_hash`, and the song's length (ms; 0 when unknown).
+    hash: Option<String>,
+    length: u64,
     chart: Option<Arc<Chart>>,
     art: Option<image::Handle>,
 }
@@ -1557,7 +1561,7 @@ impl App {
             return close;
         };
         let path = c.path.clone();
-        self.lib_details = Some(LibDetails { path: path.clone(), chart: None, art: None });
+        self.lib_details = Some(LibDetails { path: path.clone(), hash: c.chart_hash.clone(), length: c.song_length_ms, chart: None, art: None });
         let read = Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
@@ -1579,6 +1583,18 @@ impl App {
         // A preview's controls are a row taller than the art they replace (its practice row).
         let practice = if previewing.is_some() { 36.0 } else { 0.0 };
         (if expanded { 660.0 } else { 440.0 }) + practice
+    }
+
+    /// How often the open library chart has been played on this computer, and about how long
+    /// that comes to: "10 times · 46 min".
+    fn times_played(&self, d: &LibDetails) -> Option<String> {
+        let plays = self.local_scores.as_ref()?.get(d.hash.as_ref()?)?.plays;
+        let times = match plays {
+            0 => return None,
+            1 => "once".to_string(),
+            n => format!("{} times", thousands(n as usize)),
+        };
+        Some(if d.length > 0 { format!("{times}  ·  {}", api::play_time(u64::from(plays) * d.length)) } else { times })
     }
 
     /// The details below the open row on the Library page.
@@ -1630,7 +1646,7 @@ impl App {
                     search_link(raw(&c.artist), 15),
                 ]
                 .spacing(2),
-                chart_meta(c),
+                column![chart_meta(c)].push(self.times_played(d).map(|t| meta_line("Played", text(t).size(13).into()))).spacing(4),
                 column![buttons].push(delete_note).spacing(4),
                 // The column's width less the scrollbar's gap.
                 self.difficulty_rows(c, 330.0 - 12.0),
@@ -5478,9 +5494,7 @@ fn with_progress(cell: Element<'static, Message>, progress: Option<f32>, portion
 /// Album, genre, charter, and year with length: one aligned grid, the same in Browse and Library.
 fn chart_meta<'a>(c: &Chart) -> Element<'a, Message> {
     let raw = |o: &Option<String>| o.clone().unwrap_or_default();
-    let line = |label: &'static str, value: Element<'a, Message>| -> Element<'a, Message> {
-        row![text(label).size(13).width(58).style(|t: &Theme| text::Style { color: Some(style::muted(t)) }), value].spacing(8).into()
-    };
+    let line = meta_line;
     let mut col = column![].spacing(4);
     for (label, v) in [("Album", raw(&c.album)), ("Genre", raw(&c.genre)), ("Charter", raw(&c.charter))] {
         if !strip_tags(&v).is_empty() {
@@ -5501,6 +5515,11 @@ fn chart_meta<'a>(c: &Chart) -> Element<'a, Message> {
         (false, true) => {}
     }
     col.into()
+}
+
+/// One of `chart_meta`'s lines: what it is, then the value.
+fn meta_line<'a>(label: &'static str, value: Element<'a, Message>) -> Element<'a, Message> {
+    row![text(label).size(13).width(58).style(|t: &Theme| text::Style { color: Some(style::muted(t)) }), value].spacing(8).into()
 }
 
 /// The chart's feature tags (Solos, Lyrics…).

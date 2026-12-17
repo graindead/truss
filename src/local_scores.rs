@@ -13,8 +13,17 @@ use std::sync::Arc;
 
 type Md5Sum = [u8; 16];
 
-/// Your local plays by chart (its `chart_hash`).
-pub type LocalScores = HashMap<String, Vec<Best>>;
+/// What the game keeps about one chart.
+#[derive(Debug, Clone, Default)]
+pub struct Chart {
+    /// The best play on each instrument.
+    pub best: Vec<Best>,
+    /// Times played, on any instrument.
+    pub plays: u32,
+}
+
+/// The library's charts you've played, by `chart_hash`.
+pub type LocalScores = HashMap<String, Chart>;
 
 /// The score files as they were when read (path, size, modified time).
 pub type Stamp = Vec<(PathBuf, u64, Option<std::time::SystemTime>)>;
@@ -72,16 +81,18 @@ fn parse_ext(bytes: &[u8]) -> Option<HashMap<(Md5Sum, u16), (bool, u32)>> {
     r.0.is_empty().then_some(out)
 }
 
-/// scoredata.bin: every chart played, with the best play on each instrument. None when it isn't
+/// scoredata.bin: every chart played, how often, and the best play on each instrument. None when it isn't
 /// laid out as expected (a newer game's, or half written).
-fn parse(bytes: &[u8], ext: &HashMap<(Md5Sum, u16), (bool, u32)>) -> Option<HashMap<Md5Sum, Vec<Best>>> {
+fn parse(bytes: &[u8], ext: &HashMap<(Md5Sum, u16), (bool, u32)>) -> Option<HashMap<Md5Sum, Chart>> {
     let mut r = Reader(bytes);
     let (_version, charts) = (r.u32()?, r.u32()?);
-    let mut out: HashMap<Md5Sum, Vec<Best>> = HashMap::new();
+    let mut out: HashMap<Md5Sum, Chart> = HashMap::new();
     for _ in 0..charts {
         let id = r.take::<16>()?;
         let parts = r.u8()?;
-        let _times_played = r.take::<3>()?;
+        let [a, b, c] = r.take::<3>()?;
+        let chart = out.entry(id).or_default();
+        chart.plays = u32::from_le_bytes([a, b, c, 0]);
         for _ in 0..parts {
             let inst = r.u16()?;
             let (difficulty, percent, fc) = (r.u8()?, r.u8()?, r.u8()? != 0);
@@ -95,7 +106,7 @@ fn parse(bytes: &[u8], ext: &HashMap<(Md5Sum, u16), (bool, u32)>) -> Option<Hash
                 continue;
             }
             let (perfect, online_score) = ext.get(&(id, inst)).copied().unwrap_or_default();
-            out.entry(id).or_default().push(Best {
+            chart.best.push(Best {
                 instrument: instrument.into(),
                 difficulty: (*difficulty).into(),
                 speed,
@@ -127,13 +138,16 @@ fn stamp(folders: &[PathBuf]) -> Stamp {
 
 /// Every play in the folders' score files, by the chart's MD5. None when a file couldn't be
 /// made sense of.
-fn read_files(folders: &[PathBuf]) -> Option<HashMap<Md5Sum, Vec<Best>>> {
-    let mut all: HashMap<Md5Sum, Vec<Best>> = HashMap::new();
+fn read_files(folders: &[PathBuf]) -> Option<HashMap<Md5Sum, Chart>> {
+    let mut all: HashMap<Md5Sum, Chart> = HashMap::new();
     for d in folders {
         let Ok(bytes) = std::fs::read(d.join("scoredata.bin")) else { continue };
         let ext = std::fs::read(d.join("scoresext.bin")).ok().and_then(|b| parse_ext(&b)).unwrap_or_default();
-        for (id, plays) in parse(&bytes, &ext)? {
-            all.entry(id).or_default().extend(plays);
+        for (id, chart) in parse(&bytes, &ext)? {
+            let c = all.entry(id).or_default();
+            c.best.extend(chart.best);
+            // The game copied its older folder's scores into the newer one, counts included.
+            c.plays = c.plays.max(chart.plays);
         }
     }
     Some(all)
@@ -251,11 +265,12 @@ mod tests {
         let d = data(&[(0, 3, 100, 1, 130, 237640), (8, 3, 80, 0, 100, 999999), (1, 3, 100, 1, 75, 500)]);
         let e = parse_ext(&ext(0, 1, 238230)).unwrap();
         let all = parse(&d, &e).unwrap();
-        let [b] = all[&ID].as_slice() else { panic!("{all:?}") };
+        assert_eq!(all[&ID].plays, 3);
+        let [b] = all[&ID].best.as_slice() else { panic!("{all:?}") };
         assert_eq!((b.instrument.as_str(), b.difficulty.as_str(), b.speed, b.stars), ("guitar", "expert", 130, 6));
         assert_eq!((b.is_fc, b.is_pfc, b.total_score, b.accuracy.as_str()), (true, true, 238230, "100"));
         // Without the newer file: the score from this one, and not known to be perfect.
-        let old = &parse(&d, &HashMap::new()).unwrap()[&ID][0];
+        let old = &parse(&d, &HashMap::new()).unwrap()[&ID].best[0];
         assert_eq!((old.is_fc, old.is_pfc, old.total_score), (true, false, 237640));
         // Cut short, or with more than expected: not guessed at.
         assert!(parse(&d[..d.len() - 1], &e).is_none());
@@ -313,7 +328,7 @@ mod tests {
             (b.len(), b.iter().filter(|b| b.is_fc).count(), b.iter().filter(|b| b.near_fc(5)).count())
         };
         println!("website: (played, FCs, near FCs) {:?}", count(&|c| web.best(&c.artist, &c.name, &c.charter).cloned()));
-        println!("both:    {:?}", count(&|c| crate::scores::with_local(web.best(&c.artist, &c.name, &c.charter), c.chart_hash.as_ref().and_then(|h| local.get(h)).map_or(&[], Vec::as_slice))));
+        println!("both:    {:?}", count(&|c| crate::scores::with_local(web.best(&c.artist, &c.name, &c.charter), c.chart_hash.as_ref().and_then(|h| local.get(h)).map_or(&[], |l| l.best.as_slice()))));
         println!("sng charts: {}, matched {}", c.charts.iter().filter(|c| c.is_sng()).count(), c.charts.iter().filter(|c| c.is_sng() && c.chart_hash.as_ref().is_some_and(|h| local.contains_key(h))).count());
     }
 }

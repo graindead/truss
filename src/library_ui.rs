@@ -81,10 +81,13 @@ pub enum SortBy {
     /// By the guitar difficulty the charter gave it (song.ini), hardest first; none given last.
     ListedHardest,
     ListedEasiest,
+    /// By times played on this computer, and by how long that comes to.
+    MostPlayed,
+    MostTime,
 }
 
 impl SortBy {
-    const ALL: [SortBy; 9] = [
+    const ALL: [SortBy; 11] = [
         SortBy::Artist,
         SortBy::Song,
         SortBy::Charter,
@@ -94,6 +97,8 @@ impl SortBy {
         SortBy::Easiest,
         SortBy::ListedHardest,
         SortBy::ListedEasiest,
+        SortBy::MostPlayed,
+        SortBy::MostTime,
     ];
 
     /// How it's saved in the settings.
@@ -108,6 +113,8 @@ impl SortBy {
             SortBy::Easiest => "easiest",
             SortBy::ListedHardest => "listed-hardest",
             SortBy::ListedEasiest => "listed-easiest",
+            SortBy::MostPlayed => "most-played",
+            SortBy::MostTime => "most-time",
         }
     }
 }
@@ -124,6 +131,8 @@ impl std::fmt::Display for SortBy {
             SortBy::Easiest => "Easiest first (Fretwork)",
             SortBy::ListedHardest => "Hardest first (charter's difficulty)",
             SortBy::ListedEasiest => "Easiest first (charter's difficulty)",
+            SortBy::MostPlayed => "Most played",
+            SortBy::MostTime => "Most time played",
         })
     }
 }
@@ -264,6 +273,8 @@ pub struct Page {
     /// Your best play of each catalog entry (worked out when the catalog or scores change),
     /// and how many you've played and full-combo'd.
     best: Vec<Option<crate::scores::Best>>,
+    /// Times each catalog entry has been played on this computer.
+    plays: Vec<u32>,
     played: usize,
     full_combos: usize,
     almost_fc: usize,
@@ -312,13 +323,14 @@ impl Page {
             }
             self.dup_keys = count.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k.to_string()).collect();
         }
+        let local = |c: &LocalChart| cx.local_scores.and_then(|l| l.get(c.chart_hash.as_ref()?));
+        self.plays = cx.catalog.iter().map(|c| local(c).map_or(0, |l| l.plays)).collect();
         self.best = self
             .score_keys
             .iter()
             .zip(cx.catalog)
             .map(|(k, c)| {
-                let local = cx.local_scores.and_then(|l| l.get(c.chart_hash.as_ref()?)).map_or(&[][..], Vec::as_slice);
-                crate::scores::with_local(cx.scores.and_then(|s| s.best_for_key(k)), local)
+                crate::scores::with_local(cx.scores.and_then(|s| s.best_for_key(k)), local(c).map_or(&[], |l| l.best.as_slice()))
             })
             .collect();
         self.played = self.best.iter().flatten().count();
@@ -343,6 +355,15 @@ impl Page {
             self.open = None;
         }
         self.apply(cx);
+    }
+
+    fn plays_of(&self, i: usize) -> u32 {
+        self.plays.get(i).copied().unwrap_or(0)
+    }
+
+    /// About how long a catalog entry's plays come to (ms): the song's length each time.
+    fn time_played(&self, i: usize, cx: &Ctx) -> u64 {
+        u64::from(self.plays_of(i)) * cx.catalog[i].song_length_ms
     }
 
     /// The chart whose details are open, if any.
@@ -439,6 +460,8 @@ impl Page {
                     None => (1, std::cmp::Reverse(0)),
                 });
             }
+            Some(SortBy::MostPlayed) => shown.sort_by_key(|&i| std::cmp::Reverse(self.plays_of(i))),
+            Some(SortBy::MostTime) => shown.sort_by_key(|&i| std::cmp::Reverse((self.time_played(i, cx), self.plays_of(i)))),
             // Duplicates sit next to each other.
             _ if self.filter == Some(Filter::Duplicates) => shown.sort_by_cached_key(|&i| cat[i].key.clone()),
             // Copies of a chart sit together.
@@ -820,7 +843,13 @@ impl Page {
                 sort_head("Artist", SortBy::Artist, Length::FillPortion(3)),
                 sort_head("Song", SortBy::Song, Length::FillPortion(4)),
                 sort_head("Charter", SortBy::Charter, Length::FillPortion(2)),
-                sort_head("Added", SortBy::Newest, Length::Fixed(ADDED_W)),
+                // Sorted by plays, the column shows them instead of the date (a click switches
+                // between times played and the time they come to).
+                match self.sort {
+                    Some(SortBy::MostPlayed) => sort_head("Plays ▼", SortBy::MostTime, Length::Fixed(ADDED_W)),
+                    Some(SortBy::MostTime) => sort_head("Time ▼", SortBy::MostPlayed, Length::Fixed(ADDED_W)),
+                    _ => sort_head("Added", SortBy::Newest, Length::Fixed(ADDED_W)),
+                },
                 fixed_head("Type", TYPE_W),
                 fixed_head("Art", ASSET_W),
                 fixed_head("BG", ASSET_W),
@@ -887,7 +916,15 @@ impl Page {
                         cell(&c.artist, tagged.map(|t| t.artist.as_str()), 3),
                         cell(&song, tagged.filter(|_| !dupes && !c.name.is_empty()).map(|t| t.name.as_str()), 4),
                         cell(&c.charter, tagged.map(|t| t.charter.as_str()), 2),
-                        text(added_date(c.added)).size(12).width(ADDED_W),
+                        text(match self.sort {
+                            Some(SortBy::MostPlayed | SortBy::MostTime) if self.plays_of(i) == 0 => "·".to_string(),
+                            Some(SortBy::MostPlayed) => crate::thousands(self.plays_of(i) as usize),
+                            Some(SortBy::MostTime) if c.song_length_ms == 0 => "–".to_string(),
+                            Some(SortBy::MostTime) => crate::api::play_time(self.time_played(i, cx)),
+                            _ => added_date(c.added),
+                        })
+                        .size(12)
+                        .width(ADDED_W),
                         text(c.chart_type.label()).size(12).width(TYPE_W).center(),
                         mark(Some(c.has_album_art)),
                         mark(Some(c.has_background)),
@@ -998,17 +1035,12 @@ mod tests {
         assert_eq!(your_level(&mut [6, 2, 3, 3, 4, 5, 3, 2]), Some(5));
     }
 
-    #[test]
-    fn sorts_by_date_added_and_remembers_it() {
-        let cat: Vec<Arc<LocalChart>> = [("A", "One", 30), ("B", "Two", 10), ("C", "Three", 20)]
-            .into_iter()
-            .map(|(a, n, t)| Arc::new(crate::library::test_chart(a, n, t)))
-            .collect();
-        let lyrics = HashMap::new();
-        let cx = Ctx {
-            catalog: &cat,
+    /// A page's surroundings: just these charts.
+    fn test_cx<'a>(cat: &'a [Arc<LocalChart>], lyrics: &'a HashMap<PathBuf, bool>) -> Ctx<'a> {
+        Ctx {
+            catalog: cat,
             catalog_rev: 0,
-            lyrics: &lyrics,
+            lyrics,
             scanning: false,
             lyrics_scanning: false,
             has_folders: true,
@@ -1024,7 +1056,45 @@ mod tests {
             roots: Vec::new(),
             fst: false,
             fst_rescan: None,
-        };
+        }
+    }
+
+    #[test]
+    fn sorts_by_plays_and_by_the_time_they_come_to() {
+        // (name, minutes long, times played; none: not in the game's file)
+        let songs = [("Never", 3, None), ("Short", 1, Some(10)), ("Long", 20, Some(2)), ("Once", 5, Some(1))];
+        let mut local = crate::local_scores::LocalScores::new();
+        let cat: Vec<Arc<LocalChart>> = songs
+            .into_iter()
+            .map(|(n, min, plays)| {
+                let mut c = crate::library::test_chart("Band", n, 1);
+                c.song_length_ms = min * 60_000;
+                c.chart_hash = Some(n.into());
+                if let Some(plays) = plays {
+                    local.insert(n.into(), crate::local_scores::Chart { plays, ..Default::default() });
+                }
+                Arc::new(c)
+            })
+            .collect();
+        let lyrics = HashMap::new();
+        let cx = Ctx { local_scores: Some(&local), ..test_cx(&cat, &lyrics) };
+        let names = |p: &Page| p.shown.iter().map(|&i| cat[i].name.clone()).collect::<Vec<_>>();
+        let mut p = Page::with_sort("most-played");
+        p.refresh(&cx);
+        assert_eq!(names(&p), ["Short", "Long", "Once", "Never"]);
+        // The heading switches to time: 40 minutes, 10, 5.
+        assert!(matches!(p.update(Msg::Sort(SortBy::MostTime), &cx), Out::Sorted(k) if k == "most-time"));
+        assert_eq!(names(&p), ["Long", "Short", "Once", "Never"]);
+    }
+
+    #[test]
+    fn sorts_by_date_added_and_remembers_it() {
+        let cat: Vec<Arc<LocalChart>> = [("A", "One", 30), ("B", "Two", 10), ("C", "Three", 20)]
+            .into_iter()
+            .map(|(a, n, t)| Arc::new(crate::library::test_chart(a, n, t)))
+            .collect();
+        let lyrics = HashMap::new();
+        let cx = test_cx(&cat, &lyrics);
         let names = |p: &Page| p.shown.iter().map(|&i| cat[i].name.clone()).collect::<Vec<_>>();
 
         let mut p = Page::with_sort("newest");
