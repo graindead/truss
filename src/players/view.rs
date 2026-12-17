@@ -500,7 +500,16 @@ fn first_places<'a>(s: &'a Value, places: &'a super::Places) -> (String, El<'a>)
 }
 
 /// Which of the card's numbers is the hours played.
-const HOURS: usize = 6;
+pub(super) const HOURS: usize = 6;
+
+/// Your hours played, and how long the game has been open: they share the saved card's hours box
+/// (so there's no room for the rank).
+pub(super) fn both_hours(s: &Value, open: &OpenTime) -> [(String, String); 2] {
+    [
+        (hours(num(s, "/player/stats/totalTimePlayedMs")), "hours played".into()),
+        (hours(Some(open.ms as f64)), "hours open".into()),
+    ]
+}
 
 /// The card's eight numbers, (number, what it is), as on screen and in the saved card. `open`:
 /// how long the game has been open, to show instead of the hours played.
@@ -520,6 +529,12 @@ pub(super) fn card_numbers(s: &Value, open: Option<&OpenTime>) -> [(String, Stri
         },
         (count(st("highestCombo")), "highest combo".into()),
     ]
+}
+
+/// The hardest FC at 100% and the hardest sped up, for someone with both.
+pub(super) fn both_fcs(s: &Value) -> Option<[&Value; 2]> {
+    let get = |p: &str| s.pointer(p).filter(|v| !v.is_null());
+    Some([get("/hardestFcNormal")?, get("/hardestFcFaster")?])
 }
 
 /// The FC for the hardest FC box, and its heading: the hardest at 100% (whether or not a sped-up
@@ -1058,6 +1073,8 @@ mod tests {
         let open = OpenTime { ms: 1_614_780_000, since: "2026-06-22".into() };
         assert_eq!(card_numbers(&s, None)[HOURS], ("100".into(), "hours played  ·  #371".into()));
         assert_eq!(card_numbers(&s, Some(&open))[HOURS], ("449".into(), "hours open since 2026-06-22".into()));
+        // The saved card has both.
+        assert_eq!(both_hours(&s, &open), [("100".into(), "hours played".into()), ("449".into(), "hours open".into())]);
     }
 
     #[test]

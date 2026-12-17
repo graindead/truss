@@ -184,6 +184,28 @@ impl Card {
         self.text(&format!("{tier:.0}"), x + side / 2.0, y + side * 0.72, side * 0.6, true, self.k.chip_text, side - 4.0, Align::Center);
     }
 
+    /// The size at which text fits in `max`: `size`, or smaller down to `least`.
+    fn size_to_fit(&self, s: &str, size: f32, least: f32, bold: bool, max: f32) -> f32 {
+        let mut guard = crate::chopt::draw::fonts().lock().unwrap_or_else(|e| e.into_inner());
+        let fs = &mut guard.0;
+        let attrs = Attrs::new().family(Family::Name("Segoe UI")).weight(if bold { Weight::BOLD } else { Weight::NORMAL });
+        let mut buf = Buffer::new(fs, Metrics::new(size * SCALE, size * SCALE * 1.3));
+        buf.set_size(fs, None, None);
+        buf.set_text(fs, s, &attrs, Shaping::Advanced, None);
+        buf.shape_until_scroll(fs, false);
+        let width = buf.layout_runs().map(|r| r.line_w).fold(0.0, f32::max) / SCALE;
+        // A hair smaller than it works out to, as letters don't scale perfectly evenly.
+        if width <= max { size } else { (size * max / width * 0.99).max(least) }
+    }
+
+    /// Text from `x` that's drawn smaller when it's too long for `max`, down to `sizes.1`, before
+    /// any of it is cut off. How wide it came out.
+    #[allow(clippy::too_many_arguments)]
+    fn fitted(&mut self, s: &str, x: f32, y: f32, sizes: (f32, f32), bold: bool, c: Rgb, max: f32) -> f32 {
+        let size = self.size_to_fit(s, sizes.0, sizes.1, bold, max);
+        self.text(s, x, y, size, bold, c, max, Align::Left)
+    }
+
     /// Text with its baseline at `y`, cut short with "…" to fit `max` wide. How wide it came out.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn text(&mut self, s: &str, x: f32, y: f32, size: f32, bold: bool, c: Rgb, max: f32, align: Align) -> f32 {
@@ -234,7 +256,7 @@ impl Card {
 }
 
 /// Draws a player's card: RGBA pixels, `(width, height, data)`.
-pub fn draw(l: &Loaded, other_fc: bool, open: Option<&OpenTime>, k: Colors) -> Option<(u32, u32, Vec<u8>)> {
+pub fn draw(l: &Loaded, open: Option<&OpenTime>, k: Colors) -> Option<(u32, u32, Vec<u8>)> {
     use super::view::{instrument, num, thousands, word};
     let s = &l.stats;
     let mut c = Card::new(W, H, k)?;
@@ -254,26 +276,47 @@ pub fn draw(l: &Loaded, other_fc: bool, open: Option<&OpenTime>, k: Colors) -> O
         c.text(&format!("#{}", thousands(r)), 1156.0, 130.0, 58.0, true, k.accent, 280.0, Align::Right);
     }
 
-    for (i, (n, label)) in super::view::card_numbers(s, open).iter().enumerate() {
+    for (i, (n, label)) in super::view::card_numbers(s, None).into_iter().enumerate() {
         let w = 265.0;
         let (x, y) = (44.0 + (i % 4) as f32 * (w + 17.3), 216.0 + (i / 4) as f32 * 104.0);
         c.rounded(x, y, w, 90.0, 10.0, k.raised, Some(k.line));
-        c.text(n, x + 18.0, y + 47.0, 34.0, true, k.text, w - 36.0, Align::Left);
-        c.text(label, x + 18.0, y + 74.0, 17.0, false, k.muted, w - 36.0, Align::Left);
+        // Hours played and open share a box, side by side.
+        let shown = match open {
+            Some(o) if i == super::view::HOURS => super::view::both_hours(s, o).to_vec(),
+            _ => vec![(n, label)],
+        };
+        let part = (w - 36.0) / shown.len() as f32;
+        // Ten thousand hours or more are a little smaller, to fit in half a box.
+        let size = if shown.len() > 1 && shown.iter().any(|(n, _)| n.len() > 5) { 28.0 } else { 34.0 };
+        for (j, (n, label)) in shown.iter().enumerate() {
+            let x = x + 18.0 + j as f32 * part;
+            c.text(n, x, y + 47.0, size, true, k.text, part - 8.0, Align::Left);
+            c.text(label, x, y + 74.0, 17.0, false, k.muted, part, Align::Left);
+        }
     }
 
     // Hardest FC and top artists.
     let (half, y) = (547.0, 428.0);
     c.rounded(44.0, y, half, 142.0, 10.0, k.raised, Some(k.line));
-    let (fc, title) = super::view::hardest_fc(s, other_fc);
-    c.text(title, 62.0, y + 32.0, 16.0, true, k.muted, half - 40.0, Align::Left);
+    // The hardest at 100% and the hardest sped up, or the one there is.
+    let both = super::view::both_fcs(s);
+    let (fc, title) = super::view::hardest_fc(s, false);
+    c.text(if both.is_some() { "HARDEST FCS" } else { title }, 62.0, y + 32.0, 16.0, true, k.muted, half - 40.0, Align::Left);
     match fc {
+        _ if both.is_some() => {
+            for (i, f) in both.into_iter().flatten().enumerate() {
+                let (chip, y) = (38.0, y + 43.0 + i as f32 * 46.0);
+                c.chip(num(f, "/tier").unwrap_or(0.0), 62.0, y, chip, 8.0);
+                let wide = half - 36.0 - chip - 14.0 - 70.0;
+                c.fitted(song_name(f), 62.0 + chip + 14.0, y + 16.0, (20.0, 14.0), true, k.text, wide);
+                c.fitted(&with_instrument(f, fc_credit(f)), 62.0 + chip + 14.0, y + 35.0, (15.0, 12.0), false, k.muted, wide);
+                c.text(&format!("{:.0}%", num(f, "/speed").unwrap_or(100.0)), 44.0 + half - 18.0, y + 26.0, 20.0, true, k.muted, 62.0, Align::Right);
+            }
+        }
         Some(f) => {
             c.chip(num(f, "/tier").unwrap_or(0.0), 62.0, y + 52.0, 64.0, 10.0);
-            c.text(song_name(f), 144.0, y + 80.0, 25.0, true, k.text, half - 120.0, Align::Left);
-            let mut about = fc_about(f);
-            about.insert(1.min(about.len()), instrument(word(f, "/instrument")).to_string());
-            c.text(&about.join("  ·  "), 144.0, y + 110.0, 18.0, false, k.muted, half - 120.0, Align::Left);
+            c.fitted(song_name(f), 144.0, y + 80.0, (25.0, 15.0), true, k.text, half - 120.0);
+            c.fitted(&with_instrument(f, fc_about(f)), 144.0, y + 110.0, (18.0, 13.0), false, k.muted, half - 120.0);
         }
         None => {
             c.text("No FC on a rated chart yet", 62.0, y + 84.0, 22.0, false, k.muted, half - 40.0, Align::Left);
@@ -321,15 +364,26 @@ fn song_name(f: &Value) -> &str {
     }
 }
 
+/// What's said under an FC's name, with the instrument after the artist.
+fn with_instrument(f: &Value, mut about: Vec<String>) -> String {
+    let artist = !super::view::word(f, "/artist").is_empty();
+    about.insert(usize::from(artist), super::view::instrument(super::view::word(f, "/instrument")).to_string());
+    about.join("  ·  ")
+}
+
+/// An FC's artist, and any modifiers it was played with.
+fn fc_credit(f: &Value) -> Vec<String> {
+    let mods = f.pointer("/modifiers").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    std::iter::once(super::view::word(f, "/artist")).chain(mods).filter(|t| !t.is_empty()).map(String::from).collect()
+}
+
 /// What's said under an FC's name: the artist, how sped up it was, and any modifiers.
 fn fc_about(f: &Value) -> Vec<String> {
     use super::view::{num, word};
-    let mut about = vec![word(f, "/artist").to_string()];
+    let mut about = fc_credit(f);
     if let Some(sp) = num(f, "/speed").filter(|s| *s != 100.0) {
-        about.push(super::view::speed_note(sp, num(f, "/chartTier")));
+        about.insert(usize::from(!word(f, "/artist").is_empty()), super::view::speed_note(sp, num(f, "/chartTier")));
     }
-    about.extend(f.pointer("/modifiers").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from));
-    about.retain(|t| !t.is_empty());
     about
 }
 
@@ -380,10 +434,10 @@ fn versus_half(c: &mut Card, l: &Loaded, other_fc: bool, x: f32, y: f32, wins: [
         Some(f) => {
             c.chip(num(f, "/tier").unwrap_or(0.0), x + PAD + 16.0, fy + 18.0, 60.0, 10.0);
             c.text(title, mx, fy + 28.0, 13.0, true, k.muted, room, Align::Left);
-            c.text(song_name(f), mx, fy + 56.0, 22.0, true, k.text, room, Align::Left);
+            c.fitted(song_name(f), mx, fy + 56.0, (22.0, 15.0), true, k.text, room);
             let mut about = fc_about(f);
             about.extend(num(f, "/harderThan").map(|h| format!("harder than {h:.0}%")));
-            c.text(&about.join("  ·  "), mx, fy + 80.0, 15.0, false, k.muted, room, Align::Left);
+            c.fitted(&about.join("  ·  "), mx, fy + 80.0, (15.0, 12.0), false, k.muted, room);
         }
         None => {
             c.text("No FC on a rated chart yet", x + PAD + 16.0, fy + 56.0, 20.0, false, k.muted, inner - 32.0, Align::Left);
@@ -413,14 +467,15 @@ fn versus_half(c: &mut Card, l: &Loaded, other_fc: bool, x: f32, y: f32, wins: [
         }
         let nx = x + PAD + 24.0 + 12.0;
         let end = right - pct_w - 8.0;
-        let w = c.text(song_name(f), nx, ry + 24.0, 17.0, true, k.text, end - nx, Align::Left);
-        let mut rest = word(f, "/artist").to_string();
-        if let Some(sp) = num(f, "/speed").filter(|s| *s != 100.0) {
-            rest = format!("{rest}  ·  {sp:.0}%");
-        }
+        // A sped-up run's speed always shows; the artist does when the name leaves room.
+        let speed = num(f, "/speed").filter(|s| *s != 100.0).map(|sp| format!("{sp:.0}%"));
+        let room = end - nx - if speed.is_some() { 62.0 } else { 0.0 };
+        let w = c.fitted(song_name(f), nx, ry + 24.0, (17.0, 13.5), true, k.text, room);
         let ax = nx + w + 8.0;
-        if !rest.is_empty() && end - ax > 40.0 {
-            c.text(&format!("·  {rest}"), ax, ry + 24.0, 15.0, false, k.muted, end - ax, Align::Left);
+        let artist = Some(word(f, "/artist").to_string()).filter(|a| !a.is_empty() && room - w > 60.0);
+        let rest: Vec<String> = [artist, speed].into_iter().flatten().collect();
+        if !rest.is_empty() {
+            c.fitted(&format!("·  {}", rest.join("  ·  ")), ax, ry + 24.0, (15.0, 12.0), false, k.muted, end - ax);
         }
     }
 }
@@ -510,9 +565,9 @@ pub(super) fn write_png((w, h, px): (u32, u32, Vec<u8>), path: &std::path::Path)
     img.save_with_format(path, image::ImageFormat::Png).map_err(|e| e.to_string())
 }
 
-/// Saves a player's card as a PNG. `open`: its hours box shows how long the game has been open.
-pub fn save(l: &Loaded, other_fc: bool, open: Option<&OpenTime>, k: Colors, path: &std::path::Path) -> Result<(), String> {
-    write_png(draw(l, other_fc, open, k).ok_or("Couldn't draw the card.")?, path)
+/// Saves a player's card as a PNG. `open`: how long the game has been open, for your own.
+pub fn save(l: &Loaded, open: Option<&OpenTime>, k: Colors, path: &std::path::Path) -> Result<(), String> {
+    write_png(draw(l, open, k).ok_or("Couldn't draw the card.")?, path)
 }
 
 /// Saves two players' comparison card as a PNG.
@@ -540,9 +595,9 @@ mod tests {
         let px: Vec<u8> = (0..300u32 * 200).flat_map(|i| [(i % 300) as u8, (i / 300) as u8, 200, 255]).collect();
         let l = Loaded { name: p.profile.username.clone(), stats, picture: None, picture_rgba: Some((300, 200, px)), runs: Default::default() };
         let out = std::path::Path::new(&file).with_extension("png");
-        save(&l, false, None, Colors::KUSHA, &out).unwrap();
+        save(&l, None, Colors::KUSHA, &out).unwrap();
         let open = OpenTime { ms: 1_614_780_000, since: "2026-06-22".into() };
-        save(&l, false, Some(&open), Colors::KUSHA, &out.with_extension("open.png")).unwrap();
+        save(&l, Some(&open), Colors::KUSHA, &out.with_extension("open.png")).unwrap();
         println!("SAVED {}", out.display());
     }
 
