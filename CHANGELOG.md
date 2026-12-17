@@ -3,6 +3,15 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.56
+
+- **Play counts in Library:** a chart's details show how many times you've played it and about how
+  long that comes to, and you can sort by either.
+- **Most played:** a new list on Stats of the songs you've spent the most time on, from every run
+  you've submitted.
+- **Hours open:** click the hours played box on your card to see how long Clone Hero has been open
+  instead, menus and restarts included. Saving the card keeps whichever is showing.
+
 ## v0.1.55
 
 - **Paths for Clone Hero v1.0 and 4080:** Pathing has a drop-down to choose between CHOpt 1.19, for
