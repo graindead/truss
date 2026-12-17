@@ -187,7 +187,7 @@ fn form(runs: &[Run]) -> Value {
     })
 }
 
-/// Skill points per instrument (see skill.rs), best instrument first, with each one's top runs.
+/// Truss Rating per instrument (see skill.rs), best instrument first, with each one's top runs.
 fn skill(runs: &[Run]) -> Value {
     let mut by: BTreeMap<&str, Vec<(f64, &Run)>> = BTreeMap::new();
     for r in runs.iter().filter(|r| r.at_least()) {
@@ -524,7 +524,7 @@ mod tests {
         assert!(v["skill"]["best"].is_null());
     }
 
-    /// Not a check: prints skill points for kept players, to judge the formula by.
+    /// Not a check: prints the Truss Rating of kept players, to judge the formula by.
     /// `TRUSS_PP_STUDY=<folder of player .json> cargo test --profile quick pp_study -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -538,7 +538,7 @@ mod tests {
             println!("
 == {} (score rank #{rank}, {} scores)", v["player"]["username"], p.scores.len());
             for i in v["skill"]["instruments"].as_array().unwrap() {
-                println!("  {:<10} {:>8.0} pp from {} runs", i["instrument"].as_str().unwrap(), i["total"].as_f64().unwrap(), i["runs"]);
+                println!("  {:<10} {:>8.0} TR from {} runs", i["instrument"].as_str().unwrap(), i["total"].as_f64().unwrap(), i["runs"]);
             }
             if let Some(i) = v["skill"]["instruments"].get(0) {
                 for r in i["top"].as_array().unwrap().iter().take(6) {

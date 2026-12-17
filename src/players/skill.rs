@@ -1,4 +1,4 @@
-//! Skill points: one number for how good a player is on an instrument, built the way osu!'s
+//! The Truss Rating (TR): one number for how good a player is on an instrument, built the way osu!'s
 //! performance points (pp) are. Each counted run earns points from how hard the chart was and how
 //! well it was played; a player's total adds their best runs with shrinking weights, so a few
 //! great runs count for far more than a pile of easy ones.

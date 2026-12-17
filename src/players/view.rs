@@ -217,7 +217,7 @@ fn card<'a>(l: &'a Loaded, across: usize, side: Side, other_fc: bool, open: Opti
     let since = word(s, "/player/since");
     let since = chrono::NaiveDate::parse_from_str(since, "%Y-%m-%d").map(|d| d.format("member since %B %Y").to_string()).unwrap_or_default();
     let main = list(s, "/player/instruments").first().map(|i| format!("{} player", instrument(word(i, "/instrument")))).unwrap_or_default();
-    // On two lines, as next to skill points and the rank there's no room for one (comparing).
+    // On two lines, as next to the Truss Rating and the rank there's no room for one (comparing).
     // Comparing, each card links to its player's page (one player's has a button above it).
     let page = (across < 4).then(|| {
         button(line("Leaderboard page ↗", 13)).padding(0).style(style::nav_button(false)).on_press(Msg::Open(word(s, "/player/page").to_string()))
@@ -230,8 +230,8 @@ fn card<'a>(l: &'a Loaded, across: usize, side: Side, other_fc: bool, open: Opti
     .spacing(16)
     .align_y(Alignment::Center);
     if let Some(p) = num(s, "/skill/best") {
-        let label = format!("SKILL  ·  {}", instrument(word(s, "/skill/bestInstrument")).to_uppercase());
-        head = head.push(column![line(label, 11).style(muted), line(skill_points(p), 28).font(crate::BOLD).style(accent)].align_x(Alignment::End));
+        let label = format!("TRUSS RATING  ·  {}", instrument(word(s, "/skill/bestInstrument")).to_uppercase());
+        head = head.push(column![line(label, 11).style(muted), line(truss_rating(p), 28).font(crate::BOLD).style(accent)].align_x(Alignment::End));
     }
     if let Some(r) = num(s, "/player/ranks/totalScore") {
         head = head.push(
@@ -302,12 +302,12 @@ fn card<'a>(l: &'a Loaded, across: usize, side: Side, other_fc: bool, open: Opti
     column![head, grid, foot].spacing(8).width(Length::Fill).into()
 }
 
-/// Skill points as shown: whole points.
-pub(super) fn skill_points(p: f64) -> String {
-    format!("{} pp", thousands(p.round()))
+/// A Truss Rating as shown: whole points.
+pub(super) fn truss_rating(p: f64) -> String {
+    format!("{} TR", thousands(p.round()))
 }
 
-/// Each instrument's skill points, and the best instrument's top runs.
+/// Each instrument's Truss Rating, and the best instrument's top runs.
 fn skill(s: &Value) -> El<'_> {
     let all = list(s, "/skill/instruments");
     if all.is_empty() {
@@ -316,7 +316,7 @@ fn skill(s: &Value) -> El<'_> {
     let mut totals = Vec::new();
     for i in all.iter().take(4) {
         let label = format!("{}, {}", instrument(word(i, "/instrument")), plural(num(i, "/runs").unwrap_or(0.0), "run"));
-        totals.push(tile(num(i, "/total").map_or(String::new(), skill_points), label));
+        totals.push(tile(num(i, "/total").map_or(String::new(), truss_rating), label));
     }
     tiles(4, totals)
 }
@@ -339,7 +339,7 @@ static NO_PLACES: super::Places = super::Places::None;
 /// Most played's when nothing's been added up.
 static NO_PLAYED: super::MostPlayed = super::MostPlayed { found: None, reading: None, error: None };
 
-/// One list of runs at a time, picked with tabs above it: skill points, hardest FCs, best passes,
+/// One list of runs at a time, picked with tabs above it: Truss Rating, hardest FCs, best passes,
 /// near-FCs, longest FCs, and the songs played most.
 fn top_runs<'a>(s: &'a Value, shown: RunList, places: &'a super::Places, played: &'a super::MostPlayed, open: Option<&'a OpenTime>) -> El<'a> {
     let notes = |r: &Value| count(num(r, "/notes"));
@@ -366,13 +366,13 @@ fn top_runs<'a>(s: &'a Value, shown: RunList, places: &'a super::Places, played:
         RunList::Skill => (
             match best {
                 Some(b) => format!(
-                    "The runs worth the most skill points on {}. Like osu!'s pp: harder charts and cleaner runs earn more, and the best runs count most. Formula {}.",
+                    "The runs worth the most TR on {}. Like osu!'s pp: harder charts and cleaner runs earn more, and the best runs count most. Formula {}.",
                     instrument(word(b, "/instrument")).to_lowercase(),
                     word(s, "/skill/version"),
                 ),
                 None => "No rated runs to count yet.".into(),
             },
-            run_table(best.map_or(&[][..], |b| list(b, "/top")), &[("Accuracy", acc), ("", fc), ("Points", pts)]),
+            run_table(best.map_or(&[][..], |b| list(b, "/top")), &[("Accuracy", acc), ("", fc), ("TR", pts)]),
         ),
         RunList::Hardest => {
             let unrated = match num(s, "/fcsUnrated").filter(|n| *n > 0.0) {
@@ -402,7 +402,7 @@ fn top_runs<'a>(s: &'a Value, shown: RunList, places: &'a super::Places, played:
     };
     let tab = |label: &'static str, l: RunList| crate::style::tab(label, shown == l, 14, Msg::Runs(l));
     let tabs = row![
-        tab("Skill points", RunList::Skill),
+        tab("Truss Rating", RunList::Skill),
         tab("Hardest FCs", RunList::Hardest),
         tab("Best passes", RunList::Passes),
         tab("Near-FCs", RunList::Near),
@@ -798,10 +798,10 @@ fn details<'a>(l: &'a Loaded, runs: RunList, places: &'a super::Places, played: 
         1 => tiers.into_iter().next().unwrap(),
         _ => tiles(2, tiers),
     };
-    // The best instrument's skill points are in the card's header; the rest only matter for
+    // The best instrument's Truss Rating is in the card's header; the rest only matter for
     // someone with points on more than one (an empty stand-in otherwise keeps the layout's shape).
     let per_instrument: El = if list(s, "/skill/instruments").len() > 1 {
-        section("Skill points by instrument", "", skill(s))
+        section("Truss Rating by instrument", "", skill(s))
     } else {
         space().width(0).height(0).into()
     };
@@ -853,9 +853,9 @@ fn table<'a>(a: &Loaded, b: &Loaded) -> El<'a> {
     let bigs: fn(Option<f64>) -> String = |n| show(n, big);
     let rank: fn(Option<f64>) -> String = |n| show(n, |n| format!("#{}", thousands(n)));
     let tier: fn(Option<f64>) -> String = |n| show(n, |n| format!("tier {n:.0}"));
-    let pp: fn(Option<f64>) -> String = |n| show(n, skill_points);
+    let tr: fn(Option<f64>) -> String = |n| show(n, truss_rating);
     let rows: [Row; 14] = [
-        ("Skill points", "/skill/best", pp, 1),
+        ("Truss Rating", "/skill/best", tr, 1),
         ("Score rank", "/player/ranks/totalScore", rank, -1),
         ("Total score", "/player/stats/totalScore", bigs, 1),
         ("Average accuracy", "/overall/simple", pct, 1),
@@ -1034,7 +1034,7 @@ impl PlayersTool {
         }
         let body: El = match (&self.main, &self.other) {
             (None, _) => note(
-                "Type a Clone Hero username for a player card, averages, hardest FCs and skill points. Load a leaderboard in Clone Hero while signed in, and your own card shows here by itself.",
+                "Type a Clone Hero username for a player card, averages, hardest FCs and Truss Rating. Load a leaderboard in Clone Hero while signed in, and your own card shows here by itself.",
             ),
             (Some(m), None) => match m.ready() {
                 Some(l) => column![card(l, 4, Side::Main, m.other_fc, self.open_time_of(m.id).map(|t| (t, self.show_open))), details(l, self.runs, self.places.get(&m.id).unwrap_or(&NO_PLACES), self.played.get(&m.id).unwrap_or(&NO_PLAYED), self.open_time_of(m.id))].spacing(22).into(),
