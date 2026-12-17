@@ -3,6 +3,15 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.55
+
+- **Paths for Clone Hero v1.0 and 4080:** Pathing has a drop-down to choose between CHOpt 1.19, for
+  Clone Hero v1.1, and CHOpt 1.13.2, for v1.0 and the 4080 tournament version.
+- **Path image names:** any settings you've changed are now in the file name by default, like
+  `Artist - Song path [50% squeeze]`. There's a button for the CHOpt version too.
+- **Fixed:** finding a path could fill up your memory on charts that end on a giant sustain at
+  999,999 BPM. Truss now stops and says so.
+
 ## v0.1.54
 
 - **Fixed:** a chart preview kept playing for a while after closing Truss.
