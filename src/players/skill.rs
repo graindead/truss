@@ -3,16 +3,16 @@
 //! well it was played; a player's total adds their best runs with shrinking weights, so a few
 //! great runs count for far more than a pile of easy ones.
 //!
-//! Following osu!: a difficulty value that grows with the cube of the chart's level, a bonus for
-//! long charts, a miss penalty (softer than osu!'s) that's gentler on long charts, a separate accuracy value, the two
-//! combined as a 1.1-norm, and a small bonus for how many charts count. osu! splits difficulty
+//! Following osu!: a difficulty value that grows with the cube of the chart's level (a long
+//! chart counts as a higher one), a miss penalty that's gentler on long charts, a separate accuracy value (smaller
+//! on easy charts), the two combined as a 1.1-norm, and a small bonus for how many charts count. osu! splits difficulty
 //! into aim and speed; Fretwork rates a chart as one number, so here there's one difficulty value.
 //!
 //! Only rated Expert runs count, at normal speed or faster, without modifiers that make the
 //! notes easier (the same runs as "Hardest FCs"). Unrated charts earn nothing.
 
 /// Shown next to the number: points from different versions of the formula don't compare.
-pub const VERSION: &str = "v9";
+pub const VERSION: &str = "v10";
 /// Each run counts this much less than the one above it (osu!'s 0.95).
 pub const DECAY: f64 = 0.95;
 /// Runs past this many add next to nothing (0.95^100 is under 0.6%), so they're left out.
@@ -22,13 +22,17 @@ pub const COUNTED: usize = 100;
 const DIFFICULTY: f64 = 1.2;
 /// Everything (runs and the bonus) is scaled by this, which changes no one's order: with osu!'s
 /// constants as they are, totals came out in the tens of thousands. A 1000-note tier 6 full combo
-/// comes to about 145 points.
-const SCALE: f64 = 0.35;
+/// comes to about 157 points. (v9's was 0.35; v10 takes more off for misses, so this keeps strong
+/// players' totals about where they were.)
+const SCALE: f64 = 0.38;
 /// osu!'s accuracy value for a map of overall difficulty OD is 2.83 x 1.52163^OD x accuracy^24.
 /// Clone Hero's hit window is fixed, so this uses OD 8; Precision Mode, with its narrower window,
 /// counts as OD 10.
 const OD: f64 = 8.0;
 const OD_PRECISION: f64 = 10.0;
+/// Below this level the accuracy value shrinks with the square of the level. osu!'s doesn't look
+/// at difficulty, which made any easy full combo worth half of a tier 4 one.
+const FULL_ACCURACY_LEVEL: f64 = 6.0;
 /// Faster than this counts as this for difficulty. How much harder a chart gets with speed is
 /// estimated (Fretwork measured it up to 150%), and far past that the estimate runs away: a
 /// 4-note chart at 5000% came out as tier 13.
@@ -37,12 +41,16 @@ pub const SPEED_CAP: u32 = 300;
 /// handful of notes shows little whatever the speed. osu! has no such cut; its star rating is
 /// already low for tiny maps.
 const SHORT: f64 = 200.0;
-/// Past LONG_FROM notes, the length bonus grows by this much for each tenfold (osu!'s 0.5, from
-/// 2000 notes there; later here, so only medleys and full albums get it).
-const LONG_FROM: f64 = 3500.0;
-const LONG_BONUS: f64 = 0.5;
-/// Misses allowed before a run's points about halve, per square root of its notes.
-const MISS_ALLOWANCE: f64 = 1.0;
+/// Past LONG_FROM notes, a chart counts as this many levels harder for each tenfold: staying
+/// clean for a whole album is hard however even it is. Measured on 10,940 runs by twelve
+/// players: ten times the notes made a full combo as unlikely as 2.2 more levels did (1.6 to 2.9
+/// with any one player left out).
+const LONG_FROM: f64 = 1000.0;
+const LONG_LEVELS: f64 = 2.0;
+/// Misses allowed before a run's points about halve, per square root of its notes. Chosen by what
+/// best told, from half of twelve players' charts, who'd do better on the other half (about
+/// 14,000 runs): 0.2 to 0.4 did best (right for 89% of pairs, against 84% with v9's 1.0).
+const MISS_ALLOWANCE: f64 = 0.3;
 /// osu!'s final multiplier.
 const MULTIPLIER: f64 = 1.14;
 
@@ -65,29 +73,30 @@ pub fn points(p: Play) -> f64 {
     let notes = f64::from(p.notes.max(1));
     let acc = (p.accuracy / 100.0).clamp(0.0, 1.0);
 
-    // osu!'s length bonus: up to 35% more by 2000 notes. Past LONG_FROM notes, LONG_BONUS more for
-    // each tenfold (a 35,000-note full album gets 85% more than a short chart).
-    let length = 0.95 + 0.4 * (notes / 2000.0).min(1.0) + if notes > LONG_FROM { LONG_BONUS * (notes / LONG_FROM).log10() } else { 0.0 };
+    // osu!'s length bonus as far as LONG_FROM notes, then extra levels: a 10,000-note album at
+    // level 8 counts as level 10.
+    let length = 0.95 + 0.4 * notes.min(LONG_FROM) / 2000.0;
+    let level = p.level.max(0.0) + LONG_LEVELS * (notes / LONG_FROM).log10().max(0.0);
     // osu!'s miss penalty shape, 0.96 / (misses / allowance + 1): any miss costs 4%, and the
     // points roughly halve once the misses reach the allowance. osu! allows 4 x ln(objects)^0.94
-    // (about 29 at 3500), made for maps where every miss breaks a combo; Clone Hero charts run to
-    // thousands of notes and a few misses are a far smaller slip, so the allowance here grows with
-    // the square root of the notes instead: about 22 at 500 notes, 59 at 3500.
+    // (about 29 at 3500); here it grows with the square root of the notes: about 7 at 500 notes,
+    // 18 at 3500 (see MISS_ALLOWANCE).
     let misses = f64::from(p.misses);
     let miss = if misses > 0.0 { 0.96 / (misses / (MISS_ALLOWANCE * notes.sqrt()) + 1.0) } else { 1.0 };
-    let difficulty = DIFFICULTY * p.level.max(0.0).powi(3) * length * miss * (0.5 + acc / 2.0);
+    let difficulty = DIFFICULTY * level.powi(3) * length * miss * (0.5 + acc / 2.0);
 
-    // osu!'s accuracy value, which doesn't depend on difficulty, only on the hit window and how
-    // many notes the accuracy is measured over.
+    // osu!'s accuracy value, from the hit window and how many notes the accuracy is measured
+    // over; here an easy chart's is smaller too.
     let od = if p.precision { OD_PRECISION } else { OD };
-    let accuracy = 2.83 * 1.52163_f64.powf(od) * acc.powi(24) * (notes / 1000.0).powf(0.3).min(1.15);
+    let easy = (p.level / FULL_ACCURACY_LEVEL).clamp(0.0, 1.0).powi(2);
+    let accuracy = 2.83 * 1.52163_f64.powf(od) * acc.powi(24) * (notes / 1000.0).powf(0.3).min(1.15) * easy;
 
     let short = (f64::from(p.notes) / SHORT).min(1.0);
     short * SCALE * MULTIPLIER * (difficulty.powf(1.1) + accuracy.powf(1.1)).powf(1.0 / 1.1)
 }
 
 /// A player's total from their runs' points: best first, each worth DECAY times the one before,
-/// plus osu!'s bonus for how many runs count (up to about 146 points here, near the full amount
+/// plus osu!'s bonus for how many runs count (up to about 158 points here, near the full amount
 /// by 1000 runs).
 pub fn total(points: impl IntoIterator<Item = f64>) -> f64 {
     let mut p: Vec<f64> = points.into_iter().filter(|p| p.is_finite() && *p > 0.0).collect();
@@ -124,6 +133,18 @@ mod tests {
         assert!(points(play(8.0, 1000, 0)) > fc);
         assert!(points(play(6.0, 1000, 5)) < fc);
         assert!(points(play(6.0, 1000, 20)) < points(play(6.0, 1000, 5)));
+        // What some runs come to (worked out apart from this code too).
+        for (level, notes, misses, want) in
+            [(6.0, 1000, 0, 157.0), (8.0, 1000, 0, 331.8), (8.0, 1000, 1, 291.1), (8.0, 1000, 10, 163.5), (8.0, 10_000, 0, 625.9), (8.0, 10_000, 5, 520.0)]
+        {
+            let p = points(play(level, notes, misses));
+            assert!((p - want).abs() < 0.1, "{level} {notes} {misses} {p}");
+        }
+        // A full album's full combo beats a short one two levels up... but not three.
+        let album = points(play(8.0, 15_000, 0));
+        assert!(album > points(play(10.0, 1000, 0)) && album < points(play(11.0, 1000, 0)));
+        // An easy full combo is worth little next to a harder one.
+        assert!(points(play(1.0, 1000, 0)) < 0.05 * points(play(4.0, 1000, 0)));
         // The same number of misses hurts less on a longer chart.
         let short = points(play(6.0, 500, 10)) / points(play(6.0, 500, 0));
         let long = points(play(6.0, 3000, 10)) / points(play(6.0, 3000, 0));
