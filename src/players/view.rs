@@ -1,6 +1,7 @@
 //! What the Player Stats tab looks like.
 
 use super::versus::{self, Shared};
+use crate::game_time::OpenTime;
 use super::{Loaded, Msg, PlayersTool, Search, Side, Slot, State};
 use crate::style;
 use iced::widget::canvas::{self, Canvas, Frame, Path, Stroke, Text};
@@ -160,6 +161,13 @@ fn tile<'a>(value: String, label: String) -> El<'a> {
         .into()
 }
 
+/// A tile that shows something else when clicked (`hint` says what).
+fn switch_tile<'a>(value: String, label: String, hint: &'static str, msg: Msg) -> El<'a> {
+    let top = row![line(value, 22).font(crate::BOLD).width(Length::Fill), line(hint, 11).style(muted)].spacing(6);
+    let t = container(column![top, line(label, 12).style(muted)].spacing(2)).padding([10, 12]).width(Length::Fill).clip(true).style(raised);
+    iced::widget::mouse_area(t).on_press(msg).interaction(mouse::Interaction::Pointer).into()
+}
+
 /// Tiles in rows of `across`.
 fn tiles<'a>(across: usize, all: Vec<El<'a>>) -> El<'a> {
     let mut out = column![].spacing(8);
@@ -195,8 +203,9 @@ fn small_button<'a>(label: impl Into<String>, msg: Option<Msg>) -> El<'a> {
 // ---------- The card ----------
 
 /// The player card. `across`: tiles in a row (fewer when two cards are side by side).
-/// `side`: which player it is, and `other_fc`: its hardest FC box shows the other speed's.
-fn card<'a>(l: &'a Loaded, across: usize, side: Side, other_fc: bool) -> El<'a> {
+/// `side`: which player it is, and `other_fc`: its hardest FC box shows the other speed's. `open`: on
+/// your card, how long the game has been open, and whether the hours box shows that.
+fn card<'a>(l: &'a Loaded, across: usize, side: Side, other_fc: bool, open: Option<(&'a OpenTime, bool)>) -> El<'a> {
     let s = &l.stats;
     let picture: El = match &l.picture {
         Some(h) => image(h.clone()).width(84).height(84).content_fit(iced::ContentFit::Cover).border_radius(12).into(),
@@ -234,7 +243,18 @@ fn card<'a>(l: &'a Loaded, across: usize, side: Side, other_fc: bool) -> El<'a> 
         border: Border { radius: 8.0.into(), ..Default::default() },
         ..Default::default()
     });
-    let grid = tiles(across, card_numbers(s).into_iter().map(|(n, label)| tile(n, label)).collect());
+    let numbers = card_numbers(s, open.filter(|(_, shown)| *shown).map(|(t, _)| t));
+    let grid = tiles(
+        across,
+        numbers
+            .into_iter()
+            .enumerate()
+            .map(|(i, (n, label))| match open {
+                Some((_, shown)) if i == HOURS => switch_tile(n, label, if shown { "Click for hours played" } else { "Click for hours open" }, Msg::SwitchHours),
+                _ => tile(n, label),
+            })
+            .collect(),
+    );
     let (fc, title) = hardest_fc(s, other_fc);
     let hardest: El = match fc {
         Some(f) => row![
@@ -265,14 +285,20 @@ fn card<'a>(l: &'a Loaded, across: usize, side: Side, other_fc: bool) -> El<'a> 
     if both {
         fc_head = fc_head.push(space().width(Length::Fill)).push(line(if title.contains("SPED") { "Click for 100%" } else { "Click for sped up" }, 11).style(muted));
     }
-    let hardest = panel(column![fc_head, hardest].spacing(8));
+    // Side by side, the FC's box and the top artists' are the same height: room for three artists.
+    let wide = across >= 4;
+    let height = if wide { Length::Fixed(114.0) } else { Length::Shrink };
+    let boxed = |e: El<'a>| -> El<'a> { container(e).padding(14).width(Length::Fill).height(height).style(raised).into() };
+    // The FC sits in the middle of what its heading leaves.
+    let body = container(hardest).height(if wide { Length::Fill } else { Length::Shrink }).align_y(Alignment::Center);
+    let hardest = boxed(column![fc_head, body].spacing(8).into());
     let hardest: El = if both {
         iced::widget::mouse_area(hardest).on_press(Msg::SwitchFc(side)).interaction(mouse::Interaction::Pointer).into()
     } else {
         hardest
     };
-    let top = panel(column![label("TOP ARTISTS"), top].spacing(8));
-    let foot: El = if across >= 4 { row![hardest, top].spacing(8).into() } else { column![hardest, top].spacing(8).into() };
+    let top = boxed(column![label("TOP ARTISTS"), top].spacing(8).into());
+    let foot: El = if wide { row![hardest, top].spacing(8).into() } else { column![hardest, top].spacing(8).into() };
     column![head, grid, foot].spacing(8).width(Length::Fill).into()
 }
 
@@ -304,15 +330,18 @@ pub enum RunList {
     Passes,
     Near,
     Longest,
+    Played,
     Firsts,
 }
 
 /// First places' state when nobody has looked for them.
 static NO_PLACES: super::Places = super::Places::None;
+/// Most played's when nothing's been added up.
+static NO_PLAYED: super::MostPlayed = super::MostPlayed { found: None, reading: None, error: None };
 
 /// One list of runs at a time, picked with tabs above it: skill points, hardest FCs, best passes,
-/// near-FCs, longest FCs.
-fn top_runs<'a>(s: &'a Value, shown: RunList, places: &'a super::Places) -> El<'a> {
+/// near-FCs, longest FCs, and the songs played most.
+fn top_runs<'a>(s: &'a Value, shown: RunList, places: &'a super::Places, played: &'a super::MostPlayed, open: Option<&'a OpenTime>) -> El<'a> {
     let notes = |r: &Value| count(num(r, "/notes"));
     let date = |r: &Value| word(r, "/date").to_string();
     let time = |r: &Value| show(num(r, "/time"), |ms| crate::api::clock(ms as i64));
@@ -368,6 +397,7 @@ fn top_runs<'a>(s: &'a Value, shown: RunList, places: &'a super::Places) -> El<'
             run_table(near, &[("Missed", missed), (over_head, over), ("Accuracy", acc)]),
         ),
         RunList::Longest => ("By number of notes, rated or not.".into(), run_table(list(s, "/longestFcs"), &[("Notes", notes), ("Duration", time), ("Date", date)])),
+        RunList::Played => most_played(s, played, open),
         RunList::Firsts => first_places(s, places),
     };
     let tab = |label: &'static str, l: RunList| crate::style::tab(label, shown == l, 14, Msg::Runs(l));
@@ -377,10 +407,43 @@ fn top_runs<'a>(s: &'a Value, shown: RunList, places: &'a super::Places) -> El<'
         tab("Best passes", RunList::Passes),
         tab("Near-FCs", RunList::Near),
         tab("Longest FCs", RunList::Longest),
+        tab("Most played", RunList::Played),
         tab("First places", RunList::Firsts),
     ]
     .spacing(6);
-    column![tabs, note(about), table].spacing(8).into()
+    column![tabs].push((!about.is_empty()).then(|| note(about))).push(table).spacing(8).into()
+}
+
+/// The Most played tab: what every run adds up to, or the server's own list until they've been
+/// read, with a button to read them (or the new ones). `open`: how long the game has been open,
+/// for your own.
+fn most_played<'a>(s: &'a Value, played: &'a super::MostPlayed, open: Option<&'a OpenTime>) -> (String, El<'a>) {
+    let plays = |r: &Value| count(num(r, "/plays"));
+    let time = |r: &Value| show(num(r, "/time"), |ms| crate::api::play_time(ms as u64));
+    let mut totals = Vec::new();
+    let (about, rows) = match &played.found {
+        Some(f) => {
+            totals.push(tile(crate::api::play_time(f.ms), "in submitted runs".into()));
+            totals.push(tile(count(Some(f.runs as f64)), "submitted runs".into()));
+            totals.push(tile(count(Some(f.songs as f64)), "songs".into()));
+            (String::new(), f.rows.as_slice())
+        }
+        None => (format!("The {} with the most runs.", plural(list(s, "/mostPlayed").len() as f64, "song")), list(s, "/mostPlayed")),
+    };
+    if let Some(o) = open {
+        totals.push(tile(crate::api::play_time(o.ms), format!("with the game open since {}", o.since)));
+    }
+    let totals = (!totals.is_empty()).then(|| tiles(4, totals));
+    let control: El = match played.reading {
+        Some((_, 0)) => row![note("Reading runs…"), small_button("Stop", Some(Msg::StopPlayed))].spacing(10).align_y(Alignment::Center).into(),
+        Some((done, total)) => row![progress_bar(0.0..=1.0, done as f32 / total as f32).girth(6), small_button("Stop", Some(Msg::StopPlayed))]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into(),
+        None => small_button(if played.found.is_some() { "Update" } else { "Read every run" }, Some(Msg::FindPlayed)),
+    };
+    let failed = played.error.as_ref().map(|e| text(e.clone()).size(12).style(text::danger));
+    (about, column![].push(totals).push(control).push(failed).push(scrolling_table(rows, &[("Runs", plays), ("Time", time)])).spacing(8).into())
 }
 
 /// The First places tab: a button to look them up (each chart's leaderboard, one at a time),
@@ -436,8 +499,12 @@ fn first_places<'a>(s: &'a Value, places: &'a super::Places) -> (String, El<'a>)
     }
 }
 
-/// The card's eight numbers, (number, what it is), as on screen and in the saved card.
-pub(super) fn card_numbers(s: &Value) -> [(String, String); 8] {
+/// Which of the card's numbers is the hours played.
+const HOURS: usize = 6;
+
+/// The card's eight numbers, (number, what it is), as on screen and in the saved card. `open`:
+/// how long the game has been open, to show instead of the hours played.
+pub(super) fn card_numbers(s: &Value, open: Option<&OpenTime>) -> [(String, String); 8] {
     let st = |k: &str| num(s, &format!("/player/stats/{k}"));
     let rank = |k: &str| num(s, &format!("/player/ranks/{k}")).map_or(String::new(), |r| format!("  ·  #{}", thousands(r)));
     [
@@ -447,7 +514,10 @@ pub(super) fn card_numbers(s: &Value) -> [(String, String); 8] {
         (show(st("totalScore"), big), "total score".into()),
         (count(st("totalStarsEarned")), format!("stars{}", rank("starsEarned"))),
         (show(st("notesHit"), big), format!("notes hit{}", rank("notesHit"))),
-        (hours(st("totalTimePlayedMs")), format!("hours played{}", rank("hoursPlayed"))),
+        match open {
+            Some(o) => (hours(Some(o.ms as f64)), format!("hours open since {}", o.since)),
+            None => (hours(st("totalTimePlayedMs")), format!("hours played{}", rank("hoursPlayed"))),
+        },
         (count(st("highestCombo")), "highest combo".into()),
     ]
 }
@@ -529,12 +599,17 @@ fn table_head<'a>(cols: Cols) -> El<'a> {
 
 fn table_rows<'a>(rows: &'a [Value], cols: Cols) -> El<'a> {
     let mut out = column![].spacing(8);
-    for r in rows {
+    for (i, r) in rows.iter().enumerate() {
+        // A run's tier; a song (all its runs together) has its place in the list.
+        let lead: El = match r.get("tier") {
+            Some(_) => chip(num(r, "/tier"), 26.0),
+            None => line((i + 1).to_string(), 12).style(muted).width(26).align_x(Alignment::Center).into(),
+        };
         let name: El = match r.pointer("/url").and_then(Value::as_str) {
             Some(u) => button(line(song(r), 14)).padding(0).style(style::nav_button(true)).on_press(Msg::Open(u.to_string())).into(),
             None => line(song(r), 14).into(),
         };
-        let mut l = row![chip(num(r, "/tier"), 26.0), cell(column![name, line(song_about(r), 11).style(muted)].spacing(1), Length::Fill)]
+        let mut l = row![lead, cell(column![name, line(song_about(r), 11).style(muted)].spacing(1), Length::Fill)]
             .spacing(12)
             .align_y(Alignment::Center);
         for (_, f) in cols {
@@ -674,7 +749,7 @@ fn boards(s: &Value) -> El<'_> {
     panel(out)
 }
 
-fn details<'a>(l: &'a Loaded, runs: RunList, places: &'a super::Places) -> El<'a> {
+fn details<'a>(l: &'a Loaded, runs: RunList, places: &'a super::Places, played: &'a super::MostPlayed, open: Option<&'a OpenTime>) -> El<'a> {
     let s = &l.stats;
     let mut averages = vec![
         tile(pct(num(s, "/overall/simple")), "average (each chart counts once)".into()),
@@ -718,7 +793,7 @@ fn details<'a>(l: &'a Loaded, runs: RunList, places: &'a super::Places) -> El<'a
     column![
         section("Averages", "Best run per chart, all instruments, difficulties and speeds.", column![tiles(4, averages), boards(s), note(rated)].spacing(8)),
         per_instrument,
-        section("Top runs", "", top_runs(s, runs, places)),
+        section("Top runs", "", top_runs(s, runs, places, played, open)),
         section("Accuracy by tier", "Normal speed, no modifiers, Expert, rated charts.", by_tier),
         section("Form", "When the standing best runs were set.", form(s)),
     ]
@@ -810,8 +885,8 @@ fn table<'a>(a: &Loaded, b: &Loaded) -> El<'a> {
     panel(out)
 }
 
-/// `other_fc`: each one's hardest FC box shows the other speed's.
-fn comparison<'a>(a: &'a Loaded, b: &'a Loaded, other_fc: [bool; 2]) -> El<'a> {
+/// `other_fc`: each one's hardest FC box shows the other speed's. `open`: as `card` takes it.
+fn comparison<'a>(a: &'a Loaded, b: &'a Loaded, other_fc: [bool; 2], open: [Option<(&'a OpenTime, bool)>; 2]) -> El<'a> {
     let v = versus::compare(&a.runs, &b.runs, LEADS);
     let mut about = format!(
         "{} played by both: {} ahead on {}, {} ahead on {}, {} tied. Each one's best run, at the same speed and with the same modifiers.",
@@ -836,7 +911,7 @@ fn comparison<'a>(a: &'a Loaded, b: &'a Loaded, other_fc: [bool; 2]) -> El<'a> {
         .into()
     };
     column![
-        row![card(a, 2, Side::Main, other_fc[0]), card(b, 2, Side::Other, other_fc[1])].spacing(16),
+        row![card(a, 2, Side::Main, other_fc[0], open[0]), card(b, 2, Side::Other, other_fc[1], open[1])].spacing(16),
         section("Side by side", "", table(a, b)),
         section("Head to head", about, lists),
     ]
@@ -947,11 +1022,11 @@ impl PlayersTool {
                 "Type a Clone Hero username for a player card, averages, hardest FCs and skill points. Load a leaderboard in Clone Hero while signed in, and your own card shows here by itself.",
             ),
             (Some(m), None) => match m.ready() {
-                Some(l) => column![card(l, 4, Side::Main, m.other_fc), details(l, self.runs, self.places.get(&m.id).unwrap_or(&NO_PLACES))].spacing(22).into(),
+                Some(l) => column![card(l, 4, Side::Main, m.other_fc, self.open_time_of(m.id).map(|t| (t, self.show_open))), details(l, self.runs, self.places.get(&m.id).unwrap_or(&NO_PLACES), self.played.get(&m.id).unwrap_or(&NO_PLAYED), self.open_time_of(m.id))].spacing(22).into(),
                 None => waiting(m, Side::Main),
             },
             (Some(m), Some(o)) => match (m.ready(), o.ready()) {
-                (Some(a), Some(b)) => comparison(a, b, [m.other_fc, o.other_fc]),
+                (Some(a), Some(b)) => comparison(a, b, [m.other_fc, o.other_fc], [m.id, o.id].map(|id| self.open_time_of(id).map(|t| (t, self.show_open)))),
                 _ => column![waiting(m, Side::Main), waiting(o, Side::Other)].spacing(12).into(),
             },
         };
@@ -976,6 +1051,14 @@ impl PlayersTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hours_box_can_show_how_long_the_game_was_open() {
+        let s = serde_json::json!({ "player": { "stats": { "totalTimePlayedMs": 3.6e8 }, "ranks": { "hoursPlayed": 371 } } });
+        let open = OpenTime { ms: 1_614_780_000, since: "2026-06-22".into() };
+        assert_eq!(card_numbers(&s, None)[HOURS], ("100".into(), "hours played  ·  #371".into()));
+        assert_eq!(card_numbers(&s, Some(&open))[HOURS], ("449".into(), "hours open since 2026-06-22".into()));
+    }
 
     #[test]
     fn numbers() {

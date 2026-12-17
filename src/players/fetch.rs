@@ -20,7 +20,7 @@ use tokio::time::Instant;
 const GAP: Duration = Duration::from_millis(150);
 const MAX_WAIT: Duration = Duration::from_secs(120);
 /// 50 a page: 20,000 charts.
-const MAX_PAGES: u32 = 400;
+pub(super) const MAX_PAGES: u32 = 400;
 const MAX_BODY: usize = 8 << 20;
 /// Where profile pictures come from (linked Discord and Google sign-ins).
 const AVATAR_HOSTS: [&str; 2] = ["cdn.discordapp.com", "lh3.googleusercontent.com"];
@@ -213,36 +213,48 @@ impl Fetcher {
         Ok(board.top.score_data.iter().any(|s| s.is_fc || s.has_previous_fc))
     }
 
-    fn watched_file(&self, id: u64) -> PathBuf {
-        self.cache.join(format!("{id}.watched.json"))
+    /// Something kept about a player beside their scores, in a file of its own.
+    async fn kept<T: serde::de::DeserializeOwned>(&self, id: u64, what: &str) -> Option<T> {
+        serde_json::from_slice(&tokio::fs::read(self.cache.join(format!("{id}.{what}.json"))).await.ok()?).ok()
+    }
+
+    async fn keep<T: Serialize>(&self, id: u64, what: &str, v: &T) -> std::io::Result<()> {
+        tokio::fs::create_dir_all(&self.cache).await?;
+        let tmp = self.cache.join(format!("{id}.{what}.tmp"));
+        tokio::fs::write(&tmp, serde_json::to_vec(v)?).await?;
+        tokio::fs::rename(&tmp, self.cache.join(format!("{id}.{what}.json"))).await
     }
 
     /// The scores player `id` watches, as last checked.
     pub async fn cached_watched(&self, id: u64) -> Option<super::watch::Watched> {
-        serde_json::from_slice(&tokio::fs::read(self.watched_file(id)).await.ok()?).ok()
+        self.kept(id, "watched").await
     }
 
     pub async fn save_watched(&self, id: u64, w: &super::watch::Watched) -> std::io::Result<()> {
-        tokio::fs::create_dir_all(&self.cache).await?;
-        let tmp = self.cache.join(format!("{id}.watched.tmp"));
-        tokio::fs::write(&tmp, serde_json::to_vec(w)?).await?;
-        tokio::fs::rename(&tmp, self.watched_file(id)).await
-    }
-
-    fn places_file(&self, id: u64) -> PathBuf {
-        self.cache.join(format!("{id}.places.json"))
+        self.keep(id, "watched", w).await
     }
 
     /// The first places found for a player last time, if they were looked for.
     pub async fn cached_places(&self, id: u64) -> Option<super::places::Places> {
-        serde_json::from_slice(&tokio::fs::read(self.places_file(id)).await.ok()?).ok()
+        self.kept(id, "places").await
     }
 
     pub async fn save_places(&self, id: u64, p: &super::places::Places) -> std::io::Result<()> {
-        tokio::fs::create_dir_all(&self.cache).await?;
-        let tmp = self.cache.join(format!("{id}.places.tmp"));
-        tokio::fs::write(&tmp, serde_json::to_vec(p)?).await?;
-        tokio::fs::rename(&tmp, self.places_file(id)).await
+        self.keep(id, "places", p).await
+    }
+
+    /// A player's runs as added up last time, if they were.
+    pub async fn cached_played(&self, id: u64) -> Option<super::plays::Played> {
+        self.kept(id, "played").await
+    }
+
+    pub async fn save_played(&self, id: u64, p: &super::plays::Played) -> std::io::Result<()> {
+        self.keep(id, "played", p).await
+    }
+
+    /// One page of every run a player has submitted, newest first.
+    pub async fn runs_page(&self, id: u64, page: u32) -> Result<AccountScores, String> {
+        self.get(&format!("/account/{id}/scores"), &AccountScoresQuery { page, ..Default::default() }.pairs()).await
     }
 
     pub async fn cached(&self, id: u64) -> Option<Player> {

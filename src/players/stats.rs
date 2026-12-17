@@ -45,14 +45,13 @@ impl Run<'_> {
 
     fn row(&self) -> Value {
         let s = self.s;
-        let text = |t: &str| if is_hidden(t) { String::new() } else { strip_tags(t) };
+        let text = shown_name;
         json!({
             "name": text(&s.name), "artist": text(&s.artist), "charter": text(&s.charter),
             "instrument": s.instrument, "difficulty": s.difficulty,
             "accuracy": self.acc, "missed": self.missed(), "notes": s.note_count, "excess": s.excess_hits,
             "speed": s.speed, "modifiers": s.modifiers, "stars": s.stars, "score": s.total_score, "fc": s.is_fc,
-            // How long the run took (ms): the server gives the song's length at normal speed.
-            "time": (s.duration > 0).then(|| s.duration * 100 / u64::from(s.speed.max(1))),
+            "time": (s.duration > 0).then(|| run_ms(s)),
             "failed": s.failed_in_run, "date": s.created_at.get(..10).unwrap_or(""),
             "tier": self.rating.map(|_| self.tier), "d": self.rating.map(|_| self.d),
             // The chart's own tier, when it was played at another speed.
@@ -64,10 +63,20 @@ impl Run<'_> {
 }
 
 /// The song's leaderboard page, when every part of the address is well formed.
-fn link(s: &Score) -> Option<String> {
+pub(super) fn link(s: &Score) -> Option<String> {
     let hash_ok = s.song_hash.len() == 43 && s.song_hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     (hash_ok && open_chl_api::INSTRUMENTS.contains(&s.instrument.as_str()) && open_chl_api::DIFFICULTIES.contains(&s.difficulty.as_str()))
         .then(|| open_chl_api::site::song_page(&s.song_hash, &s.instrument, &s.difficulty, s.speed, "score"))
+}
+
+/// How long a run took (ms): the server gives the song's length at normal speed.
+pub(super) fn run_ms(s: &Score) -> u64 {
+    s.duration * 100 / u64::from(s.speed.max(1))
+}
+
+/// A song's name, artist or charter as shown: no tags, and nothing when it's hidden.
+pub(super) fn shown_name(t: &str) -> String {
+    if is_hidden(t) { String::new() } else { strip_tags(t) }
 }
 
 pub fn accuracy(s: &Score) -> Option<f64> {
@@ -345,10 +354,29 @@ pub fn build(p: &Player, ratings: &Ratings) -> Value {
         "hardestFcs": top(fcs, 10), "fcsUnrated": fcs_unrated,
         "bestPasses": top(passes, 10),
         "nearFcs": top(near, 10), "nearFcCount": near_count, "nearFcLimit": NEAR_FC,
-        "longestFcs": top(longest, 5),
+        "longestFcs": top(longest, 5), "mostPlayed": most_played(p),
         "tiers": tiers(&runs), "form": form(&runs), "skill": skill(&runs),
         "ratedInstrument": pr.top_instruments.first().and_then(|i| rated_instrument(&i.instrument)).is_some(),
     })
+}
+
+/// The songs the server lists as a player's most played (15 of them), longest played first:
+/// each one's length is in their scores.
+fn most_played(p: &super::fetch::Player) -> Vec<Value> {
+    let by_song: HashMap<&str, &Score> = p.scores.iter().map(|s| (s.song_hash.as_str(), s)).collect();
+    let mut songs: Vec<(Option<u64>, Value)> = p
+        .profile
+        .most_played
+        .iter()
+        .map(|m| {
+            let s = by_song.get(m.song_hash.as_str());
+            let ms = s.filter(|s| s.duration > 0).map(|s| s.duration * m.plays);
+            let url = s.and_then(|s| link(s));
+            (ms, super::plays::row(&shown_name(&m.name), &shown_name(&m.artist), &shown_name(&m.charter), url.as_deref(), m.plays, ms))
+        })
+        .collect();
+    songs.sort_by_key(|s| std::cmp::Reverse(s.0));
+    songs.into_iter().map(|s| s.1).collect()
 }
 
 #[cfg(test)]

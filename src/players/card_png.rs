@@ -2,6 +2,7 @@
 //! twice that), in its colours, drawn without a browser (tiny-skia and cosmic-text).
 
 use super::Loaded;
+use crate::game_time::OpenTime;
 use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping, Weight};
 use serde_json::Value;
 use tiny_skia::{FillRule, FilterQuality, Paint, PathBuilder, Pattern, Pixmap, Rect, SpreadMode, Transform};
@@ -233,7 +234,7 @@ impl Card {
 }
 
 /// Draws a player's card: RGBA pixels, `(width, height, data)`.
-pub fn draw(l: &Loaded, other_fc: bool, k: Colors) -> Option<(u32, u32, Vec<u8>)> {
+pub fn draw(l: &Loaded, other_fc: bool, open: Option<&OpenTime>, k: Colors) -> Option<(u32, u32, Vec<u8>)> {
     use super::view::{instrument, num, thousands, word};
     let s = &l.stats;
     let mut c = Card::new(W, H, k)?;
@@ -253,7 +254,7 @@ pub fn draw(l: &Loaded, other_fc: bool, k: Colors) -> Option<(u32, u32, Vec<u8>)
         c.text(&format!("#{}", thousands(r)), 1156.0, 130.0, 58.0, true, k.accent, 280.0, Align::Right);
     }
 
-    for (i, (n, label)) in super::view::card_numbers(s).iter().enumerate() {
+    for (i, (n, label)) in super::view::card_numbers(s, open).iter().enumerate() {
         let w = 265.0;
         let (x, y) = (44.0 + (i % 4) as f32 * (w + 17.3), 216.0 + (i / 4) as f32 * 104.0);
         c.rounded(x, y, w, 90.0, 10.0, k.raised, Some(k.line));
@@ -509,9 +510,9 @@ pub(super) fn write_png((w, h, px): (u32, u32, Vec<u8>), path: &std::path::Path)
     img.save_with_format(path, image::ImageFormat::Png).map_err(|e| e.to_string())
 }
 
-/// Saves a player's card as a PNG.
-pub fn save(l: &Loaded, other_fc: bool, k: Colors, path: &std::path::Path) -> Result<(), String> {
-    write_png(draw(l, other_fc, k).ok_or("Couldn't draw the card.")?, path)
+/// Saves a player's card as a PNG. `open`: its hours box shows how long the game has been open.
+pub fn save(l: &Loaded, other_fc: bool, open: Option<&OpenTime>, k: Colors, path: &std::path::Path) -> Result<(), String> {
+    write_png(draw(l, other_fc, open, k).ok_or("Couldn't draw the card.")?, path)
 }
 
 /// Saves two players' comparison card as a PNG.
@@ -539,7 +540,9 @@ mod tests {
         let px: Vec<u8> = (0..300u32 * 200).flat_map(|i| [(i % 300) as u8, (i / 300) as u8, 200, 255]).collect();
         let l = Loaded { name: p.profile.username.clone(), stats, picture: None, picture_rgba: Some((300, 200, px)), runs: Default::default() };
         let out = std::path::Path::new(&file).with_extension("png");
-        save(&l, false, Colors::KUSHA, &out).unwrap();
+        save(&l, false, None, Colors::KUSHA, &out).unwrap();
+        let open = OpenTime { ms: 1_614_780_000, since: "2026-06-22".into() };
+        save(&l, false, Some(&open), Colors::KUSHA, &out.with_extension("open.png")).unwrap();
         println!("SAVED {}", out.display());
     }
 

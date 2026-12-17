@@ -4,6 +4,7 @@
 pub(crate) mod card_png;
 mod fetch;
 mod places;
+mod plays;
 mod ratings;
 pub(crate) mod score_card;
 mod skill;
@@ -80,6 +81,8 @@ pub enum Msg {
     ShowSaved,
     /// A player's hardest FC box: switch between the hardest sped-up FC and the hardest at 100%.
     SwitchFc(Side),
+    /// Your card's hours played box: switch to how long the game has been open, or back.
+    SwitchHours,
     /// The list of runs the Top runs section shows.
     Runs(view::RunList),
     /// First places kept from last time for a player just loaded (none if never looked for).
@@ -89,6 +92,14 @@ pub enum Msg {
     FindPlaces,
     PlacesEvent(u64, places::Event),
     StopPlaces,
+    /// The player shown's runs as added up last time (none if they never were).
+    PlayedKept(u64, Option<plays::Shown>),
+    /// Read the player shown's runs that aren't counted yet.
+    FindPlayed,
+    PlayedEvent(u64, plays::Event),
+    StopPlayed,
+    /// How long the game has been open on this computer (shown with your own card).
+    OpenTime(Option<crate::game_time::OpenTime>),
 }
 
 /// A player's first places.
@@ -101,6 +112,16 @@ pub enum Places {
     Finding(u32, u32, u32),
     Found(Arc<places::Shown>),
     Failed(String),
+}
+
+/// How much a player has played each song.
+#[derive(Debug, Clone, Default)]
+pub struct MostPlayed {
+    /// Every run added up, once that's been done.
+    found: Option<Arc<plays::Shown>>,
+    /// Pages read, of how many, while reading.
+    reading: Option<(u32, u32)>,
+    error: Option<String>,
 }
 
 enum State {
@@ -153,6 +174,13 @@ pub struct PlayersTool {
     /// First places by player, and the look-up under way (stopped when dropped).
     places: HashMap<u64, Places>,
     places_job: Option<iced::task::Handle>,
+    /// Songs played by player, and the reading under way (stopped when dropped).
+    played: HashMap<u64, MostPlayed>,
+    played_job: Option<iced::task::Handle>,
+    /// How long the game has been open on this computer, and whose card it goes with (yours).
+    open_time: Option<(u64, crate::game_time::OpenTime)>,
+    /// Your card's hours played box shows that instead (the saved card follows it).
+    show_open: bool,
 }
 
 async fn search(name: String) -> Result<Vec<(u64, String)>, String> {
@@ -195,7 +223,11 @@ pub async fn full_comboed(tracks: Vec<crate::leaderboard::Track>) -> Result<bool
 
 /// Whether a kept player was read recently enough not to ask the server again.
 fn fresh(p: &fetch::Player) -> bool {
-    chrono::DateTime::parse_from_rfc3339(&p.fetched_at).is_ok_and(|t| chrono::Utc::now().timestamp() - t.timestamp() < REFRESH_AFTER_SECS)
+    recent(&p.fetched_at)
+}
+
+fn recent(at: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| chrono::Utc::now().timestamp() - t.timestamp() < REFRESH_AFTER_SECS)
 }
 
 /// Loads a player: the kept copy, unless there's none or `refresh`.
@@ -229,10 +261,29 @@ impl PlayersTool {
             Some(id) if self.main.is_none() => self.start(Side::Main, id, false),
             // First places may have been found meanwhile (on the Watched tab): read them again.
             _ => match self.main.as_ref().filter(|m| m.ready().is_some()).map(|m| m.id) {
-                Some(id) => Task::perform(places::kept(id), move |p| Msg::PlacesKept(id, p)),
+                Some(id) => Task::batch([Task::perform(places::kept(id), move |p| Msg::PlacesKept(id, p)), self.read_open_time(me)]),
                 None => Task::none(),
             },
         }
+    }
+
+    /// The Most played tab is showing: what was added up before comes first (see `PlayedKept`).
+    fn show_played(&self) -> Task<Msg> {
+        match self.main.as_ref().filter(|m| m.ready().is_some() && self.runs == view::RunList::Played).map(|m| m.id) {
+            Some(id) => Task::perform(plays::kept(id), move |p| Msg::PlayedKept(id, p)),
+            None => Task::none(),
+        }
+    }
+
+    /// Adds up how long the game has been open, if one of the cards showing is yours.
+    fn read_open_time(&self, me: Option<u64>) -> Task<Msg> {
+        let mine = [&self.main, &self.other].into_iter().flatten().any(|s| me == Some(s.id));
+        if mine { Task::perform(crate::game_time::read(), Msg::OpenTime) } else { Task::none() }
+    }
+
+    /// How long the game has been open, if this is your card.
+    fn open_time_of(&self, id: u64) -> Option<&crate::game_time::OpenTime> {
+        self.open_time.as_ref().filter(|(me, _)| *me == id).map(|(_, t)| t)
     }
 
     fn slot(&mut self, side: Side) -> &mut Option<Slot> {
@@ -327,6 +378,7 @@ impl PlayersTool {
             Msg::Pick(side, id) => self.pick(side, id),
             Msg::Event(side, id, e) => {
                 let mut task = Task::none();
+                let loaded = matches!(e, Event::Done(Ok(_)));
                 if let Some(s) = self.slot(side).as_mut().filter(|s| s.id == id) {
                     s.state = match e {
                         Event::Progress(a, b) => State::Loading(a, b),
@@ -338,7 +390,11 @@ impl PlayersTool {
                         Event::Done(Err(e)) => State::Failed(e),
                     };
                 }
-                task
+                match (loaded, side) {
+                    (true, Side::Main) => Task::batch([task, self.show_played(), self.read_open_time(me)]),
+                    (true, Side::Other) => Task::batch([task, self.read_open_time(me)]),
+                    _ => task,
+                }
             }
             Msg::Refresh(side) => match self.slot(side).as_ref().map(|s| s.id) {
                 Some(id) => self.start(side, id, true),
@@ -374,7 +430,7 @@ impl PlayersTool {
             Msg::Open(url) => return (Task::none(), Some(url)),
             Msg::Runs(l) => {
                 self.runs = l;
-                Task::none()
+                self.show_played()
             }
             Msg::PlacesKept(id, kept) => {
                 // A look-up under way wins over what was kept.
@@ -418,6 +474,56 @@ impl PlayersTool {
                 let ids: Vec<u64> = self.main.iter().map(|m| m.id).collect();
                 Task::batch(ids.into_iter().map(|id| Task::perform(places::kept(id), move |p| Msg::PlacesKept(id, p))).collect::<Vec<_>>())
             }
+            Msg::PlayedKept(id, kept) => {
+                let p = self.played.entry(id).or_default();
+                let up_to_date = kept.as_ref().is_some_and(|k| recent(&k.checked_at));
+                if let Some(k) = kept {
+                    p.found = Some(Arc::new(k));
+                }
+                // Your own are kept up to date by themselves; another player's when asked.
+                if me == Some(id) && !up_to_date && p.reading.is_none() {
+                    return self.update(Msg::FindPlayed, me, theme);
+                }
+                Task::none()
+            }
+            Msg::FindPlayed => {
+                let Some(id) = self.main.as_ref().filter(|m| m.ready().is_some()).map(|m| m.id) else { return (Task::none(), None) };
+                // One player's at a time: another's stops.
+                self.played.values_mut().for_each(|p| p.reading = None);
+                let p = self.played.entry(id).or_default();
+                (p.reading, p.error) = (Some((0, 0)), None);
+                let (task, handle) = Task::run(plays::find(id), move |e| Msg::PlayedEvent(id, e)).abortable();
+                self.played_job = Some(handle.abort_on_drop());
+                task
+            }
+            Msg::PlayedEvent(id, e) => {
+                if let Some(p) = self.played.get_mut(&id).filter(|p| p.reading.is_some()) {
+                    match e {
+                        plays::Event::Progress(a, b) => p.reading = Some((a, b)),
+                        plays::Event::Done(r) => {
+                            p.reading = None;
+                            match r {
+                                Ok(s) => p.found = Some(Arc::new(s)),
+                                Err(e) => p.error = Some(e),
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Msg::OpenTime(t) => {
+                self.open_time = me.zip(t);
+                Task::none()
+            }
+            Msg::StopPlayed => {
+                self.played_job = None;
+                self.played.values_mut().for_each(|p| p.reading = None);
+                Task::none()
+            }
+            Msg::SwitchHours => {
+                self.show_open = !self.show_open;
+                Task::none()
+            }
             Msg::SwitchFc(side) => {
                 if let Some(slot) = self.slot(side) {
                     slot.other_fc = !slot.other_fc;
@@ -428,6 +534,7 @@ impl PlayersTool {
                 // Each card as it shows: loaded, and which hardest FC its box is on.
                 let shown = |s: &Option<Slot>| s.as_ref().and_then(|s| s.ready().cloned().map(|l| (l, s.other_fc)));
                 let Some((l, fc)) = shown(&self.main) else { return (Task::none(), None) };
+                let open = self.main.as_ref().filter(|_| self.show_open).and_then(|m| self.open_time_of(m.id)).cloned();
                 // With another player loaded, the comparison card; else this player's own.
                 let versus = shown(&self.other);
                 self.saving = true;
@@ -449,7 +556,7 @@ impl PlayersTool {
                         let p = path.clone();
                         let draw = move || match versus {
                             Some((o, ofc)) => card_png::save_versus(&l, &o, [fc, ofc], colors, &p),
-                            None => card_png::save(&l, fc, colors, &p),
+                            None => card_png::save(&l, fc, open.as_ref(), colors, &p),
                         };
                         Some(tokio::task::spawn_blocking(draw).await.map_err(|e| e.to_string()).and_then(|r| r).map(|_| path))
                     },
