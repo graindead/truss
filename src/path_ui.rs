@@ -4,7 +4,7 @@
 use crate::chopt::{self, Difficulty, Instrument, Options, Output, Song, Version};
 use crate::library::LocalChart;
 use crate::settings::Settings;
-use iced::widget::{button, column, container, image, pick_list, row, rule, scrollable, slider, text, text_input, toggler};
+use iced::widget::{button, column, container, image, mouse_area, pick_list, row, rule, scrollable, slider, text, text_input, toggler};
 use iced::{Alignment, Element, Length, Task};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -199,6 +199,22 @@ impl std::fmt::Debug for Result_ {
     }
 }
 
+/// The 0–100 gauges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gauge {
+    Squeeze,
+    EarlyWhammy,
+    Opacity,
+}
+
+impl Gauge {
+    const ALL: [Gauge; 3] = [Gauge::Squeeze, Gauge::EarlyWhammy, Gauge::Opacity];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
 #[derive(Default)]
 pub struct PathTool {
     query: String,
@@ -211,6 +227,12 @@ pub struct PathTool {
     speed: String,
     lazy: String,
     delay: String,
+    /// The gauges' boxes, as typed (each follows its slider).
+    gauge_text: [String; 3],
+    /// The gauge the arrow keys move: the last one clicked, dragged or typed in.
+    gauge: Option<Gauge>,
+    /// The gauge (slider or box) under the mouse.
+    hovered: Option<Gauge>,
     running: Option<Arc<AtomicBool>>,
     run_id: u64,
     result: Option<Result<Arc<Result_>, String>>,
@@ -236,6 +258,14 @@ pub enum Msg {
     /// The activation opacity slider moved, then was let go (the path is drawn again then).
     Opacity(u32),
     OpacitySet,
+    /// A gauge's box was typed in.
+    GaugeText(Gauge, String),
+    /// An arrow key: the last gauge used, one up or down.
+    Nudge(i32),
+    /// The mouse went over a gauge, or off it.
+    Hover(Option<Gauge>),
+    /// A click anywhere: on a gauge, it's the one the arrow keys move.
+    Clicked,
     /// The path of this run, drawn again.
     Redrawn(u64, Arc<Result_>),
     Speed(String),
@@ -303,6 +333,53 @@ impl PathTool {
         self.speed = self.opts.speed.to_string();
         self.lazy = self.opts.lazy_whammy_ms.to_string();
         self.delay = self.opts.whammy_delay_ms.to_string();
+        for g in Gauge::ALL {
+            self.gauge_text[g.index()] = self.gauge_value(g).to_string();
+        }
+    }
+
+    fn gauge_value(&self, g: Gauge) -> u32 {
+        match g {
+            Gauge::Squeeze => self.opts.squeeze,
+            Gauge::EarlyWhammy => self.opts.early_whammy,
+            Gauge::Opacity => self.opts.activation_opacity,
+        }
+    }
+
+    /// Sets a gauge (kept to 0–100), and its box unless that's being typed in.
+    fn set_gauge(&mut self, g: Gauge, v: u32, typed: bool) {
+        let v = v.min(100);
+        match g {
+            Gauge::Squeeze => self.opts.squeeze = v,
+            Gauge::EarlyWhammy => self.opts.early_whammy = v,
+            Gauge::Opacity => self.opts.activation_opacity = v,
+        }
+        if !typed {
+            self.gauge_text[g.index()] = v.to_string();
+        }
+        self.gauge = Some(g);
+    }
+
+    /// The arrow keys, once a gauge has been used (a gauge's own box passes on Up and Down; other
+    /// text boxes keep them), and clicks (the slider and box keep theirs, so they're watched
+    /// here).
+    pub fn subscription(&self) -> iced::Subscription<Msg> {
+        let clicks = iced::event::listen_with(|e, _, _| match e {
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => Some(Msg::Clicked),
+            _ => None,
+        });
+        if self.gauge.is_none() {
+            return clicks;
+        }
+        let keys = iced::keyboard::listen().filter_map(|e| match e {
+            iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Named(k), .. } => match k {
+                iced::keyboard::key::Named::ArrowRight | iced::keyboard::key::Named::ArrowUp => Some(Msg::Nudge(1)),
+                iced::keyboard::key::Named::ArrowLeft | iced::keyboard::key::Named::ArrowDown => Some(Msg::Nudge(-1)),
+                _ => None,
+            },
+            _ => None,
+        });
+        iced::Subscription::batch([clicks, keys])
     }
 
     fn stop(&mut self) {
@@ -447,10 +524,39 @@ impl PathTool {
             Msg::Difficulty(d) => self.opts.difficulty = d,
             Msg::Precision(b) => self.opts.precision = b,
             Msg::Lefty(b) => self.opts.lefty = b,
-            Msg::Squeeze(v) => self.opts.squeeze = v,
-            Msg::EarlyWhammy(v) => self.opts.early_whammy = v,
-            Msg::Opacity(v) => self.opts.activation_opacity = v,
+            Msg::Squeeze(v) => self.set_gauge(Gauge::Squeeze, v, false),
+            Msg::EarlyWhammy(v) => self.set_gauge(Gauge::EarlyWhammy, v, false),
+            Msg::Opacity(v) => self.set_gauge(Gauge::Opacity, v, false),
             Msg::OpacitySet => return self.redraw(),
+            // Typed and arrow-key changes count straight away; the opacity's is kept and drawn
+            // as letting go of its slider would.
+            Msg::GaugeText(g, t) => {
+                let t: String = t.chars().filter(char::is_ascii_digit).take(3).collect();
+                let v = t.parse::<u32>().ok();
+                self.gauge_text[g.index()] = t;
+                let Some(v) = v else { return Task::none() };
+                self.set_gauge(g, v, true);
+                if g == Gauge::Opacity {
+                    return Task::done(Msg::OpacitySet);
+                }
+            }
+            Msg::Hover(g) => self.hovered = g,
+            Msg::Clicked => {
+                if self.hovered.is_some() {
+                    self.gauge = self.hovered;
+                }
+            }
+            Msg::Nudge(d) => {
+                let Some(g) = self.gauge else { return Task::none() };
+                let v = self.gauge_value(g).saturating_add_signed(d).min(100);
+                if v == self.gauge_value(g) {
+                    return Task::none();
+                }
+                self.set_gauge(g, v, false);
+                if g == Gauge::Opacity {
+                    return Task::done(Msg::OpacitySet);
+                }
+            }
             Msg::Redrawn(id, res) => {
                 // Not if another path has been found since, or the slider has moved on.
                 if id == self.run_id && self.result.is_some() && !res.output.image.clone().set_activation_opacity(self.opts.activation_opacity) {
@@ -736,6 +842,25 @@ impl PathTool {
                 .spacing(6)
                 .align_y(Alignment::Center)
         };
+        // A gauge: its slider (steps of 1; the arrow keys move the last one used), and a box to
+        // type its value in.
+        let gauge = |g: Gauge, msg: fn(u32) -> Msg| {
+            let mut sl = slider(0..=100u32, self.gauge_value(g), msg).step(1u32);
+            if g == Gauge::Opacity {
+                sl = sl.on_release(Msg::OpacitySet);
+            }
+            mouse_area(
+                row![
+                    sl,
+                    text_input("0", &self.gauge_text[g.index()]).on_input(move |t| Msg::GaugeText(g, t)).padding(4).size(12).width(44),
+                    text("%").size(12),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .on_enter(Msg::Hover(Some(g)))
+            .on_exit(Msg::Hover(None))
+        };
         let insts = song.instruments();
         let diffs = song.difficulties(o.instrument);
         let running = self.running.is_some();
@@ -755,26 +880,12 @@ impl PathTool {
             row![label("Difficulty"), pick_list(diffs, Some(o.difficulty), Msg::Difficulty).width(Length::Fill)].spacing(8).align_y(Alignment::Center),
             toggler(o.precision).label("Precision mode").text_size(13).on_toggle(Msg::Precision),
             rule::horizontal(1).style(crate::style::rule),
-            row![label("Squeeze"), slider(0..=100u32, o.squeeze, Msg::Squeeze).step(5u32), text(format!("{}%", o.squeeze)).size(12).width(40)]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            row![
-                label("Early whammy"),
-                slider(0..=100u32, o.early_whammy, Msg::EarlyWhammy).step(5u32),
-                text(format!("{}%", o.early_whammy)).size(12).width(40)
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+            row![label("Squeeze"), gauge(Gauge::Squeeze, Msg::Squeeze)].spacing(8).align_y(Alignment::Center),
+            row![label("Early whammy"), gauge(Gauge::EarlyWhammy, Msg::EarlyWhammy)].spacing(8).align_y(Alignment::Center),
             row![label("Lazy whammy"), num_input(&self.lazy, Msg::Lazy, "ms")].spacing(8).align_y(Alignment::Center),
             row![label("Whammy delay"), num_input(&self.delay, Msg::Delay, "ms")].spacing(8).align_y(Alignment::Center),
             row![label("Song speed"), num_input(&self.speed, Msg::Speed, "%")].spacing(8).align_y(Alignment::Center),
-            row![
-                label("Activation opacity"),
-                slider(0..=100u32, o.activation_opacity, Msg::Opacity).on_release(Msg::OpacitySet),
-                text(format!("{}%", o.activation_opacity)).size(12).width(40)
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+            row![label("Activation opacity"), gauge(Gauge::Opacity, Msg::Opacity)].spacing(8).align_y(Alignment::Center),
             toggler(o.lefty).label("Lefty flip").text_size(13).on_toggle(Msg::Lefty),
             go,
         ]
