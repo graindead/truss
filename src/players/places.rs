@@ -57,11 +57,41 @@ pub struct Places {
     pub places: HashMap<String, u32>,
     /// How many charts were looked up.
     pub checked: u32,
+    /// The score each place was found for, by `key` (older files have none).
+    #[serde(default)]
+    pub found_for: HashMap<String, i64>,
 }
 
 impl Places {
     pub fn firsts(&self) -> usize {
         self.places.values().filter(|p| **p == 1).count()
+    }
+
+    /// Keeps the place found on `s`'s board.
+    pub fn insert(&mut self, s: &Score, place: u32) {
+        self.places.insert(key(s), place);
+        self.found_for.insert(key(s), s.total_score);
+    }
+
+    /// The places still true as far as is known: one found before the player set or bettered
+    /// their score there is left out, to be looked up again.
+    pub fn current(&self, scores: &[Score]) -> HashMap<String, u32> {
+        let since = chrono::DateTime::parse_from_rfc3339(&self.checked_at).ok();
+        let mut best: HashMap<String, &Score> = HashMap::new();
+        for s in scores {
+            let b = best.entry(key(s)).or_insert(s);
+            if s.total_score > b.total_score {
+                *b = s;
+            }
+        }
+        let stale = |k: &str| {
+            let Some(s) = best.get(k) else { return false };
+            match self.found_for.get(k) {
+                Some(score) => s.total_score > *score,
+                None => since.is_some_and(|at| chrono::DateTime::parse_from_rfc3339(&s.created_at).is_ok_and(|t| t > at)),
+            }
+        };
+        self.places.iter().filter(|(k, _)| !stale(k)).map(|(k, p)| (k.clone(), *p)).collect()
     }
 }
 
@@ -148,7 +178,7 @@ pub fn find(id: u64) -> impl futures::Stream<Item = Event> {
             let mut places = before.unwrap_or_default();
             for (i, s) in todo.iter().enumerate() {
                 let place = f.placement(id, s).await?.unwrap_or(0);
-                places.places.insert(key(s), place);
+                places.insert(s, place);
                 let _ = tx.send(Event::Progress(i as u32 + 1, total, places.firsts() as u32)).await;
                 // Kept as it goes, so a look that stops part-way (an error, Truss closed) carries on
                 // from there next time.
@@ -209,6 +239,24 @@ mod tests {
         // Second: looked at again, as the score above may be gone.
         before.places.insert(key(&s("third", old)), 2);
         assert!(to_check(&scores, Some(&before)).iter().any(|s| s.track_hash == "third"));
+    }
+
+    #[test]
+    fn places_from_before_a_better_score_are_dropped() {
+        let s = |t: &str, score: i64, at: &str| Score { track_hash: t.into(), instrument: "guitar".into(), difficulty: "expert".into(), total_score: score, created_at: at.into(), ..Default::default() };
+        let (old, new) = ("2026-12-01T00:00:00.000Z", "2026-12-12T00:00:00.000Z");
+        let mut p = Places { checked_at: "2026-12-10T00:00:00+00:00".into(), ..Default::default() };
+        // Older files: no scores kept, so the dates tell.
+        p.places.insert(key(&s("dated", 0, old)), 3);
+        p.places.insert(key(&s("same", 0, old)), 4);
+        // Newer: the score the place was found for.
+        p.insert(&s("kept", 500, old), 2);
+        p.insert(&s("beaten", 500, old), 3);
+        let scores = [s("dated", 900, new), s("same", 100, old), s("kept", 500, new), s("beaten", 400, old), s("beaten", 600, new)];
+        let now = p.current(&scores);
+        let mut left: Vec<&str> = now.keys().map(|k| k.split('|').next().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["kept", "same"]);
     }
 
     #[test]
