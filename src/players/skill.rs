@@ -12,7 +12,7 @@
 //! notes easier (the same runs as "Hardest FCs"). Unrated charts earn nothing.
 
 /// Shown next to the number: points from different versions of the formula don't compare.
-pub const VERSION: &str = "v10";
+pub const VERSION: &str = "v11";
 /// Each run counts this much less than the one above it (osu!'s 0.95).
 pub const DECAY: f64 = 0.95;
 /// Runs past this many add next to nothing (0.95^100 is under 0.6%), so they're left out.
@@ -42,11 +42,12 @@ pub const SPEED_CAP: u32 = 300;
 /// already low for tiny maps.
 const SHORT: f64 = 200.0;
 /// Past LONG_FROM notes, a chart counts as this many levels harder for each tenfold: staying
-/// clean for a whole album is hard however even it is. Measured on 10,940 runs by twelve
-/// players: ten times the notes made a full combo as unlikely as 2.2 more levels did (1.6 to 2.9
-/// with any one player left out).
+/// clean for a whole album is hard however even it is. Measured on the best runs of 82 players,
+/// beginners to the top 10 (31,000 charts): ten times the notes made a full combo as unlikely
+/// as 2.8 more levels did (2.6 to 3.0). A little under that, as the gain in telling players
+/// apart levels off.
 const LONG_FROM: f64 = 1000.0;
-const LONG_LEVELS: f64 = 2.0;
+const LONG_LEVELS: f64 = 2.5;
 /// Misses allowed before a run's points about halve, per square root of its notes. Chosen by what
 /// best told, from half of twelve players' charts, who'd do better on the other half (about
 /// 14,000 runs): 0.2 to 0.4 did best (right for 89% of pairs, against 84% with v9's 1.0).
@@ -74,7 +75,7 @@ pub fn points(p: Play) -> f64 {
     let acc = (p.accuracy / 100.0).clamp(0.0, 1.0);
 
     // osu!'s length bonus as far as LONG_FROM notes, then extra levels: a 10,000-note album at
-    // level 8 counts as level 10.
+    // level 8 counts as level 10.5.
     let length = 0.95 + 0.4 * notes.min(LONG_FROM) / 2000.0;
     let level = p.level.max(0.0) + LONG_LEVELS * (notes / LONG_FROM).log10().max(0.0);
     // osu!'s miss penalty shape, 0.96 / (misses / allowance + 1): any miss costs 4%, and the
@@ -135,7 +136,7 @@ mod tests {
         assert!(points(play(6.0, 1000, 20)) < points(play(6.0, 1000, 5)));
         // What some runs come to (worked out apart from this code too).
         for (level, notes, misses, want) in
-            [(6.0, 1000, 0, 157.0), (8.0, 1000, 0, 331.8), (8.0, 1000, 1, 291.1), (8.0, 1000, 10, 163.5), (8.0, 10_000, 0, 625.9), (8.0, 10_000, 5, 520.0)]
+            [(6.0, 1000, 0, 157.0), (8.0, 1000, 0, 331.8), (8.0, 1000, 1, 291.1), (8.0, 1000, 10, 163.5), (8.0, 10_000, 0, 719.7), (8.0, 10_000, 5, 597.2)]
         {
             let p = points(play(level, notes, misses));
             assert!((p - want).abs() < 0.1, "{level} {notes} {misses} {p}");
