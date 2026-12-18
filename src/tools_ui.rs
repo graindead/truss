@@ -473,6 +473,7 @@ impl Page {
         match self.tab {
             Tab::Scenes => self.scenes.subscription().map(Msg::Scenes),
             Tab::Colors => self.colors.subscription(preview_fps).map(Msg::Colors),
+            Tab::Paths => self.paths.subscription().map(Msg::Paths),
             _ => Subscription::none(),
         }
     }
