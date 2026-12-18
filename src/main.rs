@@ -1734,9 +1734,10 @@ impl App {
         let muted = |t: &Theme| text::Style { color: Some(style::muted(t)) };
         let found = self.watch_chart.as_ref().filter(|(k, _)| *k == players::watch::key(s)).and_then(|(_, c)| c.clone());
         let local = self.watch_local.as_ref().filter(|(k, ..)| *k == players::watch::key(s));
-        // Encore's chart when one matched, else your library's copy, else what the leaderboard
-        // knows about the song.
-        let chart = found.clone().or_else(|| local.map(|(_, c, _)| c.clone())).unwrap_or_else(|| {
+        // Your library's copy when its notes match the board (this exact version, with its
+        // song.ini's colors), else Encore's chart, else what the leaderboard knows about the song.
+        // In that order whichever arrives first, so the details don't switch back and forth.
+        let chart = local.map(|(_, c, _)| c.clone()).or_else(|| found.clone()).unwrap_or_else(|| {
             let opt = |v: &str| (!v.is_empty()).then(|| v.to_string());
             Arc::new(Chart {
                 name: opt(&s.name),
