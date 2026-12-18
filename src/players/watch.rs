@@ -262,7 +262,8 @@ pub struct WatchPage {
 
 async fn read_places(id: u64) -> Places {
     let Ok(f) = fetch::fetcher() else { return Places::default() };
-    Arc::new(f.cached_places(id).await.map(|p| p.places).unwrap_or_default())
+    let mine = f.cached(id).await.map(|p| p.scores).unwrap_or_default();
+    Arc::new(f.cached_places(id).await.map(|p| p.current(&mine)).unwrap_or_default())
 }
 
 /// The page's two lists.
@@ -273,14 +274,15 @@ pub enum Tab {
     Add,
 }
 
-/// Your place on each board (by `key`) as First places last found it (0: no score there).
+/// Your place on each board (by `key`) as First places last found it (0: no score there),
+/// leaving out boards where you've set a better score since.
 pub type Places = Arc<std::collections::HashMap<String, u32>>;
 
 async fn kept(id: u64) -> (Option<Watched>, Option<Vec<Score>>, Places) {
     let Ok(f) = fetch::fetcher() else { return (None, None, Places::default()) };
     let watched = f.cached_watched(id).await;
     let mine = f.cached(id).await.map(|p| p.scores);
-    let places = f.cached_places(id).await.map(|p| p.places).unwrap_or_default();
+    let places = f.cached_places(id).await.map(|p| p.current(mine.as_deref().unwrap_or_default())).unwrap_or_default();
     (watched, mine, Arc::new(places))
 }
 
@@ -497,12 +499,12 @@ impl WatchPage {
                 self.finding = Some((0, todo.len() as u32));
                 let stream = iced::stream::channel(16, async move |mut tx: Sender<Msg>| {
                     if let Ok(f) = fetch::fetcher() {
-                        let mut found = std::collections::HashMap::new();
+                        let mut found = Vec::new();
                         for s in &todo {
                             let r = f.placement(id, s).await.map(|p| p.unwrap_or(0));
                             let failed = r.is_err();
                             if let Ok(p) = &r {
-                                found.insert(key(s), *p);
+                                found.push((s, *p));
                             }
                             let _ = tx.send(Msg::PlaceFound(key(s), r)).await;
                             if failed {
@@ -512,7 +514,9 @@ impl WatchPage {
                         // Kept with First places' list (Stats uses the same places).
                         if !found.is_empty() {
                             let mut kept = f.cached_places(id).await.unwrap_or_default();
-                            kept.places.extend(found);
+                            for (s, p) in found {
+                                kept.insert(s, p);
+                            }
                             kept.checked = kept.places.len() as u32;
                             let _ = f.save_places(id, &kept).await;
                         }
@@ -575,7 +579,7 @@ impl WatchPage {
                 self.scan_job = None;
                 match r {
                     Ok(shown) => {
-                        self.places = Arc::new(shown.places.places.clone());
+                        self.places = Arc::new(shown.places.current(&shown.scores));
                         // It read your newest scores first: a #1 set just now is among them.
                         self.mine = Mine::Ready(Arc::new(pickable(&shown.scores)));
                         let added = self.watch_firsts();
