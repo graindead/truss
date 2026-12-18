@@ -3,6 +3,16 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.57
+
+- **Truss Rating:** skill points are now called Truss Rating (TR), with a new formula (v11). Misses
+  cost more, long charts and full albums are worth more the longer they are, and easy full combos
+  earn less. Everyone's numbers change.
+- **Pathing:** the squeeze, early whammy and activation opacity gauges move in steps of 1. Click
+  one and use the arrow keys, or type the value into its box.
+- **Fixed:** Watched could show an old place on a chart after you'd beaten your score there.
+- **Fixed:** song details on Watched lost their colors a moment after showing.
+
 ## v0.1.56
 
 - **Play counts in Library:** a chart's details show how many times you've played it and about how
