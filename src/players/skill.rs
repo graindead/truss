@@ -8,11 +8,15 @@
 //! on easy charts), the two combined as a 1.1-norm, and a small bonus for how many charts count. osu! splits difficulty
 //! into aim and speed; Fretwork rates a chart as one number, so here there's one difficulty value.
 //!
+//! A chart's level is Fretwork's, plus (v12) how much harder or easier its notes make it than
+//! Fretwork says: peak note speed, HOPOs and taps, chord changes, reach and the like, fitted on
+//! players' runs and kept in the bundled ratings (`Rating::shift`, at most 2 levels either way).
+//!
 //! Only rated Expert runs count, at normal speed or faster, without modifiers that make the
 //! notes easier (the same runs as "Hardest FCs"). Unrated charts earn nothing.
 
 /// Shown next to the number: points from different versions of the formula don't compare.
-pub const VERSION: &str = "v11";
+pub const VERSION: &str = "v12";
 /// Each run counts this much less than the one above it (osu!'s 0.95).
 pub const DECAY: f64 = 0.95;
 /// Runs past this many add next to nothing (0.95^100 is under 0.6%), so they're left out.
@@ -22,9 +26,10 @@ pub const COUNTED: usize = 100;
 const DIFFICULTY: f64 = 1.2;
 /// Everything (runs and the bonus) is scaled by this, which changes no one's order: with osu!'s
 /// constants as they are, totals came out in the tens of thousands. A 1000-note tier 6 full combo
-/// comes to about 157 points. (v9's was 0.35; v10 takes more off for misses, so this keeps strong
-/// players' totals about where they were.)
-const SCALE: f64 = 0.38;
+/// comes to about 135 points before its shift. (v9's was 0.35, v10's 0.38; v12's shifts raise the
+/// charts people play well more than others, so this keeps the median player's total where it
+/// was.)
+const SCALE: f64 = 0.326;
 /// osu!'s accuracy value for a map of overall difficulty OD is 2.83 x 1.52163^OD x accuracy^24.
 /// Clone Hero's hit window is fixed, so this uses OD 8; Precision Mode, with its narrower window,
 /// counts as OD 10.
@@ -136,7 +141,7 @@ mod tests {
         assert!(points(play(6.0, 1000, 20)) < points(play(6.0, 1000, 5)));
         // What some runs come to (worked out apart from this code too).
         for (level, notes, misses, want) in
-            [(6.0, 1000, 0, 157.0), (8.0, 1000, 0, 331.8), (8.0, 1000, 1, 291.1), (8.0, 1000, 10, 163.5), (8.0, 10_000, 0, 719.7), (8.0, 10_000, 5, 597.2)]
+            [(6.0, 1000, 0, 134.7), (8.0, 1000, 0, 284.6), (8.0, 1000, 1, 249.7), (8.0, 1000, 10, 140.3), (8.0, 10_000, 0, 617.4), (8.0, 10_000, 5, 512.3)]
         {
             let p = points(play(level, notes, misses));
             assert!((p - want).abs() < 0.1, "{level} {notes} {misses} {p}");

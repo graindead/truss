@@ -9,13 +9,14 @@
 //!   1 byte   instrument (index into INSTRUMENTS)    1 byte   open-ended tier
 //!   4 bytes  D x 100    2 bytes  movement x 100     2 bytes  spread x 100
 //!   1 byte   source (0 Encore, 1 RhythmVerse)
+//!   1 byte   Truss Rating level shift x 20, signed (5-fret charts the index measured; 0 if not)
 //! No names are stored, only their key, which keeps the file small.
 
 use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
 
 pub const INSTRUMENTS: [&str; 6] = ["guitar", "guitarcoop", "rhythm", "bass", "drums", "keys"];
-pub const RECORD: usize = 32;
+pub const RECORD: usize = 33;
 /// Two lengths this close are the same recording.
 const SAME_LENGTH_MS: u64 = 3000;
 
@@ -30,6 +31,9 @@ pub struct Rating {
     pub movement: f64,
     pub spread: f64,
     pub rhythmverse: bool,
+    /// How many levels harder (or easier) its notes make it for Truss Rating (see
+    /// `level_shift` in Truss Stats), in steps of 0.05.
+    pub shift: f64,
 }
 
 impl Rating {
@@ -44,6 +48,7 @@ impl Rating {
         out.extend(x100(self.movement).to_le_bytes());
         out.extend(x100(self.spread).to_le_bytes());
         out.push(self.rhythmverse as u8);
+        out.push(((self.shift * 20.0).round().clamp(-127.0, 127.0) as i8) as u8);
     }
 
     fn decode(b: &[u8]) -> Rating {
@@ -59,6 +64,7 @@ impl Rating {
             movement: f64::from(u16_at(27)) / 100.0,
             spread: f64::from(u16_at(29)) / 100.0,
             rhythmverse: b[31] == 1,
+            shift: f64::from(b[32] as i8) / 20.0,
         }
     }
 }
@@ -198,6 +204,7 @@ impl Ratings {
                     movement: t.movement,
                     spread: t.spread,
                     rhythmverse: false,
+                    shift: 0.0,
                 };
                 Some((hash, rating))
             })
@@ -299,6 +306,7 @@ mod tests {
             movement: 3.0,
             spread: 0.25,
             rhythmverse: false,
+            shift: 0.0,
         }
     }
 
@@ -326,7 +334,7 @@ mod tests {
     #[test]
     fn the_bundled_ratings_load() {
         let r = Ratings::bundled();
-        assert_eq!(r.len(), 252_995);
+        assert_eq!(r.len(), 257_436);
         assert!(r.all.iter().all(|x| (x.instrument as usize) < INSTRUMENTS.len() && x.d.is_finite()));
     }
 
