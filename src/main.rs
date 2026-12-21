@@ -55,6 +55,7 @@ mod profile_editor;
 mod similar;
 mod tools_ui;
 mod path_ui;
+mod patterns;
 mod packs;
 mod game_setlists;
 mod ch_sprites;
@@ -345,6 +346,9 @@ struct LibDetails {
     length: u64,
     chart: Option<Arc<Chart>>,
     art: Option<image::Handle>,
+    /// How much of its Expert guitar notes each named pattern takes up (`patterns::Pattern::ALL`
+    /// order), once read; none if it has no such track.
+    patterns: Option<[f32; 12]>,
 }
 
 /// A rescan asked of Clone Hero through FST (see `fst`).
@@ -663,7 +667,7 @@ enum Message {
     OpenUrl(String),
     LibraryScan(library::ScanEvent),
     /// A library chart's details were read (its folder, the chart, its album art).
-    LibraryDetails(PathBuf, Arc<Chart>, Option<image::Handle>),
+    LibraryDetails(PathBuf, Arc<Chart>, Option<image::Handle>, Option<[f32; 12]>),
     /// Preview the library chart whose details are open.
     OpenLocalPreview,
     /// The open Library chart's Delete button (once to arm, again to send it to the Recycle Bin).
@@ -1561,17 +1565,17 @@ impl App {
             return close;
         };
         let path = c.path.clone();
-        self.lib_details = Some(LibDetails { path: path.clone(), hash: c.chart_hash.clone(), length: c.song_length_ms, chart: None, art: None });
+        self.lib_details = Some(LibDetails { path: path.clone(), hash: c.chart_hash.clone(), length: c.song_length_ms, chart: None, art: None, patterns: None });
         let read = Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let (chart, art) = library::details(&c);
-                    (Arc::new(chart), art.map(image::Handle::from_bytes))
+                    (Arc::new(chart), art.map(image::Handle::from_bytes), patterns::for_local_chart(&c.path))
                 })
                 .await
-                .unwrap_or_else(|_| (Arc::new(Chart::default()), None))
+                .unwrap_or_else(|_| (Arc::new(Chart::default()), None, None))
             },
-            move |(chart, art)| Message::LibraryDetails(path.clone(), chart, art),
+            move |(chart, art, found)| Message::LibraryDetails(path.clone(), chart, art, found),
         );
         Task::batch([close, read])
     }
@@ -1651,6 +1655,7 @@ impl App {
                 // The column's width less the scrollbar's gap.
                 self.difficulty_rows(c, 330.0 - 12.0),
                 self.tag_row(c),
+                pattern_tags(d.patterns.as_ref()),
                 d.chart.as_ref().and_then(|c| self.like_link(c)).map(|l| extras::link_row(vec![l])),
             ]
             .spacing(10)
@@ -3411,10 +3416,11 @@ impl App {
                 let ok: Vec<PathBuf> = [path].into_iter().filter(|p| library::is_deletable_chart(p, &roots)).collect();
                 Task::batch([close, Task::perform(library::recycle(ok), Message::LibraryDeleted)])
             }
-            Message::LibraryDetails(path, chart, art) => {
+            Message::LibraryDetails(path, chart, art, found) => {
                 let Some(d) = self.lib_details.as_mut().filter(|d| d.path == path) else { return Task::none() };
                 d.chart = Some(chart);
                 d.art = art;
+                d.patterns = found;
                 self.load_board()
             }
             Message::LibraryGraphInstrument(i) => {
@@ -5516,6 +5522,26 @@ fn chart_meta<'a>(c: &Chart) -> Element<'a, Message> {
         (false, true) => {}
     }
     col.into()
+}
+
+/// The named patterns a library chart has a lot of, as tags ("Castles 16%"), most first; the
+/// tooltip shows what the pattern looks like.
+fn pattern_tags<'a>(shares: Option<&[f32; 12]>) -> Option<Element<'a, Message>> {
+    let mut found: Vec<(patterns::Pattern, f32)> =
+        patterns::Pattern::ALL.into_iter().zip(shares?.iter().copied()).filter(|&(p, share)| patterns::shown(p, share)).collect();
+    if found.is_empty() {
+        return None;
+    }
+    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut tags = row![].spacing(6);
+    for (p, share) in found {
+        let tag = container(text(format!("{} {:.0}%", p.name(), share * 100.0)).size(11).wrapping(text::Wrapping::None))
+            .padding([2, 8])
+            .style(crate::style::outline_tag);
+        let tip = container(text(p.example()).size(12)).padding([4, 8]).style(crate::style::panel_solid);
+        tags = tags.push(iced::widget::tooltip(tag, tip, iced::widget::tooltip::Position::Top));
+    }
+    Some(tags.wrap().vertical_spacing(6).into())
 }
 
 /// One of `chart_meta`'s lines: what it is, then the value.
