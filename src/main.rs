@@ -632,6 +632,8 @@ enum Message {
     HashesFound(String, Result<trackhash::Computed, String>),
     /// A search result read for the Fretwork or no FC filter (md5, reading).
     FwRated(String, Result<trackhash::Computed, String>),
+    /// What earlier sessions read for the Fretwork filters, loaded in the background.
+    FwCacheLoaded(Arc<fretwork_filter::FwCache>),
     /// Whether anyone has full-comboed a chart (its key in the no FC filter's answers).
     FcChecked(String, Result<bool, String>),
     ToggleVersions,
@@ -3169,13 +3171,12 @@ impl App {
                 Task::none()
             }
             Message::FwRated(md5, result) => self.fw_rated(md5, result),
+            Message::FwCacheLoaded(c) => self.fw_cache_loaded(c),
             Message::FcChecked(key, result) => self.fc_checked(key, result),
             Message::HashesFound(md5, result) => {
-                if let Ok(cp) = &result {
-                    self.fw_keep(&md5, cp);
-                }
+                let keep = if let Ok(cp) = &result { self.fw_keep(&md5, cp) } else { Task::none() };
                 self.hashes.insert(md5, leaderboard::Hashes::Done(result));
-                self.load_board()
+                Task::batch([keep, self.load_board()])
             }
             Message::ToggleIssues => {
                 self.show_issues = !self.show_issues;

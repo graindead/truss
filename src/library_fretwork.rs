@@ -59,8 +59,10 @@ fn complete(t: &Option<Vec<TrackRating>>) -> bool {
     t.as_ref().is_none_or(|v| v.iter().all(|x| x.instrument == "drums" || x.patterns.as_ref().is_some_and(|p| p.len() == crate::patterns::COUNT + 1)))
 }
 
-/// Charts rated between saves (and progress updates).
+/// Charts rated between progress updates…
 const BATCH: usize = 250;
+/// …and batches between saves (each rewrites the whole file, so not after every batch).
+const SAVE_EVERY: usize = 8;
 const THREADS: usize = 4;
 
 #[derive(Debug, Clone)]
@@ -140,7 +142,7 @@ pub fn local_ratings() -> HashMap<String, TrackRating> {
 }
 
 /// Rates a batch, with a note of what's being read kept meanwhile (see `marker_file`).
-fn rate_batch(batch: &[(String, Arc<LocalChart>)], tiers: &mut Rated) {
+fn rate_batch(batch: &[(String, Arc<LocalChart>)], tiers: &mut Rated, save_now: bool) {
     let marker = marker_file();
     if let Some(p) = &marker {
         let names: Vec<&str> = batch.iter().map(|(h, _)| h.as_str()).collect();
@@ -160,7 +162,9 @@ fn rate_batch(batch: &[(String, Arc<LocalChart>)], tiers: &mut Rated) {
         threads.into_iter().filter_map(|t| t.join().ok()).flatten().collect()
     });
     tiers.extend(done);
-    save(tiers);
+    if save_now {
+        save(tiers);
+    }
     if let Some(p) = &marker {
         let _ = std::fs::remove_file(p);
     }
@@ -186,12 +190,16 @@ pub fn rate(charts: Vec<Arc<LocalChart>>) -> impl futures::Stream<Item = Event> 
         let batches: Vec<Vec<(String, Arc<LocalChart>)>> =
             one_by_one.into_iter().map(|c| vec![c]).chain(rest.chunks(BATCH).map(<[_]>::to_vec)).collect();
         let mut done = 0;
-        for batch in batches {
+        let count = batches.len();
+        for (n, batch) in batches.into_iter().enumerate() {
             let _ = tx.send(Event::Progress(done, total)).await;
             done += batch.len();
+            // Charts read one at a time (after a crash) are saved each time; the rest now and then,
+            // and at the end.
+            let save_now = batch.len() == 1 || (n + 1) % SAVE_EVERY == 0 || n + 1 == count;
             let mut t = std::mem::take(&mut tiers);
             match tokio::task::spawn_blocking(move || {
-                rate_batch(&batch, &mut t);
+                rate_batch(&batch, &mut t, save_now);
                 t
             })
             .await
