@@ -87,8 +87,7 @@ pub fn apply(hwnd: u64, b: Backdrop, tint: [u8; 3]) {
     // SAFETY: SetWindowCompositionAttribute is BOOL(HWND, WINDOWCOMPOSITIONATTRIBDATA*), which
     // `SetWca` matches; both structs are #[repr(C)] copies of Windows' own layouts, and `accent`
     // and `data` outlive the call. A stale or wrong `hwnd` only makes the call fail.
-    // nosemgrep: a Windows API call (Rust requires unsafe for these)
-    unsafe {
+    unsafe { // nosemgrep: a Windows API call (Rust requires unsafe for these)
         // Not in the Windows SDK headers, so it's looked up by name.
         let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else { return };
         let Some(f) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else { return };
@@ -128,8 +127,7 @@ pub fn title_bar(hwnd: u64, bg: [u8; 3], text: [u8; 3]) {
     let dark = u32::from(bg.iter().map(|&v| u32::from(v)).sum::<u32>() < 3 * 128);
     let set = |attr: DWMWINDOWATTRIBUTE, v: u32| {
         // SAFETY: every attribute set here takes a 4-byte value, and `v` outlives the call.
-        // nosemgrep: a Windows API call (Rust requires unsafe for these)
-        unsafe {
+        unsafe { // nosemgrep: a Windows API call (Rust requires unsafe for these)
             // Fails harmlessly on Windows versions without the attribute.
             let _ = DwmSetWindowAttribute(hwnd, attr, &v as *const u32 as *const _, 4);
         }

@@ -245,8 +245,7 @@ fn old_path(exe: &Path) -> PathBuf {
 }
 
 async fn install_inner(rel: &Release, tx: &mut Sender<InstallEvent>) -> Result<(), String> {
-    // nosemgrep: the updater finds its own exe to replace it
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?; // nosemgrep: the updater finds its own exe to replace it
     // Next to the exe, so the swap is a rename on the same drive.
     let new = exe.with_extension("exe.new");
 
@@ -302,8 +301,7 @@ fn swap(exe: &Path, new: &Path) -> Result<(), String> {
 
 /// Starts the (updated) exe and exits this one.
 pub fn restart() -> ! {
-    // nosemgrep: the updater finds its own exe to replace it
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = std::env::current_exe() { // nosemgrep: restarts its own exe after an update
         let _ = std::process::Command::new(exe).spawn();
     }
     std::process::exit(0)
@@ -311,8 +309,7 @@ pub fn restart() -> ! {
 
 /// Deletes the previous version left by an update (it may still be closing for a moment).
 pub fn cleanup_old() {
-    // nosemgrep: the updater finds its own exe to replace it
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = std::env::current_exe() else { return }; // nosemgrep: finds its own exe to clean up after an update
     let old = old_path(&exe);
     let new = exe.with_extension("exe.new");
     std::thread::spawn(move || {

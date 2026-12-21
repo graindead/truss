@@ -66,7 +66,7 @@ pub fn detected() -> bool {
     use windows::Win32::System::Threading::{OpenEventW, EVENT_MODIFY_STATE};
     use windows::core::HSTRING;
     // SAFETY: the event name lives through the call, and the handle is closed after use.
-    unsafe {
+    unsafe { // nosemgrep: a Windows API call (Rust requires unsafe for these)
         match OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(EVENT_NAME)) {
             Ok(h) => {
                 let _ = CloseHandle(h);
@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn tells_fst_from_other_mods() {
-        let dir = std::env::temp_dir().join(format!("truss-fst-install-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("truss-fst-install-{}", std::process::id())); // nosemgrep: test scratch folder, never in the app
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(installed(&dir), Installed::None);
         std::fs::write(dir.join(DLL), b"MZ...BepInEx doorstop...").unwrap();
@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn reads_fst_status() {
-        let dir = std::env::temp_dir().join(format!("truss-fst-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("truss-fst-test-{}", std::process::id())); // nosemgrep: test scratch folder, never in the app
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("FST.status");
         let before = SystemTime::now() - Duration::from_secs(5);
