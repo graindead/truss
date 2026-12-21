@@ -32,9 +32,63 @@ const FC_MATCHES: usize = 30;
 const FC_RECHECK: i64 = 24 * 60 * 60;
 /// New answers between saves.
 const FC_SAVE_EVERY: usize = 20;
-/// Charts read between saves of their ratings and patterns, so a search stopped partway (or
-/// Truss closing) loses little.
-const FW_SAVE_EVERY: usize = 25;
+/// The least time between saves of the ratings and patterns read (they're also saved when Truss
+/// closes). Each save rewrites the whole cache, which grows with every chart read, so saving by
+/// time keeps its cost flat however big it gets.
+const FW_SAVE_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What earlier sessions read, loaded off the UI thread.
+#[derive(Debug, Default)]
+pub struct FwCache {
+    ratings: HashMap<String, Option<Tiers>>,
+    patterns: HashMap<String, Option<Patterns>>,
+    answers: Answers,
+}
+
+/// Whether `FwCache` has been loaded.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Load {
+    #[default]
+    No,
+    Loading,
+    Done,
+}
+
+/// One save at a time (a slow one could still be writing when the next starts).
+static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Writes `bytes` to `path` through a temporary file, so a crash never leaves half a file.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) {
+    let _ = path.parent().map(std::fs::create_dir_all);
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn read_cache() -> FwCache {
+    let read = |p: Option<std::path::PathBuf>| p.and_then(|p| std::fs::read(p).ok());
+    FwCache {
+        ratings: read(cache_file()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+        patterns: read(patterns_file()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+        answers: read(fc_file()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+    }
+}
+
+/// The charts that were read (those that couldn't be are tried again another time), as saved.
+fn read_only<T: Clone>(m: &HashMap<String, Option<T>>) -> HashMap<String, T> {
+    m.iter().filter_map(|(k, v)| Some((k.clone(), v.clone()?))).collect()
+}
+
+fn write_cache(ratings: &HashMap<String, Tiers>, patterns: &HashMap<String, Patterns>) {
+    let _one = SAVING.lock();
+    if let (Some(p), Ok(json)) = (cache_file(), serde_json::to_vec(ratings)) {
+        write_atomic(&p, &json);
+    }
+    if let (Some(p), Ok(json)) = (patterns_file(), serde_json::to_vec(patterns)) {
+        write_atomic(&p, &json);
+    }
+}
 
 /// Whether a chart had a full combo, and when that was looked up (seconds since the epoch).
 type Answers = HashMap<String, (bool, i64)>;
@@ -92,8 +146,10 @@ pub struct FwSearch {
     /// md5 -> pattern shares of each 5-fret instrument; `None` when the chart couldn't be read.
     /// Kept apart from `ratings`, which were saved before patterns were.
     patterns: HashMap<String, Option<Patterns>>,
-    loaded: bool,
+    load: Load,
+    /// Charts read since the last save, and when that was.
     unsaved: usize,
+    saved_at: Option<std::time::Instant>,
     /// Only charts nobody has full-comboed.
     pub no_fc: bool,
     answers: Answers,
@@ -180,20 +236,31 @@ impl App {
         if let Some(l) = &mut self.fw.like {
             l.scores.clear();
         }
-        self.fw_load();
     }
 
-    /// Loads what earlier sessions read (once).
-    fn fw_load(&mut self) {
-        if !self.fw.loaded {
-            self.fw.loaded = true;
-            self.fw.ratings = cache_file()
-                .and_then(|p| std::fs::read(p).ok())
-                .and_then(|b| serde_json::from_slice::<HashMap<String, Option<Tiers>>>(&b).ok())
-                .unwrap_or_default();
-            self.fw.patterns = patterns_file().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-            self.fw.answers = fc_file().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    /// Starts loading what earlier sessions read (once), off the UI thread.
+    fn fw_load(&mut self) -> Task<Message> {
+        if self.fw.load != Load::No {
+            return Task::none();
         }
+        self.fw.load = Load::Loading;
+        Task::perform(async { tokio::task::spawn_blocking(read_cache).await.unwrap_or_default() }, |c| Message::FwCacheLoaded(Arc::new(c)))
+    }
+
+    /// The cache arrived: what this session has read since stays (it's newer).
+    pub fn fw_cache_loaded(&mut self, c: Arc<FwCache>) -> Task<Message> {
+        let c = Arc::try_unwrap(c).unwrap_or_else(|c| FwCache { ratings: c.ratings.clone(), patterns: c.patterns.clone(), answers: c.answers.clone() });
+        for (k, v) in c.ratings {
+            self.fw.ratings.entry(k).or_insert(v);
+        }
+        for (k, v) in c.patterns {
+            self.fw.patterns.entry(k).or_insert(v);
+        }
+        for (k, v) in c.answers {
+            self.fw.answers.entry(k).or_insert(v);
+        }
+        self.fw.load = Load::Done;
+        self.fw_pump()
     }
 
     /// The user scrolled to the end: allow another run of pages.
@@ -223,10 +290,11 @@ impl App {
 
     pub fn fw_rated(&mut self, md5: String, result: Result<crate::trackhash::Computed, String>) -> Task<Message> {
         self.fw.inflight = self.fw.inflight.saturating_sub(1);
+        let mut load = Task::none();
         match result {
             // The leaderboard can use the same reading.
             Ok(cp) => {
-                self.fw_keep(&md5, &cp);
+                load = self.fw_keep(&md5, &cp);
                 self.hashes.insert(md5, leaderboard::Hashes::Done(Ok(cp)));
             }
             // Not kept on disk: it may only have been the connection.
@@ -237,7 +305,7 @@ impl App {
             }
         }
         // (Also when it was an earlier search's: this one may be waiting for its turn.)
-        self.fw_pump()
+        Task::batch([load, self.fw_pump()])
     }
 
     /// A chart's leaderboard was looked up.
@@ -332,6 +400,10 @@ impl App {
         if !self.fw_active() {
             return Task::none();
         }
+        // Wait for what earlier sessions read, rather than read those charts again.
+        if self.fw.load != Load::Done {
+            return self.fw_load();
+        }
         // Checked charts at the front of the queue are shown (if they match) or dropped.
         let mut shown = Vec::new();
         while let Some(c) = self.fw.queue.front().cloned() {
@@ -387,9 +459,7 @@ impl App {
         }
         if self.fw.queue.is_empty() {
             self.fw_sort_like();
-            if self.fw.unsaved > 0 {
-                self.fw_save();
-            }
+            self.fw_save_soon();
             if self.fw.answers_unsaved > 0 {
                 self.fc_save();
             }
@@ -413,37 +483,31 @@ impl App {
 
     /// Keeps a chart's ratings and patterns from any reading of its notes (a search's, or the
     /// details' for its tiers and leaderboard), so it's never read again for them.
-    pub fn fw_keep(&mut self, md5: &str, cp: &crate::trackhash::Computed) {
-        self.fw_load();
+    pub fn fw_keep(&mut self, md5: &str, cp: &crate::trackhash::Computed) -> Task<Message> {
         self.fw.ratings.insert(md5.to_string(), Some(cp.ratings.clone()));
         self.fw.patterns.insert(md5.to_string(), Some(cp.patterns.clone()));
         self.fw.unsaved += 1;
-        if self.fw.unsaved >= FW_SAVE_EVERY {
-            self.fw_save();
-        }
+        self.fw_save_soon();
+        self.fw_load()
     }
 
-    /// Saves what's been read since the last save (when Truss closes).
-    pub fn fw_flush(&mut self) {
-        if self.fw.unsaved > 0 {
-            self.fw_save();
+    /// Saves what's been read, in the background, unless the last save was very recent.
+    fn fw_save_soon(&mut self) {
+        if self.fw.unsaved == 0 || self.fw.load != Load::Done || self.fw.saved_at.is_some_and(|t| t.elapsed() < FW_SAVE_AFTER) {
+            return;
         }
-    }
-
-    fn fw_save(&mut self) {
         self.fw.unsaved = 0;
-        // Charts that couldn't be read aren't kept: they're tried again another time.
-        fn read<T>(m: &HashMap<String, Option<T>>) -> HashMap<&String, &T> {
-            m.iter().filter_map(|(k, v)| Some((k, v.as_ref()?))).collect()
-        }
-        let Some(path) = cache_file() else { return };
-        let Ok(json) = serde_json::to_vec(&read(&self.fw.ratings)) else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, json);
-        if let (Some(path), Ok(json)) = (patterns_file(), serde_json::to_vec(&read(&self.fw.patterns))) {
-            let _ = std::fs::write(path, json);
+        self.fw.saved_at = Some(std::time::Instant::now());
+        // A copy for the writer: serializing the whole cache is the slow part, and it's done there.
+        let (ratings, patterns) = (read_only(&self.fw.ratings), read_only(&self.fw.patterns));
+        std::thread::spawn(move || write_cache(&ratings, &patterns));
+    }
+
+    /// Saves what's been read since the last save, now (Truss is closing).
+    pub fn fw_flush(&mut self) {
+        if self.fw.unsaved > 0 && self.fw.load == Load::Done {
+            self.fw.unsaved = 0;
+            write_cache(&read_only(&self.fw.ratings), &read_only(&self.fw.patterns));
         }
     }
 
@@ -515,6 +579,30 @@ mod tests {
         // No guitar: its first part. One hash each: one request.
         let b = boards(vec![track("keys", "medium")], None, None);
         assert_eq!((b[0].instrument.as_str(), b[0].hashes.len()), ("keys", 1));
+    }
+
+    #[test]
+    fn saves_only_charts_that_were_read() {
+        let m: HashMap<String, Option<u32>> = HashMap::from([("read".to_string(), Some(3)), ("failed".to_string(), None)]);
+        assert_eq!(read_only(&m), HashMap::from([("read".to_string(), 3)]));
+    }
+
+    /// Not a check: how long a save of a big Browse cache takes on the UI thread (the copy) and
+    /// in the background (serializing), for 20,000 charts like a real one.
+    #[test]
+    #[ignore]
+    fn save_cost() {
+        let r = crate::fretwork::Rating { tier: 5, d: 12.3, movement: 2.1, spread: 0.2, nps: Some(9.5), ..Default::default() };
+        let tiers: Tiers = ["guitar", "bass", "drums"].iter().map(|i| (i.to_string(), r)).collect();
+        let pats: Patterns = ["guitar", "bass"].iter().map(|i| (i.to_string(), [0.031; crate::patterns::COUNT + 1])).collect();
+        let ratings: HashMap<String, Option<Tiers>> = (0..20_000).map(|i| (format!("{i:032x}"), Some(tiers.clone()))).collect();
+        let patterns: HashMap<String, Option<Patterns>> = (0..20_000).map(|i| (format!("{i:032x}"), Some(pats.clone()))).collect();
+        let t = std::time::Instant::now();
+        let (a, b) = (read_only(&ratings), read_only(&patterns));
+        let copy = t.elapsed();
+        let t = std::time::Instant::now();
+        let (ja, jb) = (serde_json::to_vec(&a).unwrap(), serde_json::to_vec(&b).unwrap());
+        println!("copy {copy:?} (UI thread); serialize {:?} for {:.1} MB (background)", t.elapsed(), (ja.len() + jb.len()) as f64 / 1e6);
     }
 
     #[test]
