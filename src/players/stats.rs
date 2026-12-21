@@ -196,7 +196,8 @@ fn skill(runs: &[Run]) -> Value {
             // Sped up past the cap, the chart counts as played at the cap.
             let d = crate::fretwork::d_at_speed_for(m.rating.d, r.s.speed.min(super::skill::SPEED_CAP), f64::from(m.rating.length_ms));
             let p = super::skill::points(super::skill::Play {
-                level: crate::fretwork::level_for(drums, d),
+                // Plus how much harder or easier its notes make it (v12; 0 for charts without one).
+                level: crate::fretwork::level_for(drums, d) + m.rating.shift,
                 notes: r.s.note_count,
                 // A full combo has none, whatever the counts say.
                 misses: if r.s.is_fc { 0 } else { r.missed() + r.s.excess_hits },
@@ -413,6 +414,7 @@ mod tests {
             movement,
             spread: 0.2,
             rhythmverse: false,
+            shift: 0.0,
         }
     }
 
