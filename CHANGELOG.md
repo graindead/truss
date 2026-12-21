@@ -3,6 +3,22 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.58
+
+- **Note patterns:** chart details in Library and Browse show tags for the patterns a chart is full
+  of, or has a real section of: trills, triplets, quads, quints, ladders, zigs, quint zigs,
+  chimneys, reverse chimneys, castles, walls, sweeps and stamina strumming. Hover a tag for an
+  example.
+- **Pattern filters:** Patterns pills in Advanced search (Fretwork) and in Library. Click a pill
+  once for charts with the pattern, again for charts without it. Library reads your charts once in
+  the background to find their patterns, with a progress bar while it does.
+- **Truss Rating v12:** a chart's level now also depends on its notes (fast runs, HOPOs and taps,
+  chord changes, reach, stamina), up to two levels either way, for guitar. Totals stay about the
+  same on average.
+- Charts read for their Fretwork tiers and patterns are remembered between sessions, so they aren't
+  read again.
+- **Fixed:** Advanced search said RhythmVerse charts weren't included even with RhythmVerse off.
+
 ## v0.1.57
 
 - **Truss Rating:** skill points are now called Truss Rating (TR), with a new formula (v11). Misses
