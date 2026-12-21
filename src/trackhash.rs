@@ -271,7 +271,7 @@ fn hashes(parsed: &crate::chart::ParsedChart) -> Vec<(String, String, String)> {
     parsed.tracks.iter().map(|t| (t.instrument.to_string(), t.difficulty.to_string(), track_hash(parsed, t, CURRENT))).collect()
 }
 
-fn parse_files(files: &[(String, Vec<u8>)], ini: Option<&[(String, String)]>) -> Result<crate::chart::ParsedChart, String> {
+pub(crate) fn parse_files(files: &[(String, Vec<u8>)], ini: Option<&[(String, String)]>) -> Result<crate::chart::ParsedChart, String> {
     let lower = |n: &str| n.rsplit(['/', '\\']).next().unwrap_or(n).to_ascii_lowercase();
     let is_chart = |n: &str| n.ends_with(".chart") || n.ends_with(".mid");
     let mut charts: Vec<&(String, Vec<u8>)> = files.iter().filter(|(n, _)| is_chart(&lower(n))).collect();
