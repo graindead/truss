@@ -225,6 +225,8 @@ pub struct Computed {
     pub ratings: Vec<(String, crate::fretwork::Rating)>,
     /// Fretwork's difficulty-over-time curves of each instrument's Expert track.
     pub curves: Vec<(String, std::sync::Arc<crate::curves::Curves>)>,
+    /// How much of each 5-fret instrument's Expert track each note pattern takes up.
+    pub patterns: Vec<(String, crate::patterns::Shares)>,
 }
 
 /// Hashes every track of a chart from its files (name, bytes): notes.mid or notes.chart, plus
@@ -240,12 +242,19 @@ pub fn hash_files(files: &[(String, Vec<u8>)], ini: Option<&[(String, String)]>)
         curves: expert()
             .filter_map(|t| Some((t.instrument.to_string(), std::sync::Arc::new(crate::curves::curves(t.instrument, t)?))))
             .collect(),
+        patterns: expert()
+            .filter(|t| matches!(t.instrument, "guitar" | "guitarcoop" | "rhythm" | "bass" | "keys"))
+            .map(|t| (t.instrument.to_string(), crate::patterns::shares(t)))
+            .collect(),
     })
 }
 
 /// Each Expert track Fretwork rates: (instrument, its leaderboard hash in the current layout, its
 /// rating, the time of its last note in ms). None if the chart can't be read.
-pub fn expert_ratings(files: &[(String, Vec<u8>)], ini: Option<&[(String, String)]>) -> Option<Vec<(String, String, crate::fretwork::Rating, f64)>> {
+pub fn expert_ratings(
+    files: &[(String, Vec<u8>)],
+    ini: Option<&[(String, String)]>,
+) -> Option<Vec<(String, String, crate::fretwork::Rating, f64, Option<crate::patterns::Shares>)>> {
     let parsed = parse_files(files, ini).ok()?;
     Some(
         parsed
@@ -255,7 +264,8 @@ pub fn expert_ratings(files: &[(String, Vec<u8>)], ini: Option<&[(String, String
             .filter_map(|t| {
                 let r = crate::fretwork::rate(t.instrument, t)?;
                 let last = t.note_groups.last().map_or(0.0, |g| g[0].ms);
-                Some((t.instrument.to_string(), track_hash(&parsed, t, CURRENT), r, last))
+                let frets = matches!(t.instrument, "guitar" | "guitarcoop" | "rhythm" | "bass" | "keys");
+                Some((t.instrument.to_string(), track_hash(&parsed, t, CURRENT), r, last, frets.then(|| crate::patterns::shares(t))))
             })
             .collect(),
     )

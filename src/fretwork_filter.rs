@@ -18,6 +18,9 @@ use std::sync::Arc;
 const PARALLEL: usize = 4;
 /// Result pages fetched per scroll while looking for matches (25 charts each).
 const PAGES_PER_SCROLL: u32 = 20;
+/// With a note pattern picked (few charts are full of one): pages looked through per scroll,
+/// stopping early at `FC_MATCHES` matches.
+const PATTERN_PAGES: u32 = 80;
 /// The same for "More like this" (most of what Encore sends for it is shown).
 const LIKE_PAGES: u32 = 4;
 
@@ -29,6 +32,9 @@ const FC_MATCHES: usize = 30;
 const FC_RECHECK: i64 = 24 * 60 * 60;
 /// New answers between saves.
 const FC_SAVE_EVERY: usize = 20;
+/// Charts read between saves of their ratings and patterns, so a search stopped partway (or
+/// Truss closing) loses little.
+const FW_SAVE_EVERY: usize = 25;
 
 /// Whether a chart had a full combo, and when that was looked up (seconds since the epoch).
 type Answers = HashMap<String, (bool, i64)>;
@@ -65,6 +71,8 @@ fn fc_file() -> Option<std::path::PathBuf> {
 
 /// Expert ratings by instrument for a chart, as stored in the cache.
 type Tiers = Vec<(String, crate::fretwork::Rating)>;
+/// Pattern shares by instrument for a chart, as stored in the cache.
+type Patterns = Vec<(String, crate::patterns::Shares)>;
 
 #[derive(Default)]
 pub struct FwSearch {
@@ -81,6 +89,9 @@ pub struct FwSearch {
     budget: u32,
     /// md5 -> tiers; `None` when the chart couldn't be read.
     ratings: HashMap<String, Option<Tiers>>,
+    /// md5 -> pattern shares of each 5-fret instrument; `None` when the chart couldn't be read.
+    /// Kept apart from `ratings`, which were saved before patterns were.
+    patterns: HashMap<String, Option<Patterns>>,
     loaded: bool,
     unsaved: usize,
     /// Only charts nobody has full-comboed.
@@ -100,6 +111,10 @@ pub struct FwSearch {
 fn cache_file() -> Option<std::path::PathBuf> {
     // v2: full ratings (v1 kept only the tier).
     crate::settings::cache_dir().map(|d| d.join("fretwork-ratings-v2.json"))
+}
+
+fn patterns_file() -> Option<std::path::PathBuf> {
+    crate::settings::cache_dir().map(|d| d.join("note-patterns.json"))
 }
 
 impl App {
@@ -165,12 +180,18 @@ impl App {
         if let Some(l) = &mut self.fw.like {
             l.scores.clear();
         }
+        self.fw_load();
+    }
+
+    /// Loads what earlier sessions read (once).
+    fn fw_load(&mut self) {
         if !self.fw.loaded {
             self.fw.loaded = true;
             self.fw.ratings = cache_file()
                 .and_then(|p| std::fs::read(p).ok())
                 .and_then(|b| serde_json::from_slice::<HashMap<String, Option<Tiers>>>(&b).ok())
                 .unwrap_or_default();
+            self.fw.patterns = patterns_file().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
             self.fw.answers = fc_file().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         }
     }
@@ -181,6 +202,8 @@ impl App {
             LIKE_PAGES
         } else if self.fw.no_fc {
             FC_PAGES
+        } else if self.fw_pattern() {
+            PATTERN_PAGES
         } else {
             PAGES_PER_SCROLL
         };
@@ -200,18 +223,19 @@ impl App {
 
     pub fn fw_rated(&mut self, md5: String, result: Result<crate::trackhash::Computed, String>) -> Task<Message> {
         self.fw.inflight = self.fw.inflight.saturating_sub(1);
-        let tiers = result.as_ref().ok().map(|cp| cp.ratings.clone());
-        self.fw.ratings.insert(md5.clone(), tiers);
         match result {
             // The leaderboard can use the same reading.
             Ok(cp) => {
+                self.fw_keep(&md5, &cp);
                 self.hashes.insert(md5, leaderboard::Hashes::Done(Ok(cp)));
             }
+            // Not kept on disk: it may only have been the connection.
             Err(_) => {
+                self.fw.ratings.insert(md5.clone(), None);
+                self.fw.patterns.insert(md5.clone(), None);
                 self.fw.unreadable.insert(md5);
             }
         }
-        self.fw.unsaved += 1;
         // (Also when it was an earlier search's: this one may be waiting for its turn.)
         self.fw_pump()
     }
@@ -242,10 +266,15 @@ impl App {
     /// Whether a chart passes the Fretwork filter; None until it's rated.
     fn fw_tier_passes(&self, c: &Chart) -> Option<bool> {
         let Some(f) = &self.fw.filter else { return Some(true) };
+        let tracks = if f.has_patterns() { Some(self.fw.patterns.get(&c.md5)?.as_ref()) } else { None };
+        let shares = tracks.flatten().and_then(|p| p.iter().find(|(i, _)| i == f.instrument)).map(|(_, s)| s);
+        if f.patterns_only() {
+            return Some(f.accepts_patterns(shares));
+        }
         if !self.fw_known(c) {
             return None;
         }
-        Some(self.fw_rating(c).is_some_and(|r| f.accepts(&r, c.diff_for(f.instrument))))
+        Some(self.fw_rating(c).is_some_and(|r| f.accepts(&r, c.diff_for(f.instrument))) && f.accepts_patterns(shares))
     }
 
     fn fw_rating(&self, c: &Chart) -> Option<crate::fretwork::Rating> {
@@ -288,7 +317,13 @@ impl App {
     /// The no FC filter has found enough for now (or can't look anything up): it waits for a
     /// scroll.
     fn fc_waiting(&self) -> bool {
-        self.fw.no_fc && (self.fw.matched >= FC_MATCHES || self.fw.look_error.is_some())
+        (self.fw.no_fc && (self.fw.matched >= FC_MATCHES || self.fw.look_error.is_some()))
+            || (self.fw_pattern() && self.fw.matched >= FC_MATCHES)
+    }
+
+    /// A note pattern is picked.
+    fn fw_pattern(&self) -> bool {
+        self.fw.filter.as_ref().is_some_and(FwFilter::has_patterns)
     }
 
     /// Shows checked results in order, starts checking the next ones, and fetches more pages
@@ -328,6 +363,7 @@ impl App {
             }
             let Some(src) = self.chart_source(c) else {
                 self.fw.ratings.insert(c.md5.clone(), None);
+                self.fw.patterns.insert(c.md5.clone(), None);
                 continue;
             };
             self.fw.inflight += 1;
@@ -375,14 +411,40 @@ impl App {
         let _ = std::fs::write(path, json);
     }
 
+    /// Keeps a chart's ratings and patterns from any reading of its notes (a search's, or the
+    /// details' for its tiers and leaderboard), so it's never read again for them.
+    pub fn fw_keep(&mut self, md5: &str, cp: &crate::trackhash::Computed) {
+        self.fw_load();
+        self.fw.ratings.insert(md5.to_string(), Some(cp.ratings.clone()));
+        self.fw.patterns.insert(md5.to_string(), Some(cp.patterns.clone()));
+        self.fw.unsaved += 1;
+        if self.fw.unsaved >= FW_SAVE_EVERY {
+            self.fw_save();
+        }
+    }
+
+    /// Saves what's been read since the last save (when Truss closes).
+    pub fn fw_flush(&mut self) {
+        if self.fw.unsaved > 0 {
+            self.fw_save();
+        }
+    }
+
     fn fw_save(&mut self) {
         self.fw.unsaved = 0;
+        // Charts that couldn't be read aren't kept: they're tried again another time.
+        fn read<T>(m: &HashMap<String, Option<T>>) -> HashMap<&String, &T> {
+            m.iter().filter_map(|(k, v)| Some((k, v.as_ref()?))).collect()
+        }
         let Some(path) = cache_file() else { return };
-        let Ok(json) = serde_json::to_vec(&self.fw.ratings) else { return };
+        let Ok(json) = serde_json::to_vec(&read(&self.fw.ratings)) else { return };
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(path, json);
+        if let (Some(path), Ok(json)) = (patterns_file(), serde_json::to_vec(&read(&self.fw.patterns))) {
+            let _ = std::fs::write(path, json);
+        }
     }
 
     /// Progress line for the results footer.

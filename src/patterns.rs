@@ -3,10 +3,24 @@
 //! notes count (under 125 ms apart, over 8 a second); a chord, an open note or a pause starts a
 //! new run. Once a pattern is complete, every note of it counts, those leading up to it too.
 
-use crate::chart::{Track, nt};
+use crate::chart::{Track, nf, nt};
 
 /// Notes further apart than this (ms) aren't a pattern run.
 const FAST_MS: f64 = 125.0;
+/// Stamina strumming: strummed single notes this close together (ms; 10 or more a second, 16ths
+/// at 150 BPM)…
+const STAMINA_MS: f64 = 100.0;
+/// …this many in all (R-R-R-R-Y-Y-Y-Y-B-B-B-B-O-O-O-O). Fast runs of at least `STAMINA_PIECE`
+/// strums join up across a short break (`STAMINA_BREAK_MS` at most, with at most one note in it:
+/// a slower note, a chord or a HOPO), which doesn't rest the strumming arm.
+const STAMINA_RUN: usize = 16;
+const STAMINA_PIECE: usize = 4;
+const STAMINA_BREAK_MS: f64 = 500.0;
+
+/// How many patterns there are.
+pub const COUNT: usize = 13;
+/// A track's shares of each pattern (0 to 1, in `Pattern::ALL` order), then its number of notes.
+pub type Shares = [f32; COUNT + 1];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pattern {
@@ -22,10 +36,11 @@ pub enum Pattern {
     Castles,
     Walls,
     Sweeps,
+    StaminaStrumming,
 }
 
 impl Pattern {
-    pub const ALL: [Pattern; 12] = [
+    pub const ALL: [Pattern; COUNT] = [
         Pattern::Trills,
         Pattern::Triplets,
         Pattern::Quads,
@@ -38,6 +53,7 @@ impl Pattern {
         Pattern::Castles,
         Pattern::Walls,
         Pattern::Sweeps,
+        Pattern::StaminaStrumming,
     ];
 
     pub fn name(self) -> &'static str {
@@ -54,6 +70,7 @@ impl Pattern {
             Pattern::Castles => "Castles",
             Pattern::Walls => "Walls",
             Pattern::Sweeps => "Sweeps",
+            Pattern::StaminaStrumming => "Stamina strumming",
         }
     }
 
@@ -72,13 +89,14 @@ impl Pattern {
             Pattern::Castles => "R-G-Y-G-B-G-O-G",
             Pattern::Walls => "Y-O-R-O-G-O",
             Pattern::Sweeps => "G-R-Y-R-Y-B",
+            Pattern::StaminaStrumming => "R-R-R-R-Y-Y-Y-Y-B-B-B-B-O-O-O-O strummed",
         }
     }
 }
 
 /// How much of `t`'s notes each pattern takes up (0 to 1), in `Pattern::ALL` order.
-pub fn shares(t: &Track) -> [f32; 12] {
-    let (mut times, mut masks) = (Vec::new(), Vec::new());
+pub fn shares(t: &Track) -> Shares {
+    let (mut times, mut masks, mut strums) = (Vec::new(), Vec::new(), Vec::new());
     for g in &t.note_groups {
         let mut m = 0u8;
         for n in g {
@@ -91,15 +109,17 @@ pub fn shares(t: &Track) -> [f32; 12] {
         if m != 0 {
             times.push(g[0].ms);
             masks.push(m);
+            strums.push(g[0].flags & (nf::HOPO | nf::TAP) == 0 && m.count_ones() == 1);
         }
     }
-    shares_of(&times, &masks)
+    shares_of(&times, &masks, &strums)
 }
 
-/// `shares` for notes given as times (ms) and fret masks (bit 0 green … bit 4 orange, bit 7 open).
-fn shares_of(times: &[f64], masks: &[u8]) -> [f32; 12] {
+/// `shares` for notes given as times (ms), fret masks (bit 0 green … bit 4 orange, bit 7 open)
+/// and whether each is a strummed single note.
+fn shares_of(times: &[f64], masks: &[u8], strums: &[bool]) -> Shares {
     let n = times.len();
-    let mut found = vec![[false; 12]; n];
+    let mut found = vec![[false; COUNT]; n];
     let mut run: Vec<i32> = Vec::new();
     let mut idx: Vec<usize> = Vec::new();
     for i in 0..n {
@@ -120,15 +140,48 @@ fn shares_of(times: &[f64], masks: &[u8]) -> [f32; 12] {
             }
         }
     }
+    // Stamina strumming: fast runs of strummed single notes (any frets), joined across short
+    // breaks; the joined stretch counts once it has enough strums.
+    let mut pieces: Vec<(usize, usize)> = Vec::new(); // [first, last] note of each fast run
+    let mut start = 0;
+    for i in 0..=n {
+        if i < n && strums[i] && i > start && strums[i - 1] && times[i] - times[i - 1] <= STAMINA_MS {
+            continue;
+        }
+        if i > start && strums[start] && i - start >= STAMINA_PIECE {
+            pieces.push((start, i - 1));
+        }
+        start = i;
+    }
+    let mut k = 0;
+    while k < pieces.len() {
+        let (first, mut last) = pieces[k];
+        let mut strummed = last - first + 1;
+        while let Some(&(a, b)) = pieces.get(k + 1) {
+            if a - last > 2 || times[a] - times[last] > STAMINA_BREAK_MS {
+                break;
+            }
+            strummed += b - a + 1;
+            last = b;
+            k += 1;
+        }
+        if strummed >= STAMINA_RUN {
+            for f in &mut found[first..=last] {
+                f[Pattern::StaminaStrumming as usize] = true;
+            }
+        }
+        k += 1;
+    }
     // The middle of a sweep (R-Y-R-Y in G-R-Y-R-Y-B) looks like a short trill; it isn't one.
     for f in &mut found {
         if f[Pattern::Sweeps as usize] {
             f[Pattern::Trills as usize] = false;
         }
     }
-    let mut out = [0.0; 12];
+    let mut out = [0.0; COUNT + 1];
+    out[COUNT] = n as f32;
     if n > 0 {
-        for (k, o) in out.iter_mut().enumerate() {
+        for (k, o) in out.iter_mut().enumerate().take(COUNT) {
             *o = found.iter().filter(|f| f[k]).count() as f32 / n as f32;
         }
     }
@@ -227,13 +280,33 @@ pub fn shown(p: Pattern, share: f32) -> bool {
         Pattern::Quads => 0.025,
         Pattern::Walls => 0.022,
         Pattern::Sweeps => 0.134,
+        Pattern::StaminaStrumming => 0.28,
         Pattern::Ladders | Pattern::Quints | Pattern::QuintZigs | Pattern::Chimneys | Pattern::ReverseChimneys => 0.0,
     };
     share >= f32::max(top_5_percent, 0.02)
 }
 
+/// How many notes of a pattern make a real section of it, whatever the chart's length: more than
+/// 85% of library charts have (measured on 31,700 Expert guitar charts), and at least 64.
+fn section_notes(p: Pattern) -> f32 {
+    let p85 = match p {
+        Pattern::Trills => 161.0,
+        Pattern::StaminaStrumming => 141.0,
+        Pattern::Sweeps => 125.0,
+        Pattern::Triplets => 102.0,
+        _ => 0.0,
+    };
+    f32::max(p85, 64.0)
+}
+
+/// Whether a track gets pattern `k`'s tag: it's full of it (`shown`), or has a real section of it.
+pub fn tagged(s: &Shares, k: usize) -> bool {
+    let p = Pattern::ALL[k];
+    shown(p, s[k]) || s[k] * s[COUNT] >= section_notes(p)
+}
+
 /// The patterns of a library chart's Expert guitar track, with their shares, if it has one.
-pub fn for_local_chart(path: &std::path::Path) -> Option<[f32; 12]> {
+pub fn for_local_chart(path: &std::path::Path) -> Option<Shares> {
     let (files, ini) = crate::leaderboard::local_note_files(path).ok()?;
     let parsed = crate::trackhash::parse_files(&files, ini.as_deref()).ok()?;
     let t = parsed.tracks.iter().find(|t| t.difficulty == "expert" && t.instrument == "guitar")?;
@@ -249,9 +322,121 @@ mod tests {
         // 60 ms apart: fast enough to count.
         let masks: Vec<u8> = frets.chars().filter(|c| c.is_ascii_alphabetic()).map(|c| 1 << "GRYBO".find(c).unwrap()).collect();
         let times: Vec<f64> = (0..masks.len()).map(|i| i as f64 * 60.0).collect();
-        let mut all: Vec<&'static str> = Pattern::ALL.into_iter().zip(shares_of(&times, &masks)).filter(|(_, s)| *s > 0.0).map(|(p, _)| p.name()).collect();
+        let mut all: Vec<&'static str> = Pattern::ALL.into_iter().zip(shares_of(&times, &masks, &vec![false; masks.len()])).filter(|(_, s)| *s > 0.0).map(|(p, _)| p.name()).collect();
         all.sort_unstable();
         all
+    }
+
+    /// Stamina strumming's share of a run of strummed notes (letters; "+" a chord, "h" a HOPO)
+    /// `gap` ms apart; "_" adds `gap` ms of rest before the next note.
+    fn stamina(frets: &str, gap: f64) -> f32 {
+        let (mut masks, mut strums, mut times, mut t) = (Vec::new(), Vec::new(), Vec::new(), 0.0);
+        for c in frets.chars().filter(|c| !"- ".contains(*c)) {
+            if c == '_' {
+                t += gap;
+                continue;
+            }
+            masks.push(if c == '+' { 3 } else { 1 << "GRYBOh".find(c).unwrap().min(4) });
+            strums.push(!"+h".contains(c));
+            times.push(t);
+            t += gap;
+        }
+        shares_of(&times, &masks, &strums)[Pattern::StaminaStrumming as usize]
+    }
+
+    /// Not a check: where each pattern's top 5% starts among the library's Expert guitar charts
+    /// (TRUSS_PATTERN_LIB = a songs folder; charts are only read). Sets `shown`'s thresholds.
+    #[test]
+    #[ignore]
+    fn library_shares() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            let mut is_chart = false;
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if name.ends_with(".sng") {
+                    out.push(p);
+                } else if name == "notes.chart" || name == "notes.mid" {
+                    is_chart = true;
+                }
+            }
+            if is_chart {
+                out.push(dir.to_path_buf());
+            }
+        }
+        let mut charts = Vec::new();
+        walk(std::path::Path::new(&std::env::var("TRUSS_PATTERN_LIB").unwrap()), &mut charts);
+        let all: Vec<Shares> = charts.iter().filter_map(|c| for_local_chart(c)).collect();
+        println!("{} charts with Expert guitar", all.len());
+        for (k, p) in Pattern::ALL.iter().enumerate() {
+            let mut v: Vec<f32> = all.iter().map(|s| s[k]).collect();
+            v.sort_by(f32::total_cmp);
+            let at = |q: f64| v[((v.len() - 1) as f64 * q) as usize];
+            let any = v.iter().filter(|x| **x > 0.0).count() as f64 / v.len() as f64 * 100.0;
+            let mut c: Vec<f32> = all.iter().map(|s| s[k] * s[COUNT]).collect();
+            c.sort_by(f32::total_cmp);
+            let cat = |q: f64| c[((c.len() - 1) as f64 * q) as usize];
+            println!("{:18} notes p85 {:.0}  p90 {:.0}  p95 {:.0}", p.name(), cat(0.85), cat(0.90), cat(0.95));
+            let tags = |f: &dyn Fn(&Shares) -> bool| all.iter().filter(|s| f(s)).count() as f64 / all.len() as f64 * 100.0;
+            println!(
+                "{:18} in {any:5.1}%  p90 {:.3}  p95 {:.3}  p98 {:.3}  tagged {:4.1}% (by share {:4.1}%)",
+                p.name(),
+                at(0.90),
+                at(0.95),
+                at(0.98),
+                tags(&|s| tagged(s, k)),
+                tags(&|s| shown(*p, s[k]))
+            );
+        }
+    }
+
+    /// Not a check: one chart's pattern shares and what its notes look like (TRUSS_PATTERN_CHART).
+    #[test]
+    #[ignore]
+    fn one_chart() {
+        let path = std::path::PathBuf::from(std::env::var("TRUSS_PATTERN_CHART").unwrap());
+        let (files, ini) = crate::leaderboard::local_note_files(&path).unwrap();
+        let parsed = crate::trackhash::parse_files(&files, ini.as_deref()).unwrap();
+        let t = parsed.tracks.iter().find(|t| t.difficulty == "expert" && t.instrument == "guitar").unwrap();
+        let s = shares(t);
+        for (k, p) in Pattern::ALL.iter().enumerate() {
+            println!("{:18} {:.3} {:5.0} notes{}", p.name(), s[k], s[k] * s[COUNT], if tagged(&s, k) { "  tag" } else { "" });
+        }
+        let g = &t.note_groups;
+        let (mut chords, mut taps, mut hopos, mut fast) = (0, 0, 0, 0);
+        for (i, n) in g.iter().enumerate() {
+            chords += usize::from(n.len() > 1);
+            taps += usize::from(n[0].flags & nf::TAP != 0);
+            hopos += usize::from(n[0].flags & nf::HOPO != 0);
+            fast += usize::from(i > 0 && n[0].ms - g[i - 1][0].ms < FAST_MS);
+        }
+        println!("{} notes: {chords} chords, {taps} taps, {hopos} hopos, {fast} under {FAST_MS} ms after the last", g.len());
+        let mut gaps: Vec<f64> = g.windows(2).map(|w| w[1][0].ms - w[0][0].ms).collect();
+        gaps.sort_by(f64::total_cmp);
+        println!("gap p10 {:.0} p25 {:.0} p50 {:.0} ms", gaps[gaps.len() / 10], gaps[gaps.len() / 4], gaps[gaps.len() / 2]);
+    }
+
+    #[test]
+    fn finds_stamina_strumming() {
+        let run = "R-R-R-R-Y-Y-Y-Y-B-B-B-B-O-O-O-O";
+        // 16 strums at 11 a second: all of it. Slower than 10 a second, or one short: none.
+        assert_eq!(stamina(run, 90.0), 1.0);
+        assert_eq!(stamina(run, 110.0), 0.0);
+        assert_eq!(stamina("R-R-R-R-Y-Y-Y-Y-B-B-B-B-O-O-O", 90.0), 0.0);
+        // A short break joins two runs: a rest under half a second, or one chord or HOPO.
+        let eight = "R-R-R-R-Y-Y-Y-Y";
+        assert_eq!(stamina(&format!("{eight}-_-_-_-{eight}"), 90.0), 1.0);
+        assert!(stamina(&format!("{eight}-+-{eight}"), 90.0) == 1.0 && stamina(&format!("{eight}-h-{eight}"), 90.0) == 1.0);
+        // A longer rest or two notes in the break don't.
+        assert_eq!(stamina(&format!("{eight}-_-_-_-_-_-_-{eight}"), 90.0), 0.0);
+        assert_eq!(stamina(&format!("{eight}-+-+-{eight}"), 90.0), 0.0);
+        // Nor do bits too short to be a run (3 strums between chords).
+        assert_eq!(stamina("R-R-R-+-R-R-R-+-R-R-R-+-R-R-R-+-R-R-R-+-R-R-R", 90.0), 0.0);
+        // Longer runs count whole, among other notes: 20 of 25.
+        assert_eq!(stamina("G-R-Y-B-O-G-R-Y-B-O-G-R-Y-B-O-G-R-Y-B-O-+-+-+-+-+", 90.0), 0.8);
     }
 
     #[test]
