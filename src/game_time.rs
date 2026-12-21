@@ -97,7 +97,7 @@ fn fixed_drives() -> Vec<PathBuf> {
         const DRIVE_FIXED: u32 = 3;
         let roots = ('A'..='Z').map(|c| format!("{c}:\\"));
         // SAFETY: the string lives through the call, which only reads it.
-        roots.filter(|r| unsafe { GetDriveTypeW(&HSTRING::from(r.as_str())) } == DRIVE_FIXED).map(PathBuf::from).collect()
+        roots.filter(|r| unsafe { GetDriveTypeW(&HSTRING::from(r.as_str())) } == DRIVE_FIXED).map(PathBuf::from).collect() // nosemgrep: a Windows API call (Rust requires unsafe for these)
     }
     #[cfg(not(windows))]
     Vec::new()

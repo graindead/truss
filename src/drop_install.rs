@@ -189,7 +189,7 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("truss-drop-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("truss-drop-{name}-{}", std::process::id())); // nosemgrep: test scratch folder, never in the app
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

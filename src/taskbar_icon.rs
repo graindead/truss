@@ -21,8 +21,7 @@ pub fn apply(icon_id: Option<u16>) -> Result<usize, String> {
     };
     use windows::core::{HSTRING, Interface, PCWSTR};
 
-    // nosemgrep: the updater finds its own exe to replace it
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?; // nosemgrep: finds the shortcuts that point at Truss's own exe
     let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let exe_key = canon(&exe).to_string_lossy().to_lowercase();
     // Taskbar pins, plus shortcuts on the desktop and in the Start menu (one level of folders).
@@ -59,11 +58,10 @@ pub fn apply(icon_id: Option<u16>) -> Result<usize, String> {
     };
 
     let mut changed = 0;
-    // nosemgrep: a Windows API call (Rust requires unsafe for these)
     // SAFETY: plain COM calls. Every pointer passed (the HSTRINGs, the u16 buffers) lives on this
     // stack for the whole call, and the COM objects are dropped at the end of each loop pass,
     // before COM is shut down below.
-    unsafe {
+    unsafe { // nosemgrep: Windows COM calls (Rust requires unsafe for these)
         // This runs on a shared worker thread that may already have COM set up in another mode
         // (RPC_E_CHANGED_MODE). Shell links work either way, but only our own successful start
         // may be undone: CoUninitialize after a failed one would tear down someone else's.
