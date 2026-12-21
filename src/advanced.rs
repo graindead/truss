@@ -83,11 +83,33 @@ pub struct FwFilter {
     /// Drums: kick speed (0 any, 1 light, 2 medium, 3 heavy), and the double-kick tier.
     pub kicks: usize,
     pub tier_2x: (Option<u32>, Option<u32>),
+    /// 5-fret: note patterns the chart must be full of (enough to show the tag), or must not
+    /// be, in `Pattern::ALL` order.
+    pub patterns: [Option<bool>; crate::patterns::COUNT],
 }
 
 impl FwFilter {
     pub fn tier_only(instrument: &'static str, min: Option<u32>, max: Option<u32>) -> Self {
-        Self { instrument, min, max, vs_listed: 0, margin: 1, moves: 0, shape: 0, kicks: 0, tier_2x: (None, None) }
+        Self { instrument, min, max, vs_listed: 0, margin: 1, moves: 0, shape: 0, kicks: 0, tier_2x: (None, None), patterns: [None; crate::patterns::COUNT] }
+    }
+
+    /// Whether a chart's pattern shares for `instrument` (None: it has no such track) pass.
+    pub fn accepts_patterns(&self, shares: Option<&crate::patterns::Shares>) -> bool {
+        if !self.has_patterns() {
+            return true;
+        }
+        let Some(s) = shares else { return false };
+        self.patterns.iter().enumerate().all(|(k, want)| want.is_none_or(|w| crate::patterns::tagged(s, k) == w))
+    }
+
+    /// Only patterns are picked (a chart's Fretwork rating isn't needed).
+    pub fn patterns_only(&self) -> bool {
+        self.has_patterns() && *self == Self { patterns: self.patterns, ..Self::tier_only(self.instrument, None, None) }
+    }
+
+    /// Any pattern is picked.
+    pub fn has_patterns(&self) -> bool {
+        self.patterns.iter().any(Option::is_some)
     }
 
     /// Whether a chart's rating for `instrument` passes, given its listed difficulty.
@@ -162,6 +184,7 @@ pub struct AdvancedForm {
     fw_shape: usize,
     fw_kicks: usize,
     fw_2x: (String, String),
+    fw_patterns: [Option<bool>; crate::patterns::COUNT],
     pub error: Option<String>,
     /// Your level (a Fretwork tier, guitar), once Truss knows it from your scores and library;
     /// the "my level" pill sets the tier range to it.
@@ -185,6 +208,7 @@ pub enum Msg {
     FwMoves(Choice),
     FwShape(Choice),
     FwKicks(Choice),
+    CyclePattern(usize),
     /// Double-kick tier: (is it the max, text)
     Fw2x(bool, String),
     /// The "my level" pill: the tier range set to your level (again: cleared).
@@ -211,16 +235,11 @@ impl AdvancedForm {
             Msg::FwMoves(c) => self.fw_moves = c.1,
             Msg::FwShape(c) => self.fw_shape = c.1,
             Msg::FwKicks(c) => self.fw_kicks = c.1,
+            Msg::CyclePattern(i) => self.fw_patterns[i] = cycle(self.fw_patterns[i]),
             Msg::Fw2x(is_max, v) => {
                 if is_max { self.fw_2x.1 = v } else { self.fw_2x.0 = v }
             }
-            Msg::CycleFlag(i) => {
-                self.flags[i] = match self.flags[i] {
-                    None => Some(true),
-                    Some(true) => Some(false),
-                    Some(false) => None,
-                }
-            }
+            Msg::CycleFlag(i) => self.flags[i] = cycle(self.flags[i]),
             Msg::NoFc => self.no_fc = !self.no_fc,
             Msg::MyLevel => {
                 if let Some(l) = self.my_level {
@@ -256,7 +275,7 @@ impl AdvancedForm {
             + if self.fw_drums() {
                 (self.fw_kicks != 0) as usize + [&self.fw_2x.0, &self.fw_2x.1].iter().filter(|s| !s.trim().is_empty()).count()
             } else {
-                0
+                self.fw_patterns.iter().filter(|p| p.is_some()).count()
             }
             + (self.fw_vs != 0) as usize
             + (self.fw_moves != 0) as usize
@@ -294,6 +313,7 @@ impl AdvancedForm {
         } else {
             (0, (None, None))
         };
+        let patterns = if drums { [None; crate::patterns::COUNT] } else { self.fw_patterns };
         // "Harder" / "much harder" / "easier" / "much easier" than the listed difficulty.
         let (vs_listed, margin) = match self.fw_vs {
             1 => (1, 1),
@@ -312,6 +332,7 @@ impl AdvancedForm {
             shape: self.fw_shape,
             kicks,
             tier_2x,
+            patterns,
         };
         let any = f != FwFilter::tier_only(f.instrument, None, None);
         Ok(any.then_some(f))
@@ -552,6 +573,31 @@ impl AdvancedForm {
             iced::widget::tooltip::Position::Top,
         );
         let flags = flags.push(no_fc);
+        // Note patterns (5-fret): the same pills, for the charts that get a pattern's tag.
+        let pattern_pills = (!drums).then(|| {
+            let pills = crate::patterns::Pattern::ALL.iter().enumerate().fold(row![].spacing(6), |r, (i, p)| {
+                let state = self.fw_patterns[i];
+                let label = if state == Some(true) { format!("✓ {}", p.name()) } else { p.name().to_string() };
+                r.push(iced::widget::tooltip(
+                    crate::style::pill_state(None, label.to_lowercase(), state, Some(Msg::CyclePattern(i))),
+                    container(text(p.example()).size(12)).padding([4, 8]).style(crate::style::panel_solid),
+                    iced::widget::tooltip::Position::Top,
+                ))
+            });
+            row![
+                iced::widget::tooltip(
+                    row![heading("Patterns"), hint("ⓘ")].spacing(4).align_y(Alignment::Center),
+                    container(text("Charts full of a note pattern: the ones that get its tag. Click to cycle: any → must have → must not have. Fretwork instrument.").size(12))
+                        .padding([6, 10])
+                        .max_width(300)
+                        .style(crate::style::panel_solid),
+                    iced::widget::tooltip::Position::Top,
+                ),
+                pills.width(Length::Fill).wrap().vertical_spacing(6),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+        });
         let features = row![
             iced::widget::tooltip(
                 row![heading("Features"), hint("ⓘ")].spacing(4).align_y(Alignment::Center),
@@ -584,6 +630,7 @@ impl AdvancedForm {
                     container(card(fretwork.into())).width(Length::FillPortion(4)),
                 ]
                 .spacing(10),
+                pattern_pills,
                 row![features, buttons].spacing(16).align_y(Alignment::Center),
             ]
             .spacing(10),
@@ -595,6 +642,15 @@ impl AdvancedForm {
             ..Default::default()
         })
         .into()
+    }
+}
+
+/// A pill's next state: any → must have → must not have.
+pub fn cycle(state: Option<bool>) -> Option<bool> {
+    match state {
+        None => Some(true),
+        Some(true) => Some(false),
+        Some(false) => None,
     }
 }
 
@@ -659,5 +715,34 @@ mod tests {
         assert!(fw.accepts(&Rating { kicks: Some(2.5), tier_2x: Some(7), ..Default::default() }, None));
         assert!(!fw.accepts(&Rating { kicks: Some(1.8), tier_2x: Some(7), ..Default::default() }, None));
         assert!(!fw.accepts(&Rating { kicks: Some(2.5), tier_2x: None, ..Default::default() }, None));
+    }
+
+    #[test]
+    fn note_pattern_filter() {
+        let mut f = AdvancedForm::default();
+        // Castles must be there, trills mustn't (Pattern::ALL order).
+        f.update(Msg::CyclePattern(9));
+        f.update(Msg::CyclePattern(0));
+        f.update(Msg::CyclePattern(0));
+        let fw = f.fretwork_filter().unwrap().unwrap();
+        assert_eq!(f.active_count(), 2);
+        let mut s = [0.0; crate::patterns::COUNT + 1];
+        s[crate::patterns::COUNT] = 100.0;
+        assert!(!fw.accepts_patterns(Some(&s)) && !fw.accepts_patterns(None));
+        s[9] = 0.3;
+        assert!(fw.accepts_patterns(Some(&s)));
+        s[0] = 0.5;
+        assert!(!fw.accepts_patterns(Some(&s)));
+        // Both picked: both needed.
+        f.update(Msg::CyclePattern(0));
+        f.update(Msg::CyclePattern(10));
+        let fw = f.fretwork_filter().unwrap().unwrap();
+        s[10] = 0.01;
+        assert!(!fw.accepts_patterns(Some(&s)));
+        s[10] = 0.1;
+        assert!(fw.accepts_patterns(Some(&s)));
+        // Not on drums.
+        f.update(Msg::FwInstrument(FwInstrument(2)));
+        assert_eq!(f.fretwork_filter(), Ok(None));
     }
 }

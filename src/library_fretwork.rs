@@ -26,6 +26,10 @@ pub struct TrackRating {
     pub spread: f64,
     /// Up to the last note.
     pub length_ms: u32,
+    /// 5-fret tracks: their note patterns (`patterns::Shares`). Missing from charts kept before
+    /// patterns were, which are read again for them.
+    #[serde(default)]
+    pub patterns: Option<Vec<f32>>,
 }
 
 /// Chart file hash -> its rated Expert tracks, or none if it can't be read.
@@ -38,15 +42,32 @@ fn tiers(r: &Rated) -> Tiers {
         .collect()
 }
 
-/// Charts rated between saves.
-const BATCH: usize = 1000;
+/// Lead guitar's note patterns by chart file hash, for the Library's pattern filters.
+pub type Patterns = HashMap<String, crate::patterns::Shares>;
+
+fn patterns(r: &Rated) -> Patterns {
+    r.iter()
+        .filter_map(|(h, t)| {
+            let p = t.as_ref()?.iter().find(|x| x.instrument == "guitar")?.patterns.as_ref()?;
+            Some((h.clone(), p.as_slice().try_into().ok()?))
+        })
+        .collect()
+}
+
+/// Whether a chart's kept reading is complete: unreadable, or every 5-fret track has its patterns.
+fn complete(t: &Option<Vec<TrackRating>>) -> bool {
+    t.as_ref().is_none_or(|v| v.iter().all(|x| x.instrument == "drums" || x.patterns.as_ref().is_some_and(|p| p.len() == crate::patterns::COUNT + 1)))
+}
+
+/// Charts rated between saves (and progress updates).
+const BATCH: usize = 250;
 const THREADS: usize = 4;
 
 #[derive(Debug, Clone)]
 pub enum Event {
     /// (rated so far, to rate).
     Progress(usize, usize),
-    Done(Arc<Tiers>),
+    Done(Arc<Tiers>, Arc<Patterns>),
 }
 
 /// Every rated track (it was the guitar tier alone in library-fretwork.msgpack, so charts are all
@@ -89,7 +110,7 @@ fn rated(c: &LocalChart) -> Option<Vec<TrackRating>> {
     let all = crate::trackhash::expert_ratings(&files, ini.as_deref())?;
     Some(
         all.into_iter()
-            .map(|(instrument, hash, r, last)| TrackRating {
+            .map(|(instrument, hash, r, last, patterns)| TrackRating {
                 instrument,
                 hash: hash.trim_end_matches('=').to_string(),
                 d: r.d,
@@ -97,6 +118,7 @@ fn rated(c: &LocalChart) -> Option<Vec<TrackRating>> {
                 movement: r.movement,
                 spread: r.spread,
                 length_ms: last.max(0.0) as u32,
+                patterns: patterns.map(|p| p.to_vec()),
             })
             .collect(),
     )
@@ -157,7 +179,7 @@ pub fn rate(charts: Vec<Arc<LocalChart>>) -> impl futures::Stream<Item = Event> 
         let todo: Vec<(String, Arc<LocalChart>)> = charts
             .into_iter()
             .filter_map(|c| Some((c.chart_hash.clone()?, c)))
-            .filter(|(h, _)| !tiers.contains_key(h) && seen.insert(h.clone()))
+            .filter(|(h, _)| !tiers.get(h).is_some_and(complete) && seen.insert(h.clone()))
             .collect();
         let total = todo.len();
         let (one_by_one, rest): (Vec<_>, Vec<_>) = todo.into_iter().partition(|(h, _)| careful.contains(h));
@@ -181,7 +203,7 @@ pub fn rate(charts: Vec<Arc<LocalChart>>) -> impl futures::Stream<Item = Event> 
                 }
             }
         }
-        let _ = tx.send(Event::Done(Arc::new(self::tiers(&tiers)))).await;
+        let _ = tx.send(Event::Done(Arc::new(self::tiers(&tiers)), Arc::new(self::patterns(&tiers)))).await;
     })
 }
 

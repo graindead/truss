@@ -348,7 +348,7 @@ struct LibDetails {
     art: Option<image::Handle>,
     /// How much of its Expert guitar notes each named pattern takes up (`patterns::Pattern::ALL`
     /// order), once read; none if it has no such track.
-    patterns: Option<[f32; 12]>,
+    patterns: Option<patterns::Shares>,
 }
 
 /// A rescan asked of Clone Hero through FST (see `fst`).
@@ -510,6 +510,7 @@ struct App {
     /// Fretwork tiers of the library's charts, the catalog they're for (its `catalog_rev`), and
     /// how far rating them is.
     library_tiers: Option<Arc<library_fretwork::Tiers>>,
+    library_patterns: Option<Arc<library_fretwork::Patterns>>,
     tiers_for: u64,
     /// The chart being read for "More like this" (its md5).
     like_reading: Option<String>,
@@ -667,7 +668,7 @@ enum Message {
     OpenUrl(String),
     LibraryScan(library::ScanEvent),
     /// A library chart's details were read (its folder, the chart, its album art).
-    LibraryDetails(PathBuf, Arc<Chart>, Option<image::Handle>, Option<[f32; 12]>),
+    LibraryDetails(PathBuf, Arc<Chart>, Option<image::Handle>, Option<patterns::Shares>),
     /// Preview the library chart whose details are open.
     OpenLocalPreview,
     /// The open Library chart's Delete button (once to arm, again to send it to the Recycle Bin).
@@ -1092,6 +1093,7 @@ impl App {
             scores_asked: None,
             log_accounts: Vec::new(),
             library_tiers: None,
+            library_patterns: None,
             tiers_for: 0,
             like_reading: None,
             tiers_progress: None,
@@ -1339,6 +1341,7 @@ impl App {
             scores_error: self.scores_error.as_deref(),
             near_fc_misses: self.settings.near_fc_misses,
             tiers: self.library_tiers.as_deref(),
+            patterns: self.library_patterns.as_deref(),
             rating: self.tiers_progress,
             roots: self.settings.scan_folders(),
             fst: self.fst_detected,
@@ -3109,7 +3112,12 @@ impl App {
             Message::TitleBar(m) => {
                 // Truss waits for background work to finish after its window closes, so the
                 // preview is stopped first.
-                let stop = if matches!(m, title_bar::Msg::Close) { self.close_preview() } else { Task::none() };
+                let stop = if matches!(m, title_bar::Msg::Close) {
+                    self.fw_flush();
+                    self.close_preview()
+                } else {
+                    Task::none()
+                };
                 Task::batch([stop, self.title_bar.update(m)])
             }
             Message::ModifiersChanged(m) => {
@@ -3163,6 +3171,9 @@ impl App {
             Message::FwRated(md5, result) => self.fw_rated(md5, result),
             Message::FcChecked(key, result) => self.fc_checked(key, result),
             Message::HashesFound(md5, result) => {
+                if let Ok(cp) = &result {
+                    self.fw_keep(&md5, cp);
+                }
                 self.hashes.insert(md5, leaderboard::Hashes::Done(result));
                 self.load_board()
             }
@@ -3295,9 +3306,10 @@ impl App {
                 self.tiers_progress = Some((done, total));
                 Task::none()
             }
-            Message::LibraryRating(library_fretwork::Event::Done(t)) => {
+            Message::LibraryRating(library_fretwork::Event::Done(t, p)) => {
                 self.tiers_progress = None;
                 self.library_tiers = Some(t);
+                self.library_patterns = Some(p);
                 self.refresh_pages();
                 // Charts that arrived meanwhile.
                 self.rate_library()
@@ -4406,6 +4418,15 @@ impl App {
         diffs.into()
     }
 
+    /// A Browse chart's pattern shares, once its notes are read: for the instrument picked in
+    /// Browse when it's a 5-fret one, else guitar, else its first 5-fret part.
+    fn browse_patterns(&self, c: &Chart) -> Option<&patterns::Shares> {
+        let Some(leaderboard::Hashes::Done(Ok(cp))) = self.hashes.get(&c.md5) else { return None };
+        let tracks = &cp.patterns;
+        let has = |k: &str| tracks.iter().find(|(i, _)| i == k).map(|(_, s)| s);
+        self.instrument.key.and_then(has).or_else(|| has("guitar")).or_else(|| tracks.first().map(|(_, s)| s))
+    }
+
     fn view_sidebar(&self) -> Element<'_, Message> {
         let Some((i, c)) = self.selected.and_then(|i| self.results.get(i).map(|c| (i, c))) else {
             return center(text("Select a chart to see details").size(14)).into();
@@ -4535,6 +4556,7 @@ impl App {
                 dl_button,
                 diffs,
                 tag_row,
+                pattern_tags(self.browse_patterns(c)),
                 self.chart_extras(i, c),
                 rule::horizontal(1).style(crate::style::rule),
                 self.leaderboard_section(c),
@@ -5524,11 +5546,12 @@ fn chart_meta<'a>(c: &Chart) -> Element<'a, Message> {
     col.into()
 }
 
-/// The named patterns a library chart has a lot of, as tags ("Castles 16%"), most first; the
+/// The named patterns a chart has a lot of, as tags ("Castles 16%"), most first; the
 /// tooltip shows what the pattern looks like.
-fn pattern_tags<'a>(shares: Option<&[f32; 12]>) -> Option<Element<'a, Message>> {
+fn pattern_tags<'a>(shares: Option<&patterns::Shares>) -> Option<Element<'a, Message>> {
+    let s = shares?;
     let mut found: Vec<(patterns::Pattern, f32)> =
-        patterns::Pattern::ALL.into_iter().zip(shares?.iter().copied()).filter(|&(p, share)| patterns::shown(p, share)).collect();
+        patterns::Pattern::ALL.into_iter().enumerate().filter(|&(k, _)| patterns::tagged(s, k)).map(|(k, p)| (p, s[k])).collect();
     if found.is_empty() {
         return None;
     }

@@ -3,7 +3,7 @@
 
 use crate::library::{ChartType, LocalChart};
 use crate::vlist::VList;
-use iced::widget::{button, column, container, pick_list, row, rule, scrollable, space, text, text_input};
+use iced::widget::{button, column, container, pick_list, progress_bar, row, rule, scrollable, space, text, text_input};
 use iced::{Alignment, Background, Element, Length, Theme};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -152,6 +152,8 @@ pub(crate) fn added_date(secs: u64) -> String {
 pub enum Msg {
     Query(String),
     Filter(Filter),
+    /// A pattern pill: any → must have → must not have.
+    CyclePattern(usize),
     Kind(KindOpt),
     Sort(SortBy),
     /// Picked from the Sort menu (a header click toggles instead).
@@ -224,6 +226,8 @@ pub struct Ctx<'a> {
     pub near_fc_misses: u32,
     /// Fretwork tiers by chart file, and how far working them out is.
     pub tiers: Option<&'a crate::library_fretwork::Tiers>,
+    /// Lead guitar's note patterns by chart file (worked out alongside the tiers).
+    pub patterns: Option<&'a crate::library_fretwork::Patterns>,
     pub rating: Option<(usize, usize)>,
     /// The library folders (charts directly in one are loose; deeper ones are in packs).
     pub roots: Vec<PathBuf>,
@@ -249,6 +253,9 @@ pub struct Page {
     /// tracks are only read again when the search changes.
     hash_hits: Option<(String, std::collections::HashSet<String>)>,
     filter: Option<Filter>,
+    /// Note patterns a chart's lead guitar must (or mustn't) get the tag of, in `Pattern::ALL`
+    /// order; on top of `filter`.
+    patterns: [Option<bool>; crate::patterns::COUNT],
     kind: Option<ChartType>,
     sort: Option<SortBy>,
     selected: BTreeSet<PathBuf>,
@@ -384,6 +391,13 @@ impl Page {
 
     fn passes(&self, i: usize, cx: &Ctx) -> bool {
         let c = &cx.catalog[i];
+        if self.patterns.iter().any(Option::is_some) {
+            let s = cx.patterns.zip(c.chart_hash.as_deref()).and_then(|(p, h)| p.get(h));
+            let Some(s) = s else { return false };
+            if !self.patterns.iter().enumerate().all(|(k, want)| want.is_none_or(|w| crate::patterns::tagged(s, k) == w)) {
+                return false;
+            }
+        }
         let best = self.best.get(i).and_then(Option::as_ref);
         match self.filter.unwrap_or(Filter::All) {
             Filter::All => true,
@@ -498,6 +512,10 @@ impl Page {
             }
             Msg::Filter(f) => {
                 self.filter = if self.filter == Some(f) || f == Filter::All { None } else { Some(f) };
+                self.apply(cx);
+            }
+            Msg::CyclePattern(k) => {
+                self.patterns[k] = crate::advanced::cycle(self.patterns[k]);
                 self.apply(cx);
             }
             Msg::Kind(k) => {
@@ -672,6 +690,33 @@ impl Page {
         .spacing(28)
         .wrap()
         .vertical_spacing(12);
+        // Note patterns (lead guitar), like Browse's: each pill cycles any → must → must not.
+        let pattern_pills = crate::patterns::Pattern::ALL.iter().enumerate().fold(row![].spacing(6), |r, (k, p)| {
+            let state = self.patterns[k];
+            let label = if state == Some(true) { format!("✓ {}", p.name()) } else { p.name().to_string() };
+            r.push(iced::widget::tooltip(
+                crate::style::pill_state(None, label.to_lowercase(), state, Some(Msg::CyclePattern(k))),
+                container(text(p.example()).size(12)).padding([4, 8]).style(crate::style::panel_solid),
+                iced::widget::tooltip::Position::Top,
+            ))
+        });
+        let mut patterns_group = column![pattern_pills.wrap().vertical_spacing(6)].spacing(8);
+        // While charts are being read for their patterns (the pills only find charts read so far).
+        if let Some((done, total)) = cx.rating.filter(|(_, total)| *total > 0) {
+            let f = done as f32 / total as f32;
+            patterns_group = patterns_group.push(
+                row![
+                    progress_bar(0.0..=1.0, f).length(260).girth(8),
+                    text(format!("Reading note patterns {:.0}%", f * 100.0)).size(12),
+                    text(format!("{} of {}", crate::thousands(done), crate::thousands(total)))
+                        .size(12)
+                        .style(|t: &Theme| text::Style { color: Some(crate::style::muted(t)) }),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+        let tiles = column![tiles, group("PATTERNS", vec![patterns_group.into()])].spacing(12);
 
         let status = if cx.scanning {
             "Scanning your library…".to_string()
@@ -683,6 +728,8 @@ impl Page {
             format!("{} spare loose copies (packs are left alone)", self.spares.len())
         } else if self.filter == Some(Filter::AlmostFc) {
             format!("{} charts", self.shown.len())
+        } else if let (true, Some((done, total))) = (self.patterns.iter().any(Option::is_some), cx.rating) {
+            if total == 0 { "Reading note patterns…".to_string() } else { format!("Reading note patterns: {done} of {total} (once)") }
         } else if let (Some(Filter::YourLevel), Some((done, total))) = (self.filter, cx.rating) {
             if total == 0 { "Reading Fretwork tiers…".to_string() } else { format!("Rating your charts: {done} of {total} (once)") }
         } else if let (Some(Filter::YourLevel), Some(l)) = (self.filter, self.level) {
@@ -1052,6 +1099,7 @@ mod tests {
             scores_error: None,
             near_fc_misses: 5,
             tiers: None,
+            patterns: None,
             rating: None,
             roots: Vec::new(),
             fst: false,
