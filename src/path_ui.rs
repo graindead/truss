@@ -173,7 +173,7 @@ fn version_of(s: &Settings) -> Version {
 fn image_folder(s: &Settings) -> Option<PathBuf> {
     s.path_image_folder
         .clone()
-        .or_else(|| directories::UserDirs::new().and_then(|u| u.picture_dir().map(|d| d.join("Truss"))))
+        .or_else(|| directories::UserDirs::new().map(|u| u.picture_dir().map_or_else(|| u.home_dir().join("Pictures"), PathBuf::from).join("Truss")))
         .or_else(|| crate::settings::cache_dir().map(|d| d.join("path-images")))
 }
 

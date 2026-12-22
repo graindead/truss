@@ -6,6 +6,7 @@
 //! `%APPDATA%\CH Scene Switcher\settings.ini`, with the API keys and Twitch tokens encrypted by
 //! Windows (DPAPI) so only this Windows user can read them.
 
+use crate::platform::secret;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use futures::{SinkExt, StreamExt};
@@ -89,7 +90,8 @@ impl Config {
 fn dir() -> PathBuf {
     let base = std::env::var_os("TRUSS_TEST_CHSS_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("CH Scene Switcher"));
+        .or_else(|| Some(directories::BaseDirs::new()?.config_dir().join("CH Scene Switcher")))
+        .unwrap_or_default();
     base
 }
 
@@ -142,8 +144,8 @@ pub fn load() -> Config {
     for (key, field) in c.fields() {
         let Some((_, v)) = saved.iter().find(|(k, _)| k == key) else { continue };
         if SECRETS.contains(&key) {
-            match v.strip_prefix("dpapi:") {
-                Some(enc) => *field = dpapi::decrypt(enc).unwrap_or_default(),
+            match v.strip_prefix(secret::PREFIX) {
+                Some(enc) => *field = secret::decrypt(enc).unwrap_or_default(),
                 None => {
                     plain_secret |= !v.is_empty();
                     *field = v.clone();
@@ -154,16 +156,24 @@ pub fn load() -> Config {
         }
     }
     if c.song_file.is_empty() || !std::path::Path::new(&c.song_file).is_file() {
-        let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
-        let tries = [
-            home.join(r"Documents\Clone Hero\PlayerData\currentsong.txt"),
-            home.join(r"Documents\Clone Hero\currentsong.txt"),
-            home.join(r"OneDrive\Documents\Clone Hero\PlayerData\currentsong.txt"),
-        ];
+        #[cfg(windows)]
+        let tries = {
+            let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
+            [
+                home.join(r"Documents\Clone Hero\PlayerData\currentsong.txt"),
+                home.join(r"Documents\Clone Hero\currentsong.txt"),
+                home.join(r"OneDrive\Documents\Clone Hero\PlayerData\currentsong.txt"),
+            ]
+        };
+        #[cfg(not(windows))]
+        let tries: Vec<PathBuf> = {
+            let usual = directories::UserDirs::new().map(|u| u.home_dir().join(".clonehero"));
+            crate::platform::game_homes().into_iter().chain(usual).map(|h| h.join("currentsong.txt")).collect()
+        };
         if let Some(p) = tries.iter().find(|p| p.is_file()) {
             c.song_file = p.to_string_lossy().into_owned();
         } else if c.song_file.is_empty() {
-            c.song_file = tries[0].to_string_lossy().into_owned();
+            c.song_file = tries.first().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         }
     }
     if plain_secret {
@@ -182,7 +192,7 @@ pub fn save(c: &Config) -> Result<(), String> {
         .map(|(k, v)| {
             let v = if SECRETS.contains(&k) && !v.is_empty() {
                 // Never write a secret in plain text: if encryption fails, write nothing.
-                dpapi::encrypt(v).map(|e| format!("dpapi:{e}")).unwrap_or_default()
+                secret::encrypt(v).map(|e| format!("{}{e}", secret::PREFIX)).unwrap_or_default()
             } else {
                 v.clone()
             };
@@ -223,25 +233,8 @@ pub fn save(c: &Config) -> Result<(), String> {
     lines.extend(vals.drain(..).map(|(k, v)| format!("{k}=\"{v}\"")));
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     let tmp = ini_path().with_extension("ini.tmp");
-    std::fs::write(&tmp, lines.join("\r\n") + "\r\n").map_err(|e| e.to_string())?;
+    crate::platform::write_private(&tmp, &(lines.join("\r\n") + "\r\n")).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, ini_path()).map_err(|e| e.to_string())
-}
-
-/// Windows DPAPI: encrypts for this Windows user only (as before: user scope, no extra
-/// entropy, so values saved by earlier versions still decrypt).
-mod dpapi {
-    use super::B64;
-    use base64::Engine;
-    use windows_dpapi::{Scope, decrypt_data, encrypt_data};
-
-    pub fn encrypt(s: &str) -> Option<String> {
-        encrypt_data(s.as_bytes(), Scope::User, None).ok().map(|e| B64.encode(e))
-    }
-
-    pub fn decrypt(b64: &str) -> Option<String> {
-        let bin = B64.decode(b64.trim()).ok()?;
-        decrypt_data(&bin, Scope::User, None).ok().map(|d| String::from_utf8_lossy(&d).into_owned())
-    }
 }
 
 // ---------- OBS worker ----------
@@ -806,9 +799,9 @@ mod tests {
     }
 
     #[test]
-    fn dpapi_round_trip() {
-        let e = dpapi::encrypt("secret key").unwrap();
-        assert_eq!(dpapi::decrypt(&e).as_deref(), Some("secret key"));
+    fn secret_round_trip() {
+        let e = secret::encrypt("secret key").unwrap();
+        assert_eq!(secret::decrypt(&e).as_deref(), Some("secret key"));
     }
 
     /// The worker against a fake OBS (with a password): logs in, lists scenes, switches to the
@@ -987,7 +980,7 @@ Charter").unwrap();
         assert_eq!(c.host, "1.2.3.4");
         assert_eq!(c.ouvert_key, "plain");
         let saved = std::fs::read_to_string(ini_path()).unwrap();
-        assert!(saved.contains("ouvert_key=\"dpapi:"), "plain secret re-saved encrypted");
+        assert!(saved.contains(&format!("ouvert_key=\"{}", secret::PREFIX)), "plain secret re-saved encrypted");
         assert!(saved.contains("window=\"1,2,3,4,0\""));
         c.song_scene = "Song \"A\"".into();
         c.mode = 1;

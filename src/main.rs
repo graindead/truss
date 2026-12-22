@@ -3,6 +3,7 @@
 mod advanced;
 mod api;
 mod title_bar;
+mod platform;
 mod drop_down;
 mod drop_install;
 mod art_cache;
@@ -125,6 +126,7 @@ fn main() -> iced::Result {
             log::set_max_level(level);
         }
     }
+    updater::remember_exe();
     settings::migrate_old_data();
     // Pick the renderer before iced starts.
     let settings = Settings::load();
@@ -148,7 +150,9 @@ fn main() -> iced::Result {
             std::env::set_var("WGPU_DX12_PRESENTATION_SYSTEM", "Visual");
         }
     }
-    let transparent = active_backdrop(&settings) != backdrop::Backdrop::Off;
+    // Rounded corners show what's behind them.
+    let transparent = platform::rounds_corners() || active_backdrop(&settings) != backdrop::Backdrop::Off;
+    title_bar::round_corners(true);
     // Keep the album art cache under its size limit, without holding up start-up.
     std::thread::spawn(art_cache::trim);
 
@@ -168,6 +172,9 @@ fn main() -> iced::Result {
             transparent,
             // Truss draws its own title bar (title_bar.rs).
             decorations: false,
+            // The name Linux desktops know the window by (a truss.desktop would match it).
+            #[cfg(target_os = "linux")]
+            platform_specific: iced::window::settings::PlatformSpecific { application_id: "truss".into(), ..Default::default() },
             // Truss closes it itself, once a playing preview is stopped (Message::TitleBar).
             exit_on_close_request: false,
             ..Default::default()
@@ -882,6 +889,7 @@ fn found_songs_folder() -> Option<PathBuf> {
         tries.push(d.join("Clone Hero").join("PlayerData").join("Songs"));
         tries.push(d.join("Clone Hero").join("Songs"));
     }
+    tries.extend(platform::game_homes().into_iter().map(|h| h.join("Songs")));
     tries.into_iter().find(|p| p.is_dir())
 }
 
@@ -998,6 +1006,10 @@ fn all_themes(custom: &[theme_maker::CustomTheme]) -> Vec<ThemeChoice> {
 
 /// The transparency to use this session.
 fn active_backdrop(s: &Settings) -> backdrop::Backdrop {
+    // Only Windows blurs what's behind the window.
+    if !cfg!(windows) {
+        return backdrop::Backdrop::Off;
+    }
     match theme_transparency(s) {
         Some(t) if t > 0.0 => backdrop::Backdrop::Frosted,
         Some(_) => backdrop::Backdrop::Off,
@@ -1647,7 +1659,7 @@ impl App {
         .spacing(8)
         .wrap()
         .vertical_spacing(8);
-        let delete_note = (self.lib_confirm_delete.as_ref() == Some(&d.path)).then(|| text("Click again to move it to the Recycle Bin.").size(11));
+        let delete_note = (self.lib_confirm_delete.as_ref() == Some(&d.path)).then(|| text(format!("Click again to move it to the {}.", platform::BIN)).size(11));
         let middle = scrollable(
             column![
                 column![
@@ -3384,7 +3396,7 @@ impl App {
                     }
                     library_ui::Out::RemoveVideos => {
                         self.library_busy = true;
-                        self.library_notice = Some("Moving video backgrounds to the Recycle Bin…".into());
+                        self.library_notice = Some(format!("Moving video backgrounds to the {}…", platform::BIN));
                         let files = library_tools::video_files(&self.catalog);
                         let n = files.len();
                         Task::perform(library::recycle(files), move |r| Message::VideosRemoved(r.map(|_| n)))
@@ -3526,7 +3538,7 @@ impl App {
                     .filter(|(d, k)| **k && d.pack.exists() && library::is_deletable_chart(&d.loose, &roots))
                     .map(|(d, _)| d.loose.clone())
                     .collect();
-                self.library_notice = Some(format!("Moved {} loose copies to the Recycle Bin; the pack copies stay.", paths.len()));
+                self.library_notice = Some(format!("Moved {} loose copies to the {}; the pack copies stay.", paths.len(), platform::BIN));
                 Task::perform(library::recycle(paths), Message::LibraryDeleted)
             }
             Message::VideosRemoved(r) => {
@@ -3534,7 +3546,7 @@ impl App {
                 match r {
                     Ok(n) => {
                         let sng = library_tools::video_counts(&self.catalog).1;
-                        let mut s = format!("Moved {n} video files to the Recycle Bin.");
+                        let mut s = format!("Moved {n} video files to the {}.", platform::BIN);
                         if sng > 0 {
                             s.push_str(&format!(" {sng} .sng charts keep theirs (the video is inside the file)."));
                         }
@@ -3912,15 +3924,15 @@ impl App {
         let rows = o.dups.iter().enumerate().fold(column![].spacing(4), |col, (i, d)| {
             let short = |p: &std::path::Path| {
                 let parts: Vec<String> = p.components().rev().take(3).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-                parts.into_iter().rev().collect::<Vec<_>>().join("\\")
+                parts.into_iter().rev().collect::<Vec<_>>().join(std::path::MAIN_SEPARATOR_STR)
             };
             col.push(
                 row![
                     button(text(if o.keep[i] { "☑" } else { "☐" }).size(14)).padding(0).style(button::text).on_press(Message::MergeToggle(i)),
                     column![
                         text(format!("{} - {} ({})", d.artist, d.name, d.charter)).size(13),
-                        text(format!("Remove: …\\{}", short(&d.loose))).size(11).style(muted),
-                        text(format!("Keep: …\\{}", short(&d.pack))).size(11).style(muted),
+                        text(format!("Remove: …{}{}", std::path::MAIN_SEPARATOR, short(&d.loose))).size(11).style(muted),
+                        text(format!("Keep: …{}{}", std::path::MAIN_SEPARATOR, short(&d.pack))).size(11).style(muted),
                     ]
                     .spacing(1),
                 ]
@@ -3936,7 +3948,7 @@ impl App {
         .on_press_maybe((n > 0).then_some(Message::MergeConfirm));
         let panel = column![
             text(title).size(15),
-            text("Their notes match the pack's copies exactly, track for track. Only charts sitting straight in your songs folder are listed; nothing inside a pack or other folder is ever removed. Removed copies go to the Recycle Bin.")
+            text(format!("Their notes match the pack's copies exactly, track for track. Only charts sitting straight in your songs folder are listed; nothing inside a pack or other folder is ever removed. Removed copies go to the {}.", platform::BIN))
                 .size(12)
                 .style(muted),
             container(scrollable(rows).height(Length::Shrink)).max_height(220),
@@ -4654,7 +4666,8 @@ impl App {
 
     /// What's in Clone Hero's folder, and which build the game is (for FST's settings).
     fn read_fst_folder(&mut self) {
-        let ch = ch_sprites::find_install();
+        // FST is a Windows mod.
+        let ch = ch_sprites::find_install().filter(|_| cfg!(windows));
         self.fst_installed = ch.as_deref().map(fst::installed);
         self.fst_game = ch.as_deref().and_then(fst::game_version);
     }
@@ -4988,12 +5001,13 @@ impl App {
                     toggler(self.settings.download_notices)
                         .label("Show a notice when downloads finish or fail (a batch shares one notice)")
                         .on_toggle(Message::ToggleDownloadNotices),
-                    toggler(self.settings.fst_connect)
+                    // FST is a Windows mod.
+                    cfg!(windows).then(|| toggler(self.settings.fst_connect)
                         .label("Connect to Clone Hero through the FST mod (a \"Rescan in Clone Hero\" button on the Library page while it's running)")
-                        .on_toggle(Message::ToggleFstConnect),
-                    toggler(self.settings.rescan_ch_after_downloads && self.settings.fst_connect)
+                        .on_toggle(Message::ToggleFstConnect)),
+                    cfg!(windows).then(|| toggler(self.settings.rescan_ch_after_downloads && self.settings.fst_connect)
                         .label("Rescan Clone Hero after downloads (needs Clone Hero running with the FST mod)")
-                        .on_toggle_maybe(self.settings.fst_connect.then_some(Message::ToggleRescanAfterDownloads)),
+                        .on_toggle_maybe(self.settings.fst_connect.then_some(Message::ToggleRescanAfterDownloads))),
                 ]
                 .spacing(10)
                 .into(),
@@ -5020,7 +5034,8 @@ impl App {
                     toggler(self.settings.text_colors)
                         .label("Show coloured song names, artists and charters (as charters styled them for Clone Hero)")
                         .on_toggle(Message::ToggleTextColors),
-                    row![
+                    // Only Windows blurs what's behind the window.
+                    cfg!(windows).then(|| row![
                         text("Transparency (beta)").size(13),
                         pick_list(
                             backdrop::Backdrop::ALL,
@@ -5035,8 +5050,8 @@ impl App {
                         .size(12),
                     ]
                     .spacing(10)
-                    .align_y(Alignment::Center),
-                    {
+                    .align_y(Alignment::Center)),
+                    cfg!(windows).then(|| {
                         let frosted = backdrop::Backdrop::from_key(&self.settings.window_backdrop) == backdrop::Backdrop::Frosted;
                         let pct = (self.settings.glass_transparency * 100.0).round() as u32;
                         let mut amount = row![
@@ -5058,7 +5073,7 @@ impl App {
                                 .style(|t: &Theme| text::Style { color: Some(style::muted(t)) })
                         });
                         column![amount].push(note).spacing(8)
-                    },
+                    }),
                 ]
                 .spacing(12)
                 .into(),

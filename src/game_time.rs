@@ -40,7 +40,11 @@ fn sessions(logs: &Path) -> BTreeMap<String, i64> {
 /// start: "…at path D:/Games/Clone Hero/Clone Hero_Data/…".
 fn run_from(log: &str) -> Option<PathBuf> {
     log.lines().take(40).find_map(|l| {
-        let before = &l[..l.find("Clone Hero_Data")?];
+        let before = &l[..crate::platform::DATA_FOLDERS.iter().find_map(|n| l.find(n))?];
+        // Linux: "…at path /home/me/clonehero/clonehero_Data/…".
+        if cfg!(not(windows)) {
+            return Some(PathBuf::from(&before[before.find('/')?..]));
+        }
         let drive = before.find(":/").or_else(|| before.find(":\\"))?;
         Some(PathBuf::from(before.get(drive.checked_sub(1)?..)?))
     })
@@ -117,6 +121,7 @@ fn folders() -> Vec<PathBuf> {
         .flatten()
         .chain(run_folders())
         .chain(installs().iter().cloned())
+        .chain(crate::platform::game_homes())
         .flat_map(|d| [d.join("PlayerData").join("Logs"), d.join("Logs")])
         .chain(colors.map(|d| d.join("Logs")))
         .filter(|d| d.is_dir())
@@ -180,6 +185,15 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn finds_where_the_game_was_run_from() {
+        let log = |l: &str| run_from(&format!("Initialize engine version\n{l}\nother"));
+        assert_eq!(log("Discovering subsystems at path /home/me/clonehero/clonehero_Data/UnitySubsystems"), Some("/home/me/clonehero/".into()));
+        assert_eq!(log("nothing about clonehero_Data's folder"), None);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn finds_where_the_game_was_run_from() {
         let log = |l: &str| run_from(&format!("Initialize engine version\n{l}\nother"));

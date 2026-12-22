@@ -232,6 +232,8 @@ pub fn find_install() -> Option<PathBuf> {
             tries.push(PathBuf::from(p).join("Clone Hero"));
         }
     }
+    #[cfg(not(windows))]
+    tries.extend(crate::platform::game_installs());
     tries.into_iter().find(|p| crate::unity_assets::data_folder(p).is_some())
 }
 
@@ -507,7 +509,8 @@ pub fn player_color_profile() -> Option<String> {
 
 /// Clone Hero's profiles.ini, where it keeps each player's name and settings.
 pub fn profiles_file() -> Option<std::path::PathBuf> {
-    profiles_places(&find_install()?).into_iter().find(|p| p.is_file())
+    let homes = crate::platform::game_homes().into_iter().map(|h| h.join("profiles.ini"));
+    find_install().map(|i| profiles_places(&i)).unwrap_or_default().into_iter().chain(homes).find(|p| p.is_file())
 }
 
 /// Where profiles.ini may be: under PlayerData, or next to the colour profiles' folder.
@@ -539,10 +542,18 @@ pub fn player_highway() -> String {
     player_setting("highway_name").unwrap_or_else(|| "Default".into())
 }
 
+/// The player's own highways: in the install's PlayerData, or their Clone Hero folder on Linux.
+fn highways_folder(install: &std::path::Path) -> PathBuf {
+    let own = |d: PathBuf| d.join("Custom").join("Highways");
+    let homes = crate::platform::game_homes().into_iter().map(own);
+    let first = own(install.join("PlayerData"));
+    if first.is_dir() { first } else { homes.into_iter().find(|p| p.is_dir()).unwrap_or(first) }
+}
+
 /// The pictures in the player's Custom\Highways folder, by name as Clone Hero saves the choice
 /// (without the extension: "GH2_graywood"), sorted.
 pub fn custom_highways() -> Vec<String> {
-    let Some(dir) = find_install().map(|i| i.join("PlayerData").join("Custom").join("Highways")) else { return Vec::new() };
+    let Some(dir) = find_install().map(|i| highways_folder(&i)) else { return Vec::new() };
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -557,7 +568,7 @@ pub fn custom_highways() -> Vec<String> {
 /// A highway's picture: one of the player's own (an image in Custom\Highways), or one of the
 /// game's (kept after the first read). None for one Truss can't show (a video highway).
 fn highway_picture(install: &std::path::Path, name: &str) -> Option<RgbaImage> {
-    let custom = install.join("PlayerData").join("Custom").join("Highways");
+    let custom = highways_folder(install);
     let own = std::iter::once(custom.join(name)).chain(["png", "jpg", "jpeg"].map(|e| custom.join(format!("{name}.{e}"))));
     if let Some(img) = own.filter(|p| p.is_file()).find_map(|p| image::open(p).ok()) {
         return Some(img.to_rgba8());

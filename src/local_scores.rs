@@ -125,7 +125,8 @@ fn parse(bytes: &[u8], ext: &HashMap<(Md5Sum, u16), (bool, u32)>) -> Option<Hash
 /// Where the game keeps its scores: in its own folder (GameData) or, from older versions, its
 /// folder in AppData.
 fn folders() -> Vec<PathBuf> {
-    crate::ch_sprites::find_install().map(|d| d.join("GameData")).into_iter().chain(crate::scores::game_data_dir()).collect()
+    let homes = crate::platform::game_homes().into_iter().flat_map(|h| [h.join("GameData"), h]);
+    crate::ch_sprites::find_install().map(|d| d.join("GameData")).into_iter().chain(homes).chain(crate::scores::game_data_dir()).collect()
 }
 
 fn stamp(folders: &[PathBuf]) -> Stamp {

@@ -256,7 +256,7 @@ fn game_running() -> bool {
             .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("clone hero.exe"))
     }
     #[cfg(not(windows))]
-    false
+    crate::platform::game_running()
 }
 
 /// The file: Clone Hero's, or a stand-in for testing (TRUSS_TEST_PROFILES).

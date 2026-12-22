@@ -57,6 +57,13 @@ md-5 = "0.11"
 # Copying score cards as pictures.
 arboard = "3.7"
 
+# Window systems iced only needs told about on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+iced = { version = "0.14", default-features = false, features = ["x11", "wayland"] }
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+# The vendored copy, for rounding the window's corners (Windows rounds them itself).
+iced_wgpu = { version = "0.14", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
 # Thread priority and DPAPI behind safe interfaces (no unsafe code in Truss for them).
 thread-priority = "3"

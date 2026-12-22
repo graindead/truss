@@ -15,6 +15,9 @@ pub struct Compositor {
     alpha_mode: wgpu::CompositeAlphaMode,
     engine: Engine,
     settings: Settings,
+    // Truss patch: rounded window corners.
+    #[cfg(target_os = "linux")]
+    corners: super::corners::Corners,
 }
 
 /// A compositor error.
@@ -192,7 +195,16 @@ impl Compositor {
                         shell,
                     );
 
+                    // Truss patch: rounded window corners.
+                    #[cfg(target_os = "linux")]
+                    let corners = super::corners::Corners::new(
+                        &engine.device,
+                        format,
+                    );
+
                     return Ok(Compositor {
+                        #[cfg(target_os = "linux")]
+                        corners,
                         instance,
                         adapter,
                         format,
@@ -226,6 +238,7 @@ pub fn present(
     surface: &mut wgpu::Surface<'static>,
     viewport: &Viewport,
     background_color: Color,
+    #[cfg(target_os = "linux")] finish: impl FnOnce(&wgpu::Texture),
     on_pre_present: impl FnOnce(),
 ) -> Result<(), compositor::SurfaceError> {
     match surface.get_current_texture() {
@@ -240,6 +253,9 @@ pub fn present(
                 view,
                 viewport,
             );
+
+            #[cfg(target_os = "linux")]
+            finish(&frame.texture);
 
             // Present the frame
             on_pre_present();
@@ -366,6 +382,16 @@ impl graphics::Compositor for Compositor {
             surface,
             viewport,
             background_color,
+            // Truss patch: rounded window corners.
+            #[cfg(target_os = "linux")]
+            |frame| {
+                self.corners.draw(
+                    &self.engine.device,
+                    &self.engine.queue,
+                    frame,
+                    viewport.scale_factor(),
+                );
+            },
             on_pre_present,
         )
     }

@@ -824,7 +824,7 @@ impl Page {
             let what = if n == 1 { "1 chart".to_string() } else { format!("{} charts", crate::thousands(n)) };
             container(
                 row![
-                    text(format!("Move {what} to the Recycle Bin? They'll be gone from Clone Hero until you restore them."))
+                    text(format!("Move {what} to the {}? They'll be gone from Clone Hero until you restore them.", crate::platform::BIN))
                         .size(13)
                         .width(Length::Fill),
                     button(text(if ready { format!("Delete {what}") } else { "Wait…".to_string() }).size(13).wrapping(text::Wrapping::None))
