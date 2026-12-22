@@ -409,7 +409,9 @@ fn from_game_cache(install: &std::path::Path) -> Option<(HashMap<String, RgbaIma
 fn save_game_cache(install: &std::path::Path, sprites: &HashMap<String, RgbaImage>, art: &HashMap<String, RgbaImage>) -> Result<(), String> {
     let dir = game_cache_dir().ok_or("no cache folder")?;
     let _ = std::fs::remove_file(dir.join("stamp.txt"));
-    let _ = std::fs::remove_dir_all(dir.join("highways"));
+    for kind in ["highways", "crowns"] {
+        let _ = std::fs::remove_dir_all(dir.join(kind));
+    }
     for (kind, set) in [("sprites", sprites), ("art", art)] {
         for (name, img) in set {
             let p = cached_name(&dir, kind, name);
@@ -562,7 +564,22 @@ fn highway_picture(install: &std::path::Path, name: &str) -> Option<RgbaImage> {
     if let Some(img) = own.filter(|p| p.is_file()).find_map(|p| image::open(p).ok()) {
         return Some(img.to_rgba8());
     }
-    let kept = game_cache_dir().map(|d| cached_name(&d, "highways", name));
+    game_texture(install, "highways", name)
+}
+
+/// The crown the game shows for a full combo, or a perfect one, without the empty space around
+/// it. None without Clone Hero's files.
+pub fn crown(perfect: bool) -> Option<RgbaImage> {
+    let img = game_texture(&find_install()?, "crowns", if perfect { "PFC_Crown" } else { "GoldCrown" })?;
+    let seen = || img.enumerate_pixels().filter(|(_, _, p)| p[3] > 8);
+    let (left, right) = (seen().map(|p| p.0).min()?, seen().map(|p| p.0).max()?);
+    let (top, bottom) = (seen().map(|p| p.1).min()?, seen().map(|p| p.1).max()?);
+    Some(image::imageops::crop_imm(&img, left, top, right - left + 1, bottom - top + 1).to_image())
+}
+
+/// One of the game's pictures as it is, kept (in this folder of the cache) after the first read.
+fn game_texture(install: &std::path::Path, kind: &str, name: &str) -> Option<RgbaImage> {
+    let kept = game_cache_dir().map(|d| cached_name(&d, kind, name));
     if let Some(img) = kept.as_ref().and_then(|p| image::open(p).ok()) {
         return Some(img.to_rgba8());
     }

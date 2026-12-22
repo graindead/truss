@@ -388,9 +388,11 @@ impl App {
         let Some(card) = &self.score_card else { return Task::none() };
         let colors = crate::players::card_png::Colors::from_theme(&self.theme);
         let (id, s, o) = (card.score.score_id, card.score.clone(), card.optimal);
-        Task::perform(async move { tokio::task::spawn_blocking(move || score_card::draw(&s, o, colors).map(Arc::new)).await.ok().flatten() }, move |p| {
-            Message::ScoreDrawn(id, o.is_some(), p)
-        })
+        let draw = move || {
+            let crown = (s.is_fc || s.is_pfc).then(|| crate::ch_sprites::crown(s.is_pfc)).flatten();
+            score_card::draw(&s, o, crown.as_ref(), colors).map(Arc::new)
+        };
+        Task::perform(async move { tokio::task::spawn_blocking(draw).await.ok().flatten() }, move |p| Message::ScoreDrawn(id, o.is_some(), p))
     }
 
     pub fn save_score(&mut self) -> Task<Message> {
