@@ -3,6 +3,11 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.60
+
+- **Fixed:** Previews of many songs skipped a hundredth of a second here and there, which could
+  also put a song's separate audio tracks out of step.
+
 ## v0.1.59
 
 - **Fixed:** Truss Rating left out v12's note adjustment for charts in your own library, so the
