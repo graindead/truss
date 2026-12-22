@@ -3,6 +3,23 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.61
+
+- **New score cards:** click a score on a leaderboard for its card, now built around the song's
+  album art, with Clone Hero's own crown for full combos and how much each part added to the score.
+- **Optimal scores:** cards show how close a run came to the most points the chart can give (5-fret
+  parts). A full combo that reaches it gets a purple crown.
+- **Missed notes:** a chart's details in Library show which sections you missed notes in, for one
+  play or on average. It covers plays made while Truss is open, the last song you played before
+  opening it, and any replays Clone Hero has saved.
+- **Local scores:** another new tab there, listing every run of yours that Truss can find on the
+  chart, not just your best. Click one for its card.
+- **Library** has a new layout: filters in the toolbar and a chart's details beside the list. You
+  can also sort by Recently played.
+- **Leaderboards** now include runs at every speed, with a tag on those not at 100%. The place on a
+  score card is among runs with the same speed and modifiers.
+- **Stats:** click a run under Top runs for its score card.
+
 ## v0.1.60
 
 - **Fixed:** Previews of many songs skipped a hundredth of a second here and there, which could
