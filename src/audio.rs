@@ -38,6 +38,7 @@ struct Stem {
     resampler: Resampler,
     eof: bool,
     length_secs: f64,
+    opus: bool,
 }
 
 impl Stem {
@@ -86,6 +87,7 @@ impl Stem {
             resampler: Resampler::new(rate, out_rate),
             eof: false,
             length_secs,
+            opus: params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS,
         })
     }
 
@@ -111,7 +113,7 @@ impl Stem {
             return false;
         }
         loop {
-            let packet = match self.reader.next_packet() {
+            let mut packet = match self.reader.next_packet() {
                 Ok(Some(p)) => p,
                 Ok(None) | Err(_) => {
                     self.eof = true;
@@ -120,6 +122,11 @@ impl Stem {
             };
             if packet.track_id != self.track_id {
                 continue;
+            }
+            // Many charts' Opus files have time stamps that fall a little short here and there, and
+            // the reader cuts 10 ms out of the song at each to match. Played whole instead.
+            if self.opus {
+                packet.trim_end = Default::default();
             }
             let Ok(buf) = self.decoder.decode(&packet) else { continue }; // skip corrupt packets
             buf.copy_to_vec_interleaved(&mut self.scratch);
