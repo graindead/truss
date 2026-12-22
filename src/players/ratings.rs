@@ -257,7 +257,10 @@ impl Ratings {
         }
         // The same notes in the user's own library: as sure as a bundled hash, so before names.
         if let Some(r) = self.local.get(s.track_hash.trim_end_matches('=')).filter(|r| r.instrument == inst) {
-            return Ok(Match { rating: *r, by_hash: true, local: true });
+            // Its pattern shift isn't worked out here: it's the bundled copy's, found by name and
+            // only when that's rated the same (another version's patterns may differ).
+            let shift = self.by_name(s, inst).ok().filter(|b| same_difficulty(b.d, r.d)).map_or(0.0, |b| b.shift);
+            return Ok(Match { rating: Rating { shift, ..*r }, by_hash: true, local: true });
         }
         self.by_name(s, inst).map(|rating| Match { rating, by_hash: false, local: false })
     }
@@ -280,12 +283,17 @@ impl Ratings {
             if near.is_empty() { found.into_iter().filter(|r| s.duration == 0 || r.length_ms == 0).collect() } else { near };
         let first = *pool.first().ok_or(Miss::NotFound)?;
         // Copies of one chart (say, on both sites) agree; different versions don't.
-        if pool.iter().all(|r| r.tier == first.tier && (r.d - first.d).abs() <= 0.02 * first.d.max(1.0)) {
+        if pool.iter().all(|r| r.tier == first.tier && same_difficulty(r.d, first.d)) {
             Ok(*first)
         } else {
             Err(Miss::Ambiguous)
         }
     }
+}
+
+/// Two ratings close enough to be of the same notes.
+fn same_difficulty(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 0.02 * b.max(1.0)
 }
 
 #[cfg(test)]
@@ -370,6 +378,30 @@ mod tests {
         // Another instrument with that hash isn't the same track.
         s.instrument = "bass".into();
         assert_eq!(rs.find(&s), Err(Miss::NotFound));
+    }
+
+    /// A chart in the library counts as much as it does for someone without it.
+    #[test]
+    fn library_ratings_keep_the_pattern_shift() {
+        let track = |d: f64| crate::library_fretwork::TrackRating {
+            instrument: "guitar".into(),
+            hash: HASH.into(),
+            d,
+            tier: (d / 3.0) as u32,
+            movement: 3.0,
+            spread: 0.25,
+            length_ms: 200_000,
+            patterns: None,
+        };
+        let find = |name: &str, d: f64| {
+            let rs = Ratings::new(vec![Rating { shift: 0.5, ..rating("Song", 200_000, 9.0) }]).with_local([(HASH.to_string(), track(d))].into());
+            let m = rs.find(&Score { track_hash: HASH.into(), ..score(name, 200_000) }).unwrap();
+            assert!(m.local && m.rating.d == d);
+            m.rating.shift
+        };
+        assert_eq!(find("Song", 9.0), 0.5);
+        assert_eq!(find("Song", 12.0), 0.0, "a different version of it");
+        assert_eq!(find("Other", 9.0), 0.0, "not in the bundled ratings");
     }
 
     #[test]
