@@ -90,7 +90,8 @@ fn parts(s: &Score) -> [(&'static str, i64); 6] {
 }
 
 /// Draws a score's card, with the most points the chart can give when that's known.
-pub fn draw(s: &Score, optimal: Option<i64>, k: Colors) -> Option<Picture> {
+/// A full combo gets the game's crown for it, if there's one to draw.
+pub fn draw(s: &Score, optimal: Option<i64>, crown: Option<&image::RgbaImage>, k: Colors) -> Option<Picture> {
     use Align::{Left, Right};
     let shown = |t: &str, or: &str| match strip_tags(t) {
         t if t.trim().is_empty() || is_hidden(&t) => or.to_string(),
@@ -152,9 +153,13 @@ pub fn draw(s: &Score, optimal: Option<i64>, k: Colors) -> Option<Picture> {
     };
     // (One line up without a full combo to show.)
     let fc = s.is_fc || s.is_pfc;
-    let up = if fc { 0.0 } else { 28.0 };
+    let crown = crown.filter(|_| fc);
+    let up = if crown.is_some() { -18.0 } else if fc { 0.0 } else { 28.0 };
     let combo = if s.is_pfc { "PERFECT FULL COMBO" } else { "FULL COMBO" };
-    if fc {
+    if let Some(crown) = crown {
+        let wide = c.text(combo, right, 80.0, 17.0, true, k.text, 280.0, Right);
+        c.icon(crown, right - wide / 2.0, 14.0, 48.0);
+    } else if fc {
         c.text(combo, right, 58.0, 21.0, true, GOLD, 280.0, Right);
     }
     let accuracy = s.accuracy.as_deref().map(|a| format!("{}% accuracy", a.trim_end_matches(".0")));
@@ -233,23 +238,29 @@ mod tests {
     /// that every score's parts add up, and saves a few cards next to it.
     #[test]
     fn draws_scores() {
-        let (w, h, px) = draw(&Score::default(), None, Colors::KUSHA).unwrap();
+        let (w, h, px) = draw(&Score::default(), None, None, Colors::KUSHA).unwrap();
         assert_eq!((w, h, px.len()), (2400, 1090, 2400 * 1090 * 4));
         // One that's the best there is says so, in gold.
         let s = Score { total_score: 100, instrument: "guitar".into(), difficulty: "expert".into(), ..Default::default() };
-        let gold = |o| draw(&s, Some(o), Colors::KUSHA).unwrap().2.chunks(4).filter(|p| p[..3] == GOLD).count();
+        let gold = |o| draw(&s, Some(o), None, Colors::KUSHA).unwrap().2.chunks(4).filter(|p| p[..3] == GOLD).count();
         assert!(gold(100) > 100 && gold(94) == gold(100));
         assert_eq!(gold(101), 0);
+        // Only full combos get a crown.
+        let crown = image::RgbaImage::from_pixel(64, 50, image::Rgba([1, 250, 2, 255]));
+        let crowned = |s: &Score| draw(s, None, Some(&crown), Colors::KUSHA).unwrap().2.chunks(4).any(|p| p[..3] == [1, 250, 2]);
+        assert!(crowned(&Score { is_pfc: true, is_fc: true, ..Default::default() }));
+        assert!(crowned(&Score { is_fc: true, ..Default::default() }));
+        assert!(!crowned(&Score::default()));
         let Ok(file) = std::env::var("TRUSS_TEST_SCORES") else { return };
         let p: super::super::fetch::Player = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         for s in p.scores.iter().filter(|s| !s.instrument.contains("drums")) {
             assert_eq!(parts(s).iter().map(|p| p.1).sum::<i64>(), s.total_score, "{}", s.name);
         }
         let find = |f: &dyn Fn(&&Score) -> bool| p.scores.iter().find(f);
-        let picks = [find(&|s| s.is_pfc && s.solo_score > 0), find(&|s| !s.is_fc && s.modifiers.len() > 1), p.scores.iter().max_by_key(|s| s.name.len())];
+        let picks = [find(&|s| s.is_pfc && s.solo_score > 0), find(&|s| s.is_fc && !s.is_pfc), find(&|s| !s.is_fc && s.modifiers.len() > 1), p.scores.iter().max_by_key(|s| s.name.len())];
         for (i, s) in picks.into_iter().flatten().enumerate() {
             let out = std::path::Path::new(&file).with_file_name(format!("score-{i}.png"));
-            save(draw(s, Some(s.total_score + if s.is_pfc { 0 } else { 12_345 }), Colors::from_theme(&crate::themes::scallop_theme())).unwrap(), &out).unwrap();
+            save(draw(s, Some(s.total_score + if s.is_pfc { 0 } else { 12_345 }), crate::ch_sprites::crown(s.is_pfc).as_ref(), Colors::from_theme(&crate::themes::scallop_theme())).unwrap(), &out).unwrap();
             println!("SAVED {}", out.display());
         }
     }

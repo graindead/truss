@@ -145,6 +145,28 @@ impl Card {
         }
     }
 
+    /// A picture with see-through parts, this tall, around `x`.
+    pub(super) fn icon(&mut self, img: &image::RgbaImage, x: f32, y: f32, h: f32) {
+        // tiny-skia wants premultiplied colour (and edges stay clean when it's shrunk that way).
+        let mut img = img.clone();
+        for p in img.pixels_mut() {
+            let a = u16::from(p[3]);
+            for c in &mut p.0[..3] {
+                *c = (u16::from(*c) * a / 255) as u8;
+            }
+        }
+        let ph = ((h * SCALE).round() as u32).max(1);
+        let pw = (ph * img.width() / img.height().max(1)).max(1);
+        let mut img = image::imageops::resize(&img, pw, ph, image::imageops::FilterType::Lanczos3);
+        for p in img.pixels_mut() {
+            let a = p[3];
+            p.0[..3].iter_mut().for_each(|c| *c = (*c).min(a));
+        }
+        let Some(img) = tiny_skia::IntSize::from_wh(pw, ph).and_then(|s| Pixmap::from_vec(img.into_raw(), s)) else { return };
+        let (left, top) = ((x * SCALE - pw as f32 / 2.0).round() as i32, (y * SCALE).round() as i32);
+        self.pix.draw_pixmap(left, top, img.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), None);
+    }
+
     /// A picture cropped to a square and fitted to a rounded box.
     fn picture(&mut self, (pw, ph, rgba): (u32, u32, &[u8]), x: f32, y: f32, side: f32, r: f32) {
         let Some(path) = rounded(x, y, side, side, r) else { return };
