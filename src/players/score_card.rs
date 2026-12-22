@@ -1,6 +1,7 @@
 //! One leaderboard score as a picture: what was played and how, and where the points came from,
 //! as on the leaderboard site's score page. The same picture is shown in Truss and saved.
 
+use crate::ch_sprites::Crown;
 use super::card_png::{Align, Card, Colors, write_png};
 use super::ratings::{is_hidden, strip_tags};
 use crate::leaderboard_ui::thousands;
@@ -8,7 +9,10 @@ use open_chl_api::Score;
 
 /// The card's size, in card units (it's drawn at twice that).
 pub const W: f32 = 1200.0;
-pub const H: f32 = 560.0;
+pub const H: f32 = 584.0;
+/// In a score that isn't the server's: a number, and points, that aren't known.
+pub const UNKNOWN: u32 = u32::MAX;
+pub const NO_POINTS: i64 = -1;
 const GOLD: [u8; 3] = [0xe0, 0xb0, 0x40];
 
 /// RGBA pixels, `(width, height, data)`.
@@ -68,14 +72,14 @@ fn stats(s: &Score) -> [(u32, Option<u32>, &'static str); 6] {
 fn parts(s: &Score) -> [(&'static str, i64); 6] {
     // The first scores sent (May 2026) came without their combo bonus: it's what's left over.
     let listed = s.note_score + s.sustain_score + s.combo_score + s.sp_score + s.ghost_score + s.solo_score;
-    let combo = if s.combo_score == 0 { (s.total_score - listed).max(0) } else { s.combo_score };
+    let combo = if s.combo_score == 0 && s.note_score != NO_POINTS { (s.total_score - listed).max(0) } else { s.combo_score };
     [
         ("Combo bonus", combo),
         ("Notes", s.note_score),
         ("Star Power", s.sp_score),
         ("Solo bonus", s.solo_score),
         ("Sustains", s.sustain_score),
-        ("Ghost", s.ghost_score),
+        ("Clean play", s.ghost_score),
     ]
 }
 
@@ -89,9 +93,15 @@ fn lines(name: &str, max: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
     if let Some((_, a, b)) = best.filter(|b| b.0 <= max) {
         return vec![a.to_string(), b.to_string()];
     }
+    wrap(name, max, 3, width)
+}
+
+/// Text over up to this many lines, broken between words. What's left goes on the last one, to
+/// be cut short when it's drawn.
+fn wrap(s: &str, max: f32, rows: usize, width: impl Fn(&str) -> f32) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for word in name.split_whitespace() {
-        let full = out.len() == 3;
+    for word in s.split_whitespace() {
+        let full = out.len() == rows;
         match out.last_mut() {
             Some(l) if full || width(&format!("{l} {word}")) <= max => {
                 l.push(' ');
@@ -103,6 +113,11 @@ fn lines(name: &str, max: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
     out
 }
 
+/// A chart's charters with their commas spaced evenly ("A,B , C" is "A, B, C").
+fn charters(s: &str) -> String {
+    s.split(',').map(str::trim).filter(|c| !c.is_empty()).collect::<Vec<_>>().join(", ")
+}
+
 /// The most points the chart can give, for the card.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Optimal {
@@ -110,6 +125,16 @@ pub enum Optimal {
     Unknown,
     Working,
     Found(i64),
+}
+
+/// The crown a score gets.
+pub fn crown(s: &Score, optimal: Optimal) -> Option<Crown> {
+    match optimal {
+        _ if !s.is_fc && !s.is_pfc => None,
+        Optimal::Found(o) if s.total_score >= o => Some(if s.is_pfc { Crown::OptimalPerfect } else { Crown::OptimalFull }),
+        _ if s.is_pfc => Some(Crown::Perfect),
+        _ => Some(Crown::Full),
+    }
 }
 
 /// The pictures on a card: the song's cover, and the game's crown for a full combo.
@@ -161,9 +186,12 @@ pub fn draw(s: &Score, optimal: Optimal, art: &Art, k: Colors) -> Option<Picture
         y += size * 1.15;
     }
     c.text(&shown(&s.artist, ""), x, y + 1.0, 18.0, false, k.text, w, Left);
-    let charter = shown(&s.charter, "");
+    let charter = charters(&shown(&s.charter, ""));
     if !charter.is_empty() {
-        c.text(&format!("Charter {charter}"), x, y + 32.0, 15.0, false, k.muted, w, Left);
+        c.text("Charted by", x, y + 34.0, 13.0, false, k.muted, w, Left);
+        for (i, l) in wrap(&charter, w, 2, |t| c.width(t, 15.0, true)).iter().enumerate() {
+            c.text(l, x, y + 54.0 + i as f32 * 20.0, 15.0, true, k.text, w, Left);
+        }
     }
 
     // What it was played with.
@@ -176,6 +204,8 @@ pub fn draw(s: &Score, optimal: Optimal, art: &Art, k: Colors) -> Option<Picture
         controller(&s.controller_type),
     ];
     match s.modifiers.len() {
+        // (Nor are the modifiers known when the controller isn't.)
+        0 if s.controller_type.is_empty() => {}
         0 => chips.push("No modifiers".into()),
         1 | 2 => chips.extend(s.modifiers.iter().map(|m| words(m))),
         n => chips.push(format!("{n} modifiers")),
@@ -190,22 +220,26 @@ pub fn draw(s: &Score, optimal: Optimal, art: &Art, k: Colors) -> Option<Picture
     }
 
     // Who, their place, and when.
-    let mut at = x;
-    at += c.text(&shown(&s.username, "Unknown player"), at, 55.0, 20.0, true, k.text, (left - x - 180.0).max(90.0), Left) + 10.0;
-    if let Some(p) = s.placement {
-        at += c.text(&format!("#{}", thousands(p.into())), at, 55.0, 18.0, true, k.accent, 80.0, Left) + 10.0;
+    let mut room = left - x - 12.0;
+    let place = s.placement.map(|p| format!("#{}", thousands(p.into())));
+    if let Some(p) = &place {
+        room -= c.width(p, 24.0, true) + 12.0;
     }
-    let date = when(&s.created_at);
-    if c.width(&date, 15.0, false) < left - at - 12.0 {
-        c.text(&date, at, 55.0, 15.0, false, k.muted, 200.0, Left);
+    let who = shown(&s.username, "Unknown player");
+    // A long name is written smaller before it's cut short.
+    let size = (34.0 * room / c.width(&who, 34.0, true).max(1.0)).clamp(22.0, 34.0);
+    let wide = c.text(&who, x, 63.0, size, true, k.text, room, Left);
+    if let Some(p) = &place {
+        c.text(p, x + wide + 12.0, 63.0, 24.0, true, k.accent, 120.0, Left);
     }
+    c.text(&when(&s.created_at), x, 88.0, 15.0, false, k.muted, 300.0, Left);
 
     // The score, and how good it was. (Lower without an optimal score to show under it.)
     let down = if optimal == Optimal::Unknown { 24.0 } else { 0.0 };
-    c.text(&thousands(s.total_score), x - 3.0, 156.0 + down, 78.0, true, k.text, 520.0, Left);
+    c.text(&thousands(s.total_score), x - 3.0, 180.0 + down, 78.0, true, k.text, 520.0, Left);
     let mut at = x;
     for _ in 0..s.stars.min(7) {
-        c.star(at + 9.5, 188.0 + down, 10.0, GOLD);
+        c.star(at + 9.5, 212.0 + down, 10.0, GOLD);
         at += 22.0;
     }
     if at > x {
@@ -214,51 +248,54 @@ pub fn draw(s: &Score, optimal: Optimal, art: &Art, k: Colors) -> Option<Picture
     let accuracy = s.accuracy.as_deref().map(|a| format!("{}% accuracy", a.trim_end_matches(".0")));
     let failed = s.failed_in_run.then(|| "failed during the run".to_string());
     let about = [accuracy, failed].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
-    c.text(&about, at, 194.0 + down, 18.0, false, k.text, 360.0, Left);
+    c.text(&about, at, 218.0 + down, 18.0, false, k.text, 360.0, Left);
     if s.is_fc || s.is_pfc {
         let combo = if s.is_pfc { "Perfect full combo" } else { "Full combo" };
         let (size, colour) = if art.crown.is_some() { (15.0, k.text) } else { (21.0, GOLD) };
-        let wide = c.text(combo, right, 194.0 + down, size, true, colour, 280.0, Right).max(96.0);
+        let wide = c.text(combo, right, 218.0 + down, size, true, colour, 280.0, Right).max(96.0);
         if let Some(crown) = &art.crown {
-            c.icon(crown, right - wide / 2.0, 92.0 + down, 76.0);
+            c.icon(crown, right - wide / 2.0, 116.0 + down, 76.0);
         }
     }
     match optimal {
         Optimal::Unknown => {}
-        Optimal::Working => bar(&mut c, x, 217.0, w, 8.0, 0.0, k.accent),
+        Optimal::Working => bar(&mut c, x, 241.0, w, 8.0, 0.0, k.accent),
         // (A few perfect runs are up to 6 points over what CHOpt works out.)
         Optimal::Found(o) if s.total_score >= o => {
-            bar(&mut c, x, 217.0, w, 8.0, 1.0, GOLD);
-            c.text("Optimal score", x, 249.0, 16.0, true, GOLD, w, Left);
+            bar(&mut c, x, 241.0, w, 8.0, 1.0, GOLD);
+            c.text("Optimal score", x, 273.0, 16.0, true, GOLD, w, Left);
         }
         Optimal::Found(o) => {
             let part = s.total_score as f64 / o as f64;
-            bar(&mut c, x, 217.0, w, 8.0, part as f32, k.accent);
+            bar(&mut c, x, 241.0, w, 8.0, part as f32, k.accent);
             // Rounded down: only the best there is gets to 100%.
-            c.text(&format!("{:.1}% of optimal", (part * 1000.0).floor() / 10.0), x, 249.0, 16.0, false, k.muted, w, Left);
-            c.text(&thousands(o), right, 249.0, 16.0, false, k.muted, w, Right);
+            c.text(&format!("{:.1}% of optimal", (part * 1000.0).floor() / 10.0), x, 273.0, 16.0, false, k.muted, w, Left);
+            c.text(&thousands(o), right, 273.0, 16.0, false, k.muted, w, Right);
         }
     }
 
-    line(&mut c, x, 275.0, w);
+    line(&mut c, x, 299.0, w);
     for (i, (n, of, label)) in stats(s).into_iter().enumerate() {
-        let (px, py) = (x + (i % 3) as f32 * (w + 20.0) / 3.0, 318.0 + (i / 3) as f32 * 65.0);
-        let wide = c.text(&thousands(n.into()), px, py, 25.0, true, k.text, 150.0, Left);
-        if let Some(of) = of {
+        let (px, py) = (x + (i % 3) as f32 * (w + 20.0) / 3.0, 342.0 + (i / 3) as f32 * 65.0);
+        let known = n != UNKNOWN;
+        let number = if known { thousands(n.into()) } else { "–".into() };
+        let wide = c.text(&number, px, py, 25.0, true, if known { k.text } else { k.muted }, 150.0, Left);
+        if let Some(of) = of.filter(|_| known) {
             c.text(&format!("of {}", thousands(of.into())), px + wide + 6.0, py, 16.0, false, k.muted, 100.0, Left);
         }
         c.text(label, px, py + 23.0, 14.0, false, k.muted, w / 3.0, Left);
     }
 
-    line(&mut c, x, 428.0, w);
+    line(&mut c, x, 452.0, w);
     let parts = parts(s);
     // Each bar is that part's share of the whole score.
     let total = s.total_score.max(1);
     let pw = (w - 56.0) / 3.0;
     for (i, (label, points)) in parts.into_iter().enumerate() {
-        let (px, py) = (x + (i % 3) as f32 * (pw + 28.0), 466.0 + (i / 3) as f32 * 47.0);
+        let (px, py) = (x + (i % 3) as f32 * (pw + 28.0), 490.0 + (i / 3) as f32 * 47.0);
         c.text(label, px, py, 15.0, false, k.text, pw - 80.0, Left);
-        c.text(&thousands(points), px + pw, py, 16.0, true, k.text, 100.0, Right);
+        let number = if points == NO_POINTS { "–".into() } else { thousands(points) };
+        c.text(&number, px + pw, py, 16.0, true, k.text, 100.0, Right);
         bar(&mut c, px, py + 10.0, pw, 4.0, points as f32 / total as f32, k.accent);
     }
     Some(c.finish())
@@ -313,6 +350,8 @@ mod tests {
         assert_eq!(lines("Short", 10.0, wide), ["Short"]);
         assert_eq!(lines("In the Court of the Dragon", 14.0, wide), ["In the Court", "of the Dragon"]);
         assert_eq!(lines("Supercalifragilistic", 10.0, wide), ["Supercalifragilistic"]);
+        assert_eq!(charters("Jarvis9999,GiometriQ , Leftygod999,"), "Jarvis9999, GiometriQ, Leftygod999");
+        assert_eq!(wrap("aaa, bbb, ccc, ddd", 9.0, 2, wide), ["aaa, bbb,", "ccc, ddd"]);
         // What doesn't fit on the third is cut short when it's drawn.
         assert_eq!(lines("one two three four five six", 9.0, wide), ["one two", "three", "four five six"]);
     }
@@ -323,14 +362,20 @@ mod tests {
     fn draws_scores() {
         let none = Art::default();
         let (w, h, px) = draw(&Score::default(), Optimal::Unknown, &none, Colors::KUSHA).unwrap();
-        assert_eq!((w, h, px.len()), (2400, 1120, 2400 * 1120 * 4));
+        assert_eq!((w, h, px.len()), (2400, 1168, 2400 * 1168 * 4));
         let count = |s: &Score, o, art: &Art, c: [u8; 3]| draw(s, o, art, Colors::KUSHA).unwrap().2.chunks(4).filter(|p| p[..3] == c).count();
         // One that's the best there is says so, in gold.
         let s = Score { total_score: 100, ..Default::default() };
         let gold = |o| count(&s, o, &none, GOLD);
         assert!(gold(Optimal::Found(100)) > 100 && gold(Optimal::Found(94)) == gold(Optimal::Found(100)));
         assert_eq!((gold(Optimal::Found(101)), gold(Optimal::Working)), (0, 0));
-        // Only full combos get a crown.
+        // Only full combos get a crown, a purple one with the most points there are.
+        let run = |is_fc, is_pfc| Score { total_score: 100, is_fc, is_pfc, ..Default::default() };
+        assert_eq!(crown(&run(false, false), Optimal::Found(100)), None);
+        assert_eq!(crown(&run(true, false), Optimal::Found(100)), Some(Crown::OptimalFull));
+        assert_eq!(crown(&run(true, true), Optimal::Found(100)), Some(Crown::OptimalPerfect));
+        assert_eq!(crown(&run(true, true), Optimal::Found(101)), Some(Crown::Perfect));
+        assert_eq!(crown(&run(true, false), Optimal::Working), Some(Crown::Full));
         let green = |w, h| Some(image::RgbaImage::from_pixel(w, h, image::Rgba([1, 250, 2, 255])));
         let art = Art { crown: green(64, 50), cover: None };
         assert!(count(&Score { is_fc: true, ..Default::default() }, Optimal::Unknown, &art, [1, 250, 2]) > 0);
@@ -342,7 +387,7 @@ mod tests {
         }
         let Ok(file) = std::env::var("TRUSS_TEST_SCORES") else { return };
         let p: super::super::fetch::Player = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        for s in p.scores.iter().filter(|s| !s.instrument.contains("drums")) {
+        for s in p.scores.iter().filter(|s| !s.instrument.contains("drums") && s.note_score != NO_POINTS) {
             assert_eq!(parts(s).iter().map(|p| p.1).sum::<i64>(), s.total_score, "{}", s.name);
         }
         let find = |f: &dyn Fn(&&Score) -> bool| p.scores.iter().find(f);
@@ -350,8 +395,8 @@ mod tests {
         for (i, s) in picks.into_iter().flatten().enumerate() {
             let out = std::path::Path::new(&file).with_file_name(format!("score-{i}.png"));
             let cover = image::open(std::path::Path::new(&file).with_file_name(format!("cover-{i}.png"))).ok().map(|c| c.to_rgba8());
-            let crown = (s.is_fc || s.is_pfc).then(|| crate::ch_sprites::crown(s.is_pfc)).flatten();
             let optimal = [Optimal::Found(s.total_score), Optimal::Found(s.total_score * 5 / 4), Optimal::Unknown][i % 3];
+            let crown = crown(s, optimal).and_then(crate::ch_sprites::crown);
             save(draw(s, optimal, &Art { cover, crown }, Colors::from_theme(&crate::themes::scallop_theme())).unwrap(), &out).unwrap();
             println!("SAVED {}", out.display());
         }

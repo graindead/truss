@@ -43,6 +43,35 @@ pub struct Outcome {
     /// A full combo, and a perfect one (replays don't say which full combos were perfect).
     pub fc: bool,
     pub pfc: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Detail>,
+}
+
+/// The rest of what a score's card shows.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Detail {
+    /// Where the points came from.
+    pub notes: i64,
+    pub sustains: i64,
+    pub combo: i64,
+    pub sp: i64,
+    pub solo: i64,
+    pub clean: i64,
+    /// Star Power phrases: hit, and in the song.
+    pub phrases: (u32, u32),
+    pub streak: u32,
+    pub excess: u32,
+    /// None: not known (replays).
+    pub ghost_inputs: Option<u32>,
+    pub squeezes: Option<u32>,
+    /// Drums: hit, and in the song.
+    pub ghosts: (u32, u32),
+    pub accents: (u32, u32),
+    /// As the server names them. No controller: these aren't known.
+    pub controller: String,
+    pub modifiers: Vec<String>,
+    pub failed: bool,
 }
 
 /// One player's play of a song.
@@ -71,10 +100,10 @@ pub struct Play {
 }
 
 impl Play {
-    fn missed(&self) -> u32 {
+    pub fn missed(&self) -> u32 {
         self.sections.iter().map(Section::missed).sum()
     }
-    fn notes(&self) -> u32 {
+    pub fn notes(&self) -> u32 {
         self.sections.iter().map(|s| s.notes).sum()
     }
     /// The same part of the same song at the same speed, so its sections can be compared.
@@ -102,11 +131,14 @@ impl Play {
         chrono::DateTime::parse_from_rfc3339(&self.at).ok().map(|t| t.timestamp())
     }
     pub fn when(&self) -> String {
-        match chrono::DateTime::parse_from_rfc3339(&self.at) {
-            Ok(t) => t.with_timezone(&chrono::Local).format("%b %-d, %Y %H:%M").to_string(),
-            Err(_) => self.at.clone(),
-        }
+        when(&self.at).unwrap_or_else(|| self.at.clone())
     }
+}
+
+/// A time as the game and its server write it, in this computer's time.
+pub fn when(at: &str) -> Option<String> {
+    let t = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+    Some(t.with_timezone(&chrono::Local).format("%b %-d, %Y %H:%M").to_string())
 }
 
 /// Every play kept, by chart, newest first.
@@ -143,7 +175,61 @@ fn parse(bytes: &[u8]) -> Option<Vec<Play>> {
         #[serde(default)]
         is_pfc: bool,
         #[serde(default)]
+        controller_type: String,
+        #[serde(default)]
+        modifiers: Vec<String>,
+        #[serde(flatten)]
+        numbers: Numbers,
+        #[serde(default)]
         section_stats: Vec<Stat>,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Numbers {
+        note_score: i64,
+        sustain_score: i64,
+        combo_score: i64,
+        sp_score: i64,
+        solo_bonus_total: i64,
+        clean_play_bonus: i64,
+        max_streak: u32,
+        excess_hits: u32,
+        sp_phrases_earned: u32,
+        sp_phrases_total: u32,
+        squeezed_notes: u32,
+        frets_ghosted: u32,
+        accent_notes_hit: u32,
+        accent_notes_total: u32,
+        ghost_notes_hit: u32,
+        ghost_notes_total: u32,
+        /// When in the song it was failed; -1 if it wasn't.
+        failed_in_run_time: Option<f64>,
+    }
+    impl Numbers {
+        fn detail(self, controller: &str, instrument: &str, modifiers: Vec<String>) -> Detail {
+            Detail {
+                notes: self.note_score,
+                sustains: self.sustain_score,
+                combo: self.combo_score,
+                sp: self.sp_score,
+                solo: self.solo_bonus_total,
+                clean: self.clean_play_bonus,
+                phrases: (self.sp_phrases_earned, self.sp_phrases_total),
+                streak: self.max_streak,
+                excess: self.excess_hits,
+                ghost_inputs: Some(self.frets_ghosted),
+                squeezes: Some(self.squeezed_notes),
+                ghosts: (self.ghost_notes_hit, self.ghost_notes_total),
+                accents: (self.accent_notes_hit, self.accent_notes_total),
+                controller: match controller {
+                    "Guitar" if instrument.to_lowercase().contains("ghl") => "6Fret".into(),
+                    "Guitar" => "5Fret".into(),
+                    c => c.into(),
+                },
+                modifiers: modifiers.into_iter().filter(|m| m != "None").map(|m| crate::optimal::modifier(&m)).collect(),
+                failed: self.failed_in_run_time.is_some_and(|t| t >= 0.0),
+            }
+        }
     }
     #[derive(Deserialize)]
     struct Stat {
@@ -166,11 +252,11 @@ fn parse(bytes: &[u8]) -> Option<Vec<Play>> {
                 // (Names can be coloured letter by letter.)
                 who: crate::api::strip_tags(&p.profile_name).trim().to_string(),
                 replay: false,
-                instrument: p.instrument,
                 difficulty: p.difficulty,
                 speed: f.playback_speed,
                 sections: p.section_stats.into_iter().map(|s| Section { name: s.section_name, hit: s.notes_hit, notes: s.notes_count }).collect(),
-                outcome: p.score.map(|score| Outcome { score, stars: p.stars, fc: p.is_fc || p.is_pfc, pfc: p.is_pfc }),
+                outcome: p.score.map(|score| Outcome { score, stars: p.stars, fc: p.is_fc || p.is_pfc, pfc: p.is_pfc, detail: Some(p.numbers.detail(&p.controller_type, &p.instrument, p.modifiers)) }),
+                instrument: p.instrument,
             })
             .filter(|p| p.notes() > 0)
             .collect(),
@@ -242,10 +328,12 @@ impl Store {
     /// Keeps the plays that aren't kept yet, and the scores of those kept without one. Whether
     /// there were some.
     fn add(&mut self, found: Vec<Play>) -> bool {
+        // How much is known about a play: nothing, its score, or all of it.
+        let known = |p: &Play| p.outcome.as_ref().map_or(0, |o| 1 + u8::from(o.detail.is_some()));
         let mut new = Vec::new();
         for p in found {
             match self.plays.iter_mut().find(|h| h.same(&p)) {
-                Some(h) if h.outcome.is_none() && p.outcome.is_some() => {
+                Some(h) if known(&p) > known(h) => {
                     h.outcome = p.outcome;
                     new.push(h.clone());
                 }
@@ -574,13 +662,20 @@ mod tests {
         let old = parse(&results("2026-12-01T10:00:00Z", [10, 19], "")).unwrap();
         assert_eq!((old[0].outcome.as_ref(), old[0].accuracy().as_str()), (None, "96.6"));
         assert!(Store::open(Some(file.clone())).add(old));
-        let more = String::from_utf8(results("2026-12-01T10:00:00Z", [10, 19], "")).unwrap().replace(r#""Expert","#, r#""Expert","score":4321,"stars":5,"is_fc":false,"#);
+        let more = String::from_utf8(results("2026-12-01T10:00:00Z", [10, 19], "")).unwrap().replace(
+            r#""Expert","#,
+            r#""Expert","score":4321,"stars":5,"is_fc":false,"controller_type":"Guitar","modifiers":["None","BrutalMode"],"note_score":3000,"clean_play_bonus":21,"max_streak":17,"squeezed_notes":2,"failed_in_run_time":-1,"#,
+        );
         let more = parse(more.as_bytes()).unwrap();
         let mut s = Store::open(Some(file.clone()));
         assert!(s.add(more.clone()) && !s.add(more.clone()));
         let s = Store::open(Some(file));
         assert_eq!(s.plays, more, "one play, with its score");
-        assert_eq!(s.plays[0].outcome, Some(Outcome { score: 4321, stars: 5, fc: false, pfc: false }));
+        let o = s.plays[0].outcome.as_ref().unwrap();
+        assert_eq!((o.score, o.stars, o.fc, o.pfc), (4321, 5, false, false));
+        let d = o.detail.as_ref().unwrap();
+        assert_eq!((d.notes, d.clean, d.streak, d.squeezes, d.failed), (3000, 21, 17, Some(2), false));
+        assert_eq!((d.controller.as_str(), d.modifiers.as_slice()), ("5Fret", &["brutalMode".to_string()][..]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

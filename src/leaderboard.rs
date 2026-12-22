@@ -10,6 +10,8 @@ use crate::trackhash::Computed;
 pub use open_chl_api::Score;
 
 const TOP: u32 = 50;
+/// The slowest and fastest the server knows (it lists only normal speed when not asked for more).
+pub const ANY_SPEED: (Option<u32>, Option<u32>) = (Some(5), Some(5000));
 
 /// The leaderboard API, over Truss's shared HTTP client.
 pub fn ch_api() -> open_chl_api::Api {
@@ -24,8 +26,6 @@ pub struct Track {
     pub difficulty: String,
     /// Hashes to try in order (base64url, no padding): the one Truss worked out, then Encore's.
     pub hashes: Vec<String>,
-    /// Song speed, percent: each speed has a board of its own (100 for the details' section).
-    pub speed: u32,
 }
 
 /// Where a chart's hashes stand.
@@ -36,6 +36,7 @@ pub enum Hashes {
 }
 
 /// Where to read a chart's notes from.
+#[derive(Debug, Clone)]
 pub enum Source {
     /// An Encore .sng (read by byte range).
     Encore(String),
@@ -173,7 +174,7 @@ pub fn tracks(c: &Chart, computed: Option<&Computed>) -> Vec<Track> {
             i => vec![i],
         };
         for k in keys {
-            out.push(Track { instrument: k.to_string(), difficulty: diff.clone(), hashes: hashes.clone(), speed: 100 });
+            out.push(Track { instrument: k.to_string(), difficulty: diff.clone(), hashes: hashes.clone() });
         }
     }
     let inst_order = |k: &str| match k {
@@ -186,8 +187,9 @@ pub fn tracks(c: &Chart, computed: Option<&Computed>) -> Vec<Track> {
     out
 }
 
-/// The top 50 scores at normal speed (as the website shows by default), from the first of the
-/// track's hashes that has any.
+/// The top 50 scores at any speed, from the first of the track's hashes that has any. The server
+/// lists a player once for each speed, but not for a run they've beaten at that speed or a faster
+/// one.
 pub async fn top(track: Track) -> Result<Board, String> {
     let mut last = Ok(Board::default());
     for hash in &track.hashes {
@@ -200,14 +202,15 @@ pub async fn top(track: Track) -> Result<Board, String> {
 }
 
 async fn top_for(hash: &str, track: &Track) -> Result<Board, String> {
-    let q = open_chl_api::ScoresQuery::track(hash, &track.instrument, &track.difficulty).speed(track.speed).top(TOP).sort("score");
+    let mut q = open_chl_api::ScoresQuery::track(hash, &track.instrument, &track.difficulty).top(TOP).sort("score");
+    (q.min_speed, q.max_speed) = ANY_SPEED;
     let r = ch_api().scores(&q).await?;
     let page = r
         .top
         .score_data
         .first()
         .filter(|s| !s.song_hash.is_empty())
-        .map(|s| open_chl_api::site::song_page(&s.song_hash, &track.instrument, &track.difficulty, track.speed, "score"));
+        .map(|s| open_chl_api::site::song_page(&s.song_hash, &track.instrument, &track.difficulty, 100, "score"));
     let mut scores = r.top.score_data;
     scores.truncate(TOP as usize);
     Ok(Board { scores, players: r.summary.total_player_count, page })
@@ -241,7 +244,6 @@ mod tests {
             instrument: "guitar".into(),
             difficulty: "expert".into(),
             hashes: vec!["-Nku724NgARbyAgbfSHvqhPBeskhr5rF-m_FTuv9B5s".into()],
-            speed: 100,
         })
         .await
         .unwrap();
@@ -308,7 +310,7 @@ mod tests {
         let cp = found.expect("couldn't read the .sng");
         let (_, _, h) = cp.tracks.iter().find(|(i, d, _)| i == "guitar" && d == "expert").unwrap();
         assert_eq!(h, "t7PGaIlqeeI0vrzQWVRTS77VVvRS1UDF3vBPGfBXiTM");
-        let b = top(Track { instrument: "guitar".into(), difficulty: "expert".into(), hashes: vec![h.clone()], speed: 100 }).await.unwrap();
+        let b = top(Track { instrument: "guitar".into(), difficulty: "expert".into(), hashes: vec![h.clone()] }).await.unwrap();
         assert!(!b.scores.is_empty());
     }
 }

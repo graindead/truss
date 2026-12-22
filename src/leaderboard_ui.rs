@@ -7,6 +7,7 @@ use crate::players::score_card::{self, Optimal};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::{App, Message, style};
+use open_chl_api::Score;
 use iced::widget::{button, column, container, pick_list, row, scrollable, text};
 use iced::{Alignment, Border, Color, Element, Length, Task, Theme};
 
@@ -40,6 +41,18 @@ fn muted(t: &Theme) -> text::Style {
     text::Style {
         color: Some(style::muted(t)),
     }
+}
+
+/// A run's speed ("125%") in a frame, for one that isn't at normal speed.
+pub fn speed_tag<'a>(speed: u32) -> Element<'a, Message> {
+    container(text(format!("{speed}%")).size(10))
+        .padding([0, 4])
+        .style(|t: &Theme| container::Style {
+            text_color: Some(style::accent(t)),
+            border: Border { color: style::accent(t).scale_alpha(0.6), width: 1.0, radius: 3.0.into() },
+            ..Default::default()
+        })
+        .into()
 }
 
 /// "FC" or "PFC" in a gold frame, or nothing.
@@ -83,10 +96,65 @@ pub struct ScoreCard {
     cover: Option<iced::advanced::image::Id>,
     /// The most points the chart can give.
     optimal: Optimal,
+    /// The chart, when it was looked for (a card that isn't opened from its chart's leaderboard).
+    chart: Option<Option<FoundChart>>,
     /// Stops working it out.
     cancel: Arc<AtomicBool>,
     /// What the last copy or save did.
     pub note: Option<Result<String, String>>,
+}
+
+/// A score's chart, found for its card.
+#[derive(Debug, Clone, Default)]
+pub struct FoundChart {
+    art: Option<iced::widget::image::Handle>,
+    /// Your library's copy, or Encore's.
+    source: Option<leaderboard::Source>,
+}
+
+/// The library chart among these that a score was made on (by its notes), with its details and
+/// cover.
+pub async fn local_copy(candidates: Vec<Arc<crate::library::LocalChart>>, track_hash: String) -> Option<(Arc<Chart>, Option<iced::widget::image::Handle>)> {
+    for c in candidates {
+        let Ok(hashes) = leaderboard::compute(leaderboard::Source::Local(c.path.clone())).await else { continue };
+        if hashes.tracks.iter().any(|(_, _, h)| *h == track_hash) {
+            return tokio::task::spawn_blocking(move || {
+                let (chart, art) = crate::library::details(&c);
+                (Arc::new(chart), art.map(iced::widget::image::Handle::from_bytes))
+            })
+            .await
+            .ok();
+        }
+    }
+    None
+}
+
+/// Encore's chart for a score. The leaderboard's hashes aren't Encore's, so it's matched by
+/// name and charter.
+pub async fn encore_chart(s: Score) -> Option<Arc<Chart>> {
+    let (name, charter) = (crate::strip_tags(&s.name), crate::strip_tags(&s.charter));
+    let found = crate::api::search(name.clone(), crate::api::Common::new(1, None, None, None)).await.ok()?;
+    let same = |a: &Option<String>, b: &str| crate::strip_tags(a.as_deref().unwrap_or("")).eq_ignore_ascii_case(b);
+    found.data.into_iter().find(|c| same(&c.name, &name) && same(&c.charter, &charter))
+}
+
+/// A score's chart: your library's copy, else Encore's.
+async fn find_chart(s: Score, candidates: Vec<Arc<crate::library::LocalChart>>, thumb_px: u32) -> FoundChart {
+    let mut found = FoundChart::default();
+    if let Some((c, art)) = local_copy(candidates, s.track_hash.clone()).await {
+        found = FoundChart { art, source: crate::library::local_path(&c).map(leaderboard::Source::Local) };
+    }
+    if (found.art.is_none() || found.source.is_none())
+        && let Some(c) = encore_chart(s).await
+    {
+        if found.art.is_none()
+            && let Some(md5) = c.album_art_md5.clone()
+        {
+            found.art = crate::api::fetch_album_art(md5, thumb_px).await.ok().map(|(_, full)| iced::widget::image::Handle::from_bytes(full));
+        }
+        found.source = found.source.or_else(|| leaderboard::source(&c)).filter(leaderboard::Source::is_cheap);
+    }
+    found
 }
 
 impl Drop for ScoreCard {
@@ -96,6 +164,16 @@ impl Drop for ScoreCard {
 }
 
 impl ScoreCard {
+    /// Works out the most points its chart can give, if that isn't known yet.
+    fn find_optimal(&self, sources: Vec<leaderboard::Source>) -> Task<Message> {
+        match crate::optimal::key(&self.score) {
+            Some(k) if self.optimal == Optimal::Working => {
+                Task::perform(crate::optimal::find(self.score.clone(), sources, self.cancel.clone()), move |o| Message::OptimalFound(k.clone(), o))
+            }
+            _ => Task::none(),
+        }
+    }
+
     /// The `n`th drawing is ready (not always in order: an older one is passed over).
     pub fn drawn(&mut self, n: u32, p: Option<Arc<score_card::Picture>>) {
         if n < self.drawn {
@@ -139,7 +217,7 @@ impl App {
     }
 
     /// The hashes Truss worked out for a chart, if it has.
-    fn computed_hashes(&self, c: &Chart) -> Option<&crate::trackhash::Computed> {
+    pub fn computed_hashes(&self, c: &Chart) -> Option<&crate::trackhash::Computed> {
         match self.hashes.get(&c.md5) {
             Some(Hashes::Done(Ok(cp))) => Some(cp),
             _ => None,
@@ -315,6 +393,9 @@ impl App {
             let mut who = row![text(s.username.clone()).size(12).wrapping(text::Wrapping::None)]
                 .spacing(6)
                 .align_y(Alignment::Center);
+            if s.speed != 100 && s.speed > 0 {
+                who = who.push(speed_tag(s.speed));
+            }
             if !s.modifiers.is_empty() {
                 who = who.push(text(s.modifiers.join(", ")).size(10).style(muted).wrapping(text::Wrapping::None));
             }
@@ -352,7 +433,7 @@ impl App {
             container(list)
         };
 
-        // The player count covers every speed and modifier, the list only normal runs.
+        // The player count covers every modifier, the list only runs without.
         let players = format!(
             "Top {} · {} {} on all modes",
             board.scores.len(),
@@ -369,22 +450,68 @@ impl App {
     }
 
     /// Shows a score's card, and works out the chart's optimal score for it.
-    pub fn open_score(&mut self, score: open_chl_api::Score) -> Task<Message> {
+    pub fn open_score(&mut self, score: Score) -> Task<Message> {
+        let sources = self.score_sources();
+        self.show_score(score, Some(sources))
+    }
+
+    /// Shows the card of a score from a player's stats, and looks for its chart.
+    pub fn open_players_score(&mut self, score: Score) -> Task<Message> {
+        let id = score.score_id;
+        let candidates = self.named_like(&score);
+        let find = Task::perform(find_chart(score.clone(), candidates, self.thumb_px()), move |f| Message::ScoreChart(id, f));
+        let show = self.show_score(score, None);
+        Task::batch([show, find])
+    }
+
+    /// The library's charts with a score's song name (a few at most).
+    pub fn named_like(&self, s: &Score) -> Vec<Arc<crate::library::LocalChart>> {
+        let name = crate::strip_tags(&s.name);
+        self.catalog.iter().filter(|c| crate::strip_tags(&c.name).eq_ignore_ascii_case(&name)).take(8).cloned().collect()
+    }
+
+    /// The open card's place on its leaderboard was looked up.
+    pub fn score_place(&mut self, id: u64, place: Option<u32>) -> Task<Message> {
+        match self.score_card.as_mut().filter(|c| c.score.score_id == id && place.is_some()) {
+            Some(card) => {
+                card.score.placement = place;
+                self.draw_score()
+            }
+            None => Task::none(),
+        }
+    }
+
+    /// The open card's chart was looked for: its cover, and the best score on it.
+    pub fn score_chart(&mut self, id: u64, found: FoundChart) -> Task<Message> {
+        let Some(card) = self.score_card.as_mut().filter(|c| c.score.score_id == id) else { return Task::none() };
+        let sources = found.source.clone().into_iter().collect();
+        card.chart = Some(Some(found));
+        let find = card.find_optimal(sources);
+        Task::batch([self.draw_score(), find])
+    }
+
+    /// Opens a score's card. `sources`: where to read its chart, or None while that's looked for.
+    fn show_score(&mut self, mut score: Score, sources: Option<Vec<leaderboard::Source>>) -> Task<Message> {
+        score.placement = None;
         let key = crate::optimal::key(&score);
         let optimal = match &key {
             Some(k) => self.optimal_scores.get(k).map_or(Optimal::Working, |o| Optimal::Found(*o)),
             None => Optimal::Unknown,
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let find = match key {
-            Some(k) if optimal == Optimal::Working => {
-                let sources = self.score_sources();
-                Task::perform(crate::optimal::find(score.clone(), sources, cancel.clone()), move |o| Message::OptimalFound(k.clone(), o))
-            }
-            _ => Task::none(),
+        let chart = sources.is_none().then_some(None);
+        let card = ScoreCard { score, picture: None, drawing: 0, drawn: 0, cover: None, optimal, chart, cancel: Arc::default(), note: None };
+        let find = sources.map_or_else(Task::none, |s| card.find_optimal(s));
+        // The place at the run's speed and modifiers: a leaderboard's list has every speed. (Runs that were never
+        // submitted have no player number.)
+        let s = &card.score;
+        let place = if s.account_id > 0 && !s.track_hash.is_empty() {
+            let id = s.score_id;
+            Task::perform(crate::players::place_of(s.clone()), move |p| Message::ScorePlace(id, p))
+        } else {
+            Task::none()
         };
-        self.score_card = Some(ScoreCard { score, picture: None, drawing: 0, drawn: 0, cover: None, optimal, cancel, note: None });
-        Task::batch([self.draw_score(), find])
+        self.score_card = Some(card);
+        Task::batch([self.draw_score(), find, place])
     }
 
     /// Where to read the chart whose leaderboard is showing.
@@ -404,6 +531,9 @@ impl App {
             Some(crate::Art::Ready { thumb, full }) => Some(full.as_ref().unwrap_or(thumb).clone()),
             _ => None,
         };
+        if let Some(found) = self.score_card.as_ref().and_then(|c| c.chart.as_ref()) {
+            return found.as_ref()?.art.clone();
+        }
         match self.screen {
             crate::Screen::Library => self.lib_details.as_ref()?.art.clone(),
             crate::Screen::Watched => {
@@ -443,7 +573,7 @@ impl App {
         let draw = move || {
             let art = score_card::Art {
                 cover: cover.and_then(|c| pixels(&c)),
-                crown: (s.is_fc || s.is_pfc).then(|| crate::ch_sprites::crown(s.is_pfc)).flatten(),
+                crown: score_card::crown(&s, o).and_then(crate::ch_sprites::crown),
             };
             score_card::draw(&s, o, &art, colors).map(Arc::new)
         };
@@ -505,10 +635,13 @@ impl App {
         let ready = matches!(card.picture, Some(Some(_)));
         let buttons = row![
             note.size(12).width(Length::Fill),
-            button(text("Copy").size(13)).padding([6, 14]).style(style::secondary).on_press_maybe(ready.then_some(Message::CopyScore)),
-            button(text("Save as PNG").size(13)).padding([6, 14]).on_press_maybe(ready.then_some(Message::SaveScore)),
-            button(text("Close").size(13)).padding([6, 14]).style(style::secondary).on_press(Message::CloseScore),
         ]
+        .push(crate::players::stats::link(&card.score).map(|u| button(text("Leaderboard page ↗").size(13)).padding([6, 14]).style(style::secondary).on_press(Message::OpenUrl(u))))
+        .extend([
+            button(text("Copy").size(13)).padding([6, 14]).style(style::secondary).on_press_maybe(ready.then_some(Message::CopyScore)).into(),
+            button(text("Save as PNG").size(13)).padding([6, 14]).on_press_maybe(ready.then_some(Message::SaveScore)).into(),
+            button(text("Close").size(13)).padding([6, 14]).style(style::secondary).on_press(Message::CloseScore).into(),
+        ])
         .spacing(8)
         .align_y(Alignment::Center);
         let panel = container(column![picture, buttons].spacing(10).width(width)).padding(10).style(style::panel_solid);

@@ -12,6 +12,12 @@ const HARMLESS: [&str; 10] = [
     "allStrums", "allTaps", "HOPOsToTaps", "strumlessHopos", "noFretGhosting", "droplessSustains", "lightsOut", "brutalMode", "mirrorMode", "precisionMode",
 ];
 
+/// A modifier as the server names it, from the game's own results.
+pub fn modifier(name: &str) -> String {
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    HARMLESS.iter().find(|h| plain(h) == plain(name)).map_or(name, |h| h).to_string()
+}
+
 /// How CHOpt is asked about the part a score was made on. None for parts it doesn't do (drums,
 /// 6 fret), speeds it doesn't, and modifiers that change the notes.
 fn options(s: &Score) -> Option<Options> {
@@ -45,6 +51,8 @@ fn options(s: &Score) -> Option<Options> {
 pub type Key = (String, String, String, u32, bool);
 
 pub fn key(s: &Score) -> Option<Key> {
+    // (The chart is found by it.)
+    (!s.track_hash.is_empty()).then_some(())?;
     let o = options(s)?;
     Some((s.track_hash.clone(), s.instrument.clone(), s.difficulty.clone(), o.speed, o.precision))
 }
@@ -85,12 +93,14 @@ mod tests {
 
     #[test]
     fn only_for_parts_and_modifiers_chopt_does() {
-        let s = Score { instrument: "guitar".into(), difficulty: "expert".into(), speed: 150, ..Default::default() };
+        let s = Score { track_hash: "h".into(), instrument: "guitar".into(), difficulty: "expert".into(), speed: 150, ..Default::default() };
         let some = |s: &Score| key(s).is_some();
         let with = |m: &str| Score { modifiers: vec![m.into()], ..s.clone() };
         assert!(some(&s) && some(&with("mirrorMode")));
         assert_eq!(options(&with("precisionMode")).map(|o| (o.precision, o.speed)), Some((true, 150)));
         assert_ne!(key(&s), key(&with("precisionMode")));
+        assert!(!some(&Score { track_hash: String::new(), ..s.clone() }));
+        assert_eq!((modifier("BrutalMode"), modifier("Note Shuffle")), ("brutalMode".into(), "Note Shuffle".into()));
         assert!(!some(&with("noteShuffle")) && !some(&with("modFull")));
         assert!(!some(&Score { instrument: "prodrums".into(), ..s.clone() }));
         assert!(!some(&Score { speed: 101, ..s }));

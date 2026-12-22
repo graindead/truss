@@ -559,7 +559,7 @@ mod tests {
     use super::*;
 
     fn track(i: &str, d: &str) -> leaderboard::Track {
-        leaderboard::Track { instrument: i.into(), difficulty: d.into(), hashes: vec!["worked-out".into(), "encores".into()], speed: 100 }
+        leaderboard::Track { instrument: i.into(), difficulty: d.into(), hashes: vec!["worked-out".into(), "encores".into()] }
     }
 
     #[test]

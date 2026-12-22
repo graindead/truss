@@ -57,13 +57,13 @@ impl Run<'_> {
             // The chart's own tier, when it was played at another speed.
             "chartTier": self.rating.filter(|_| s.speed != 100).map(|m| m.rating.tier),
             "harderThan": self.rating.map(|_| self.pct), "byHash": self.rating.map(|m| m.by_hash),
-            "url": link(s),
+            "url": link(s), "id": s.score_id,
         })
     }
 }
 
 /// The song's leaderboard page, when every part of the address is well formed.
-pub(super) fn link(s: &Score) -> Option<String> {
+pub fn link(s: &Score) -> Option<String> {
     let hash_ok = s.song_hash.len() == 43 && s.song_hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     (hash_ok && open_chl_api::INSTRUMENTS.contains(&s.instrument.as_str()) && open_chl_api::DIFFICULTIES.contains(&s.difficulty.as_str()))
         .then(|| open_chl_api::site::song_page(&s.song_hash, &s.instrument, &s.difficulty, s.speed, "score"))

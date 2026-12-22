@@ -567,14 +567,52 @@ fn highway_picture(install: &std::path::Path, name: &str) -> Option<RgbaImage> {
     game_texture(install, "highways", name)
 }
 
-/// The crown the game shows for a full combo, or a perfect one, without the empty space around
-/// it. None without Clone Hero's files.
-pub fn crown(perfect: bool) -> Option<RgbaImage> {
-    let img = game_texture(&find_install()?, "crowns", if perfect { "PFC_Crown" } else { "GoldCrown" })?;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Crown {
+    Full,
+    Perfect,
+    /// Those with the most points the chart can give: the game has none for them, so they're its
+    /// own two in purple and cyan.
+    OptimalFull,
+    OptimalPerfect,
+}
+
+/// The crown the game shows for a full combo, without the empty space around it. None without
+/// Clone Hero's files.
+pub fn crown(kind: Crown) -> Option<RgbaImage> {
+    let mut img = game_texture(&find_install()?, "crowns", if matches!(kind, Crown::Full | Crown::OptimalFull) { "GoldCrown" } else { "PFC_Crown" })?;
+    if matches!(kind, Crown::OptimalFull | Crown::OptimalPerfect) {
+        img.pixels_mut().for_each(purple_and_cyan);
+    }
     let seen = || img.enumerate_pixels().filter(|(_, _, p)| p[3] > 8);
     let (left, right) = (seen().map(|p| p.0).min()?, seen().map(|p| p.0).max()?);
     let (top, bottom) = (seen().map(|p| p.1).min()?, seen().map(|p| p.1).max()?);
     Some(image::imageops::crop_imm(&img, left, top, right - left + 1, bottom - top + 1).to_image())
+}
+
+/// A crown's metal (the perfect one's cyan, the other's gold) as purple and its gems (pink, red)
+/// as cyan. The white round the gems stays.
+fn purple_and_cyan(p: &mut image::Rgba<u8>) {
+    let [r, g, b] = [p[0], p[1], p[2]].map(|v| v as f32 / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    if max - min <= 0.0 {
+        return;
+    }
+    let sat = (max - min) / max;
+    let (hue, sat, light) = if r < g && r < b {
+        (268.0, sat * 0.8, max)
+    } else if g - b > (r - b) * 0.35 {
+        // The gold's yellow and orange sides are equally bright: their green tells them apart.
+        (268.0, sat * 0.9, (g * 1.2).min(1.0))
+    } else if sat > 0.25 {
+        (185.0, sat, max)
+    } else {
+        return;
+    };
+    for (i, n) in [5.0f32, 3.0, 1.0].into_iter().enumerate() {
+        let k = (n + hue / 60.0) % 6.0;
+        p[i] = (light * (1.0 - sat * k.min(4.0 - k).clamp(0.0, 1.0)) * 255.0).round() as u8;
+    }
 }
 
 /// One of the game's pictures as it is, kept (in this folder of the cache) after the first read.
@@ -1295,6 +1333,31 @@ pub fn demo_tracks() -> (RenderTrack, RenderTrack) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_optimal_crowns_are_purple_and_cyan() {
+        let of = |c: [u8; 4]| {
+            let mut p = image::Rgba(c);
+            purple_and_cyan(&mut p);
+            p.0
+        };
+        let [r, g, b, a] = of([14, 234, 246, 200]);
+        assert!(b == 246 && b > r && r > g && a == 200, "{r} {g} {b} {a}");
+        let [r, g, b, _] = of([255, 0, 160, 255]);
+        assert!(b == 255 && b > g && g > r + 80, "{r} {g} {b}");
+        // The other crown: its two golds stay apart, and its red gem is cyan.
+        let (yellow, orange) = (of([255, 205, 50, 255]), of([255, 160, 30, 255]));
+        for [r, g, b, _] in [yellow, orange] {
+            assert!(b > r && r > g, "{r} {g} {b}");
+        }
+        assert!(yellow[2] > orange[2] + 30);
+        let [r, g, b, _] = of([236, 32, 40, 255]);
+        assert!(b > g && g > r + 80, "{r} {g} {b}");
+        // White, grey and nothing stay as they are.
+        for c in [[255, 255, 255, 255], [190, 188, 189, 255], [0; 4]] {
+            assert_eq!(of(c), c);
+        }
+    }
 
     /// Network (first run): the sprites download, and a profile's colours end up in them.
     #[test]
