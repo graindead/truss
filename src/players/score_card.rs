@@ -89,8 +89,8 @@ fn parts(s: &Score) -> [(&'static str, i64); 6] {
     ]
 }
 
-/// Draws a score's card.
-pub fn draw(s: &Score, k: Colors) -> Option<Picture> {
+/// Draws a score's card, with the most points the chart can give when that's known.
+pub fn draw(s: &Score, optimal: Option<i64>, k: Colors) -> Option<Picture> {
     use Align::{Left, Right};
     let shown = |t: &str, or: &str| match strip_tags(t) {
         t if t.trim().is_empty() || is_hidden(&t) => or.to_string(),
@@ -140,8 +140,16 @@ pub fn draw(s: &Score, k: Colors) -> Option<Picture> {
     // The score, and how good it was.
     let (x, right) = (LEFT + 33.0, W - 33.0);
     let w = right - x;
-    c.text("SCORE", x, 54.0, 15.0, true, k.muted, 200.0, Left);
-    c.text(&thousands(s.total_score), x, 116.0, 62.0, true, k.text, 440.0, Left);
+    // (A little higher when there's an optimal score to come under it.)
+    let lift = if crate::optimal::possible(s) { 14.0 } else { 0.0 };
+    c.text("SCORE", x, 54.0 - lift, 15.0, true, k.muted, 200.0, Left);
+    c.text(&thousands(s.total_score), x, 116.0 - lift, 62.0, true, k.text, 440.0, Left);
+    // (A few perfect runs are up to 6 points over what CHOpt works out.)
+    match optimal {
+        Some(o) if s.total_score >= o => c.text("OPTIMAL SCORE", x, 132.0, 18.0, true, GOLD, 440.0, Left),
+        Some(o) => c.text(&format!("Optimal {}", thousands(o)), x, 132.0, 18.0, false, k.muted, 440.0, Left),
+        None => 0.0,
+    };
     // (One line up without a full combo to show.)
     let fc = s.is_fc || s.is_pfc;
     let up = if fc { 0.0 } else { 28.0 };
@@ -225,8 +233,13 @@ mod tests {
     /// that every score's parts add up, and saves a few cards next to it.
     #[test]
     fn draws_scores() {
-        let (w, h, px) = draw(&Score::default(), Colors::KUSHA).unwrap();
+        let (w, h, px) = draw(&Score::default(), None, Colors::KUSHA).unwrap();
         assert_eq!((w, h, px.len()), (2400, 1090, 2400 * 1090 * 4));
+        // One that's the best there is says so, in gold.
+        let s = Score { total_score: 100, instrument: "guitar".into(), difficulty: "expert".into(), ..Default::default() };
+        let gold = |o| draw(&s, Some(o), Colors::KUSHA).unwrap().2.chunks(4).filter(|p| p[..3] == GOLD).count();
+        assert!(gold(100) > 100 && gold(94) == gold(100));
+        assert_eq!(gold(101), 0);
         let Ok(file) = std::env::var("TRUSS_TEST_SCORES") else { return };
         let p: super::super::fetch::Player = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         for s in p.scores.iter().filter(|s| !s.instrument.contains("drums")) {
@@ -236,7 +249,7 @@ mod tests {
         let picks = [find(&|s| s.is_pfc && s.solo_score > 0), find(&|s| !s.is_fc && s.modifiers.len() > 1), p.scores.iter().max_by_key(|s| s.name.len())];
         for (i, s) in picks.into_iter().flatten().enumerate() {
             let out = std::path::Path::new(&file).with_file_name(format!("score-{i}.png"));
-            save(draw(s, Colors::from_theme(&crate::themes::scallop_theme())).unwrap(), &out).unwrap();
+            save(draw(s, Some(s.total_score + if s.is_pfc { 0 } else { 12_345 }), Colors::from_theme(&crate::themes::scallop_theme())).unwrap(), &out).unwrap();
             println!("SAVED {}", out.display());
         }
     }

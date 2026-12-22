@@ -153,6 +153,11 @@ fn read_files(folders: &[PathBuf]) -> Option<HashMap<Md5Sum, Chart>> {
     Some(all)
 }
 
+/// `notes_md5` as the game's results write it: in capitals.
+pub fn notes_md5_text(c: &LocalChart) -> Option<String> {
+    Some(notes_md5(c)?.iter().map(|b| format!("{b:02X}")).collect())
+}
+
 /// The MD5 of a chart's notes file.
 fn notes_md5(c: &LocalChart) -> Option<Md5Sum> {
     let name = c.chart_file.as_ref()?;

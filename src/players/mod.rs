@@ -2,7 +2,7 @@
 //! players side by side. The fetching, ratings and maths are ported from Truss Stats.
 
 pub(crate) mod card_png;
-mod fetch;
+pub(crate) mod fetch;
 mod places;
 mod plays;
 mod ratings;

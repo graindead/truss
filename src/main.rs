@@ -54,6 +54,7 @@ mod players;
 mod profile_editor;
 mod similar;
 mod tools_ui;
+mod optimal;
 mod path_ui;
 mod patterns;
 mod packs;
@@ -66,6 +67,8 @@ mod color_profile;
 mod scores;
 mod library_fretwork;
 mod local_scores;
+mod replays;
+mod sections;
 mod game_time;
 
 /// A scratch folder for tests (under `target`, not the system's shared temp folder).
@@ -97,6 +100,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const SEARCH_ID: &str = "search";
+const LIB_DETAILS_ID: &str = "library-details";
 const BOLD: Font = Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT };
 
 /// TRUSS_LOG=<level> prints library log messages (e.g. the graphics backend's) to stderr.
@@ -338,6 +342,14 @@ impl std::fmt::Display for GraphInst {
     }
 }
 
+/// What shows under an open library chart's graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibTab {
+    Leaderboard,
+    Missed,
+    Patterns,
+}
+
 /// A library chart opened on the Library page (`chart` once its song.ini is read).
 struct LibDetails {
     path: PathBuf,
@@ -349,6 +361,10 @@ struct LibDetails {
     /// How much of its Expert guitar notes each named pattern takes up (`patterns::Pattern::ALL`
     /// order), once read; none if it has no such track.
     patterns: Option<patterns::Shares>,
+    /// MD5 of its notes file, in capitals (how the game's results name it), once read.
+    notes_md5: Option<String>,
+    /// Where its sections start.
+    starts: sections::Starts,
 }
 
 /// A rescan asked of Clone Hero through FST (see `fst`).
@@ -446,6 +462,8 @@ struct App {
     boards: HashMap<leaderboard::Track, Result<leaderboard::Board, String>>,
     /// The leaderboard score whose card is open.
     score_card: Option<leaderboard_ui::ScoreCard>,
+    /// The optimal scores worked out so far.
+    optimal_scores: HashMap<optimal::Key, i64>,
     /// The leaderboard last picked (instrument, difficulty), kept as you move between charts.
     board_pick: Option<(String, String)>,
     /// Leaderboard hashes Truss worked out from charts' notes, by chart md5.
@@ -476,6 +494,9 @@ struct App {
     scan_full: bool,
     /// The library chart whose details are open on the Library page.
     lib_details: Option<LibDetails>,
+    lib_tab: LibTab,
+    /// The open library chart's "more" menu is open.
+    lib_more: bool,
     /// The instrument picked for the Library details' difficulty graph.
     lib_graph_inst: Option<String>,
     /// The open Library chart's Delete was clicked once (its path): the next click deletes it.
@@ -506,6 +527,9 @@ struct App {
     local_scores: Option<Arc<local_scores::LocalScores>>,
     local_scores_for: Option<(u64, local_scores::Stamp)>,
     local_scores_busy: bool,
+    /// Your plays kept section by section, and how the open chart's are shown.
+    section_plays: Arc<sections::Plays>,
+    sections_view: sections::View,
     scores_asked: Option<std::time::Instant>,
     /// Fretwork tiers of the library's charts, the catalog they're for (its `catalog_rev`), and
     /// how far rating them is.
@@ -623,7 +647,9 @@ enum Message {
     FindScores(String),
     /// A leaderboard score was clicked: show its card. Then its picture (with its score id).
     OpenScore(Box<open_chl_api::Score>),
-    ScoreDrawn(u64, Option<Arc<players::score_card::Picture>>),
+    OptimalFound(optimal::Key, Option<i64>),
+    /// The card's picture, and whether it has the optimal score.
+    ScoreDrawn(u64, bool, Option<Arc<players::score_card::Picture>>),
     SaveScore,
     CopyScore,
     /// What copying or saving a card did (its score id; None: not saved after all).
@@ -670,7 +696,13 @@ enum Message {
     OpenUrl(String),
     LibraryScan(library::ScanEvent),
     /// A library chart's details were read (its folder, the chart, its album art).
-    LibraryDetails(PathBuf, Arc<Chart>, Option<image::Handle>, Option<patterns::Shares>),
+    LibraryDetails(PathBuf, Arc<Chart>, Option<image::Handle>, (Option<patterns::Shares>, sections::Starts), Option<String>),
+    SectionPlays(Arc<sections::Plays>),
+    /// The replays were read; the plays kept, when some were new.
+    ReplaysRead(Option<Arc<sections::Plays>>),
+    LibraryTab(LibTab),
+    LibraryMore,
+    Sections(sections::Msg),
     /// Preview the library chart whose details are open.
     OpenLocalPreview,
     /// The open Library chart's Delete button (once to arm, again to send it to the Recycle Bin).
@@ -1064,6 +1096,7 @@ impl App {
             fw: Default::default(),
             boards: HashMap::new(),
             score_card: None,
+            optimal_scores: HashMap::new(),
             board_pick: None,
             hashes: HashMap::new(),
             library: HashMap::new(),
@@ -1079,6 +1112,8 @@ impl App {
             library_scan_expected: None,
             library_scan_handle: None,
             scan_full: false,
+            lib_tab: if settings.show_leaderboard { LibTab::Leaderboard } else { LibTab::Missed },
+            lib_more: false,
             lib_details: None,
             lib_graph_inst: None,
             lib_confirm_delete: None,
@@ -1103,6 +1138,8 @@ impl App {
             local_scores: None,
             local_scores_for: None,
             local_scores_busy: false,
+            section_plays: Arc::default(),
+            sections_view: Default::default(),
             catalog_stale: false,
             library_error: None,
             library_notice: None,
@@ -1258,6 +1295,7 @@ impl App {
         let tools = Subscription::batch([
             if self.screen == Screen::Tools { self.tools_page.subscription(self.settings.preview_fps).map(Message::ToolsPage) } else { Subscription::none() },
             self.tools_page.background().map(Message::ToolsPage),
+            Subscription::run(sections::watch).map(Message::SectionPlays),
             if self.notices.done > 0 {
                 iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::NoticeTick)
             } else {
@@ -1570,28 +1608,23 @@ impl App {
             return close;
         };
         let path = c.path.clone();
-        self.lib_details = Some(LibDetails { path: path.clone(), hash: c.chart_hash.clone(), length: c.song_length_ms, chart: None, art: None, patterns: None });
+        self.lib_details = Some(LibDetails { path: path.clone(), hash: c.chart_hash.clone(), length: c.song_length_ms, chart: None, art: None, patterns: None, notes_md5: None, starts: Vec::new() });
+        self.sections_view.reset();
+        self.lib_more = false;
+        // From the top, however far down the last chart was scrolled.
+        let top = iced::widget::operation::snap_to(LIB_DETAILS_ID, scrollable::RelativeOffset::START);
         let read = Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let (chart, art) = library::details(&c);
-                    (Arc::new(chart), art.map(image::Handle::from_bytes), patterns::for_local_chart(&c.path))
+                    (Arc::new(chart), art.map(image::Handle::from_bytes), patterns::for_local_chart(&c.path), local_scores::notes_md5_text(&c))
                 })
                 .await
-                .unwrap_or_else(|_| (Arc::new(Chart::default()), None, None))
+                .unwrap_or_else(|_| (Arc::new(Chart::default()), None, Default::default(), None))
             },
-            move |(chart, art, found)| Message::LibraryDetails(path.clone(), chart, art, found),
+            move |(chart, art, found, md5)| Message::LibraryDetails(path.clone(), chart, art, found, md5),
         );
-        Task::batch([close, read])
-    }
-
-    /// Height of the details below the open row: taller while an expanded preview shows.
-    fn library_details_height(&self) -> f32 {
-        let previewing = self.preview.as_ref().filter(|p| p.md5.starts_with(library::LOCAL_MD5));
-        let expanded = previewing.is_some_and(|p| p.expanded());
-        // A preview's controls are a row taller than the art they replace (its practice row).
-        let practice = if previewing.is_some() { 36.0 } else { 0.0 };
-        (if expanded { 660.0 } else { 440.0 }) + practice
+        Task::batch([close, top, read])
     }
 
     /// How often the open library chart has been played on this computer, and about how long
@@ -1606,74 +1639,149 @@ impl App {
         Some(if d.length > 0 { format!("{times}  ·  {}", api::play_time(u64::from(plays) * d.length)) } else { times })
     }
 
-    /// The details below the open row on the Library page.
+    /// The open library chart: what it is, its graph, then a tab of the rest.
     fn library_details_view(&self) -> Option<Element<'_, Message>> {
         let d = self.lib_details.as_ref()?;
         if self.library_page.open_chart() != Some(&d.path) {
             return None;
         }
-        let Some(c) = d.chart.as_deref() else {
-            return Some(center(text("Reading the chart…").size(13)).into());
+        let split = library_ui::split(self.win.width);
+        let back = (!split).then(|| {
+            button(text("‹ Back").size(13)).padding([6, 12]).style(style::secondary).on_press(Message::LibraryPage(library_ui::Msg::Close))
+        });
+        const PAD: f32 = 20.0;
+        const BAR: f32 = 16.0;
+        let pane = if split { self.win.width - library_ui::list_width(self.win.width) - 1.0 } else { self.win.width };
+        let inner = pane - PAD * 2.0 - BAR;
+        let body: Element<'_, Message> = match d.chart.as_ref() {
+            None => column![].push(back).push(text("Reading the chart…").size(13).style(style::muted_text)).spacing(12).into(),
+            Some(c) => {
+                let tab = |label: &'static str, t: LibTab| style::tab(label, self.lib_tab == t, 13, Message::LibraryTab(t));
+                let shown: Element<'_, Message> = match self.lib_tab {
+                    LibTab::Leaderboard => self.leaderboard_body(c, false),
+                    LibTab::Missed => self
+                        .sections_view(d.notes_md5.as_ref(), &d.starts)
+                        .unwrap_or_else(|| text("No plays recorded yet").size(12).style(style::muted_text).into()),
+                    LibTab::Patterns => pattern_table(d.patterns.as_ref()),
+                };
+                column![]
+                    .push(back)
+                    .push(self.library_header(d, c, inner))
+                    .push(self.library_graph(c, 150.0))
+                    .push(column![
+                        row![tab("Leaderboard", LibTab::Leaderboard), tab("Missed notes", LibTab::Missed), tab("Patterns", LibTab::Patterns)].spacing(16),
+                        style::divider(false),
+                    ])
+                    .push(container(shown).max_width(860))
+                    .spacing(14)
+                    .into()
+            }
         };
-        let expanded = self.preview.as_ref().is_some_and(|p| p.md5 == c.md5 && p.expanded());
-        // The preview's highway is square like the album art it replaces (bigger when expanded).
-        let left_w: f32 = if expanded { 520.0 } else { 300.0 };
-        let h = self.library_details_height() - 24.0;
+        Some(
+            scrollable(container(body).width(Length::Fill).padding([16.0, PAD]))
+                .id(LIB_DETAILS_ID)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        )
+    }
+
+    /// The top of an open library chart: its art (or the preview playing), what it is, and what
+    /// can be done with it. `inner`: the room there is.
+    fn library_header<'a>(&'a self, d: &'a LibDetails, c: &'a Arc<Chart>, inner: f32) -> Element<'a, Message> {
+        const GAP: f32 = 20.0;
+        const TIERS: f32 = 320.0;
         let previewing = self.preview.as_ref().filter(|p| p.md5 == c.md5);
+        // The preview's highway is square like the art it replaces, and bigger.
+        let left_w: f32 = match previewing {
+            Some(p) if p.expanded() => inner.min(620.0),
+            Some(_) => 340.0,
+            None => 200.0,
+        };
         let left: Element<'_, Message> = match (previewing, &d.art) {
             (Some(p), _) => p.view(left_w).map(Message::Preview),
             (None, Some(art)) => image(art.clone()).width(left_w).height(left_w).into(),
-            (None, None) => container(center(text("No album art").size(13))).width(left_w).height(left_w).style(style::panel).into(),
+            (None, None) => container(center(text("No album art").size(13).style(style::muted_text))).width(left_w).height(left_w).style(style::panel).into(),
         };
 
         let raw = |o: &Option<String>| o.clone().unwrap_or_default();
+        // Values on one line with dots between, leaving out what the chart doesn't say.
+        let line = |parts: Vec<Element<'a, Message>>| {
+            let mut r = row![].spacing(6).align_y(Alignment::Center);
+            for (i, p) in parts.into_iter().enumerate() {
+                if i > 0 {
+                    r = r.push(text("·").size(13).style(style::muted_text));
+                }
+                r = r.push(p);
+            }
+            r.wrap()
+        };
+        let links = |vs: Vec<String>, size: u32| vs.into_iter().filter(|v| !strip_tags(v).is_empty()).map(|v| search_link(v, size)).collect::<Vec<_>>();
+        let quiet = |s: String| -> Element<'a, Message> { text(s).size(13).style(style::muted_text).into() };
+        // The difficulties go beside the rest where there's room, else under it.
+        let beside = inner - left_w - GAP;
+        let (stacked, wide) = (beside < 280.0, beside >= 300.0 + GAP + TIERS);
+        let info_w = if stacked { inner } else { beside };
+        // The longest names get lines of their own where they'd wrap.
+        let tight = info_w < 400.0;
+        let mut about = links(vec![raw(&c.genre), raw(&c.year)], 13);
+        let (mut names, mut album) = (vec![links(vec![raw(&c.artist), raw(&c.charter)], 15)], links(vec![raw(&c.album)], 13));
+        if tight {
+            names = names.remove(0).into_iter().map(|n| vec![n]).collect();
+        } else {
+            about.splice(0..0, album.drain(..));
+        }
+        let length = c.length_str();
+        if !length.is_empty() {
+            about.push(quiet(length));
+        }
+
         let is_sng = d.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("sng"));
         let open_path = if is_sng { d.path.parent().map(PathBuf::from).unwrap_or_default() } else { d.path.clone() };
+        // Like Browse's: a second click confirms, and it goes to the Recycle Bin.
+        let armed = self.lib_confirm_delete.as_ref() == Some(&d.path);
+        let menu = self.lib_more.then(|| {
+            container(
+                button(text(if armed { "Confirm: move to Recycle Bin" } else { "Delete" }).size(13).wrapping(text::Wrapping::None))
+                    .width(Length::Fill)
+                    .padding([7, 12])
+                    .style(move |t: &Theme, s| if armed { button::danger(t, s) } else { style::subtle_item(t, s) })
+                    .on_press(Message::DeleteLibraryChart),
+            )
+            .width(Length::Fill)
+            .padding(4)
+            .style(style::panel_solid)
+            .into()
+        });
+        let more = button(text("•••").size(12)).padding([8, 12]).style(style::quiet_button(self.lib_more)).on_press(Message::LibraryMore);
         let buttons = row![
-            button(text(if previewing.is_some() { "Stop preview" } else { "Preview" }).size(14))
-                .padding([8, 16])
+            button(text(if previewing.is_some() { "Stop preview" } else { "Preview" }).size(13))
+                .padding([7, 16])
                 .style(button::primary)
                 .on_press(if previewing.is_some() { Message::Preview(preview_panel::Msg::Close) } else { Message::OpenLocalPreview }),
-            button(text("Open folder").size(14)).padding([8, 16]).style(style::secondary).on_press(Message::OpenPath(open_path)),
-            {
-                // Like Browse's: a second click confirms, and it goes to the Recycle Bin.
-                let armed = self.lib_confirm_delete.as_ref() == Some(&d.path);
-                button(text(if armed { "Confirm" } else { "Delete" }).size(14))
-                    .padding([8, 16])
-                    .style(move |t: &Theme, s| if armed { button::danger(t, s) } else { button::secondary(t, s) })
-                    .on_press(Message::DeleteLibraryChart)
-            },
+            button(text("Open folder").size(13)).padding([7, 14]).style(style::secondary).on_press(Message::OpenPath(open_path)),
+            drop_down::DropDown::new(more, menu).min_width(220.0).max_height(120.0).on_dismiss(Message::LibraryMore),
         ]
         .spacing(8)
-        .wrap()
-        .vertical_spacing(8);
-        let delete_note = (self.lib_confirm_delete.as_ref() == Some(&d.path)).then(|| text("Click again to move it to the Recycle Bin.").size(11));
-        let middle = scrollable(
+        .align_y(Alignment::Center);
+
+        let tiers = |w: f32| container(self.difficulty_rows(c, w)).width(w);
+        let info = column![
             column![
-                column![
-                    container(rich::view(c.name.as_deref().unwrap_or(""), 19, BOLD, None)).clip(true),
-                    search_link(raw(&c.artist), 15),
-                ]
-                .spacing(2),
-                column![chart_meta(c)].push(self.times_played(d).map(|t| meta_line("Played", text(t).size(13).into()))).spacing(4),
-                column![buttons].push(delete_note).spacing(4),
-                // The column's width less the scrollbar's gap.
-                self.difficulty_rows(c, 330.0 - 12.0),
-                self.tag_row(c),
-                pattern_tags(d.patterns.as_ref()),
-                d.chart.as_ref().and_then(|c| self.like_link(c)).map(|l| extras::link_row(vec![l])),
+                container(rich::view_wrapped(c.name.as_deref().unwrap_or(""), 20, BOLD, None)).width(Length::Fill),
+                column(names.into_iter().map(|n| line(n).into())).spacing(2),
             ]
-            .spacing(10)
-            .padding(iced::Padding { right: 12.0, ..Default::default() }),
-        )
-        .width(330)
-        .height(h);
-        const GRAPH_H: f32 = 220.0;
-        let board = scrollable(container(self.leaderboard_section(c)).padding(iced::Padding { right: 12.0, ..Default::default() }))
-            .width(Length::Fill)
-            .height(h - GRAPH_H - 34.0 - 12.0);
-        let right = column![self.library_graph(c, GRAPH_H), board].spacing(12).width(Length::Fill);
-        Some(row![container(left).width(left_w), middle, right].spacing(24).height(h).into())
+            .spacing(2),
+            column![].push(album.pop()).push(line(about)).push(self.times_played(d).map(|t| quiet(format!("Played {t}")))).spacing(3),
+            buttons,
+        ]
+        .push((!wide).then(|| tiers(info_w.min(TIERS))))
+        .push(self.tag_row(c))
+        .push(self.like_link(c).map(|l| extras::link_row(vec![l])))
+        .spacing(10)
+        .width(Length::Fill);
+        let left = container(left).width(left_w);
+        if stacked { column![left, info].spacing(GAP).into() } else { row![left, info].push(wide.then(|| tiers(TIERS))).spacing(GAP).into() }
     }
 
     /// A watched score (or one of your runs) was clicked: load its board, and look for its chart on Encore (for the
@@ -1796,7 +1904,7 @@ impl App {
             None => text("Loading scores…").size(12).style(muted).into(),
             Some(Err(e)) => text(e.clone()).size(12).style(muted).into(),
             Some(Ok(b)) if b.scores.is_empty() => text("No scores on this board.").size(12).style(muted).into(),
-            Some(Ok(b)) => self.board_body(b, self.watch_page.account()),
+            Some(Ok(b)) => self.board_body(b, self.watch_page.account(), true),
         };
         let heading = text(format!(
             "Leaderboard · {} {}{}",
@@ -3152,8 +3260,10 @@ impl App {
             }
             Message::FindScores(md5) => self.find_scores(md5),
             Message::OpenScore(s) => self.open_score(*s),
-            Message::ScoreDrawn(id, picture) => {
-                if let Some(c) = self.score_card.as_mut().filter(|c| c.score.score_id == id) {
+            Message::OptimalFound(key, o) => self.optimal_found(key, o),
+            // (A picture without the optimal score may be ready after the one with it.)
+            Message::ScoreDrawn(id, with, picture) => {
+                if let Some(c) = self.score_card.as_mut().filter(|c| c.score.score_id == id && c.optimal.is_some() == with) {
                     c.drawn(picture);
                 }
                 Task::none()
@@ -3284,7 +3394,8 @@ impl App {
                 };
                 let rate = if self.screen == Screen::Library || self.library_tiers.is_some() { self.rate_library() } else { Task::none() };
                 let local = if self.screen == Screen::Library || self.local_scores.is_some() { self.read_local_scores() } else { Task::none() };
-                let dup_check = Task::batch([dup_check, rate, local]);
+                let replays = Task::perform(replays::import(self.catalog.clone()), Message::ReplaysRead);
+                let dup_check = Task::batch([dup_check, rate, local, replays]);
                 if matches!(self.screen, Screen::Library | Screen::Tools) || !self.lyrics_map.is_empty() {
                     return Task::batch([dup_check, self.scan_lyrics()]);
                 }
@@ -3368,10 +3479,6 @@ impl App {
                         self.scan_full = true;
                         self.scan_library()
                     }
-                    library_ui::Out::Open(p) => {
-                        let _ = open::that_detached(p);
-                        Task::none()
-                    }
                     library_ui::Out::RescanCloneHero => {
                         self.ask_clone_hero_rescan();
                         Task::none()
@@ -3417,6 +3524,7 @@ impl App {
                     return Task::none();
                 }
                 self.lib_confirm_delete = None;
+                self.lib_more = false;
                 // Its files can't be moved while the preview is playing them.
                 let md5 = d.chart.as_ref().map(|c| c.md5.clone());
                 let close = if self.preview.is_some() && self.preview.as_ref().map(|p| Some(p.md5.clone())) == Some(md5) {
@@ -3429,11 +3537,29 @@ impl App {
                 let ok: Vec<PathBuf> = [path].into_iter().filter(|p| library::is_deletable_chart(p, &roots)).collect();
                 Task::batch([close, Task::perform(library::recycle(ok), Message::LibraryDeleted)])
             }
-            Message::LibraryDetails(path, chart, art, found) => {
+            Message::LibraryTab(t) => {
+                self.lib_tab = t;
+                self.load_board()
+            }
+            Message::LibraryMore => {
+                self.lib_more = !self.lib_more;
+                Task::none()
+            }
+            Message::ReplaysRead(None) => Task::none(),
+            Message::SectionPlays(p) | Message::ReplaysRead(Some(p)) => {
+                self.section_plays = p;
+                Task::none()
+            }
+            Message::Sections(m) => {
+                self.sections_view.update(m);
+                Task::none()
+            }
+            Message::LibraryDetails(path, chart, art, found, md5) => {
                 let Some(d) = self.lib_details.as_mut().filter(|d| d.path == path) else { return Task::none() };
                 d.chart = Some(chart);
                 d.art = art;
-                d.patterns = found;
+                (d.patterns, d.starts) = found;
+                d.notes_md5 = md5;
                 self.load_board()
             }
             Message::LibraryGraphInstrument(i) => {
@@ -3969,7 +4095,7 @@ impl App {
         let body = match self.screen {
             Screen::Browse => self.view_browse(),
             Screen::Settings => self.view_settings(),
-            Screen::Library => self.library_page.view(&self.library_ctx(), self.library_details_view().map(|d| (self.library_details_height(), d))),
+            Screen::Library => self.library_page.view(&self.library_ctx(), self.win.width, self.update_button(), self.library_details_view()),
             Screen::Tools => self.tools_page.view(&self.tools_ctx()).map(Message::ToolsPage),
             Screen::Stats => self.tools_page.stats_view(&self.tools_ctx()).map(Message::ToolsPage),
             Screen::Watched => {
@@ -4014,7 +4140,9 @@ impl App {
         };
         let advanced =
             if self.advanced_open && self.screen == Screen::Browse { self.advanced.view().map(Message::Advanced) } else { none() };
-        let base = column![self.view_topbar(), advanced, offer, body];
+        // The Library has a search and buttons of its own.
+        let topbar = if self.screen == Screen::Library { none() } else { self.view_topbar() };
+        let base = column![topbar, advanced, offer, body];
         iced::widget::stack![base, self.view_corner().unwrap_or_else(none), self.view_score().unwrap_or_else(none)].into()
     }
 
@@ -5566,6 +5694,37 @@ fn pattern_tags<'a>(shares: Option<&patterns::Shares>) -> Option<Element<'a, Mes
         tags = tags.push(iced::widget::tooltip(tag, tip, iced::widget::tooltip::Position::Top));
     }
     Some(tags.wrap().vertical_spacing(6).into())
+}
+
+/// How much of a chart's Expert guitar each named pattern is, most first; the ones it's tagged
+/// with stand out.
+fn pattern_table<'a>(shares: Option<&patterns::Shares>) -> Element<'a, Message> {
+    const BAR: f32 = 140.0;
+    let mut found: Vec<(patterns::Pattern, f32, bool)> = shares
+        .into_iter()
+        .flat_map(|s| patterns::Pattern::ALL.into_iter().enumerate().map(|(k, p)| (p, s[k], patterns::tagged(s, k))))
+        .filter(|(_, share, _)| *share >= 0.005)
+        .collect();
+    if found.is_empty() {
+        return text("No patterns found").size(12).style(style::muted_text).into();
+    }
+    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let rows = found.into_iter().map(|(p, share, tagged)| {
+        let quiet = move |t: &Theme| if tagged { text::Style::default() } else { style::muted_text(t) };
+        let fill = container(space()).width((share.min(1.0) * BAR).max(2.0)).height(5).style(move |t: &Theme| {
+            container::background(if tagged { style::accent(t) } else { style::muted(t) })
+        });
+        row![
+            text(p.name()).size(12).style(quiet).width(130),
+            text(p.example()).size(12).style(style::muted_text).width(Length::Fill),
+            container(fill).width(BAR).height(5).style(|t: &Theme| container::background(style::hairline(t))),
+            text(format!("{:.0}%", share * 100.0)).size(12).style(quiet).width(40).align_x(Alignment::End),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    });
+    column(rows).spacing(8).into()
 }
 
 /// One of `chart_meta`'s lines: what it is, then the value.

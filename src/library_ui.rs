@@ -3,7 +3,7 @@
 
 use crate::library::{ChartType, LocalChart};
 use crate::vlist::VList;
-use iced::widget::{button, column, container, pick_list, progress_bar, row, rule, scrollable, space, text, text_input};
+use iced::widget::{button, column, container, pick_list, progress_bar, row, scrollable, space, text, text_input};
 use iced::{Alignment, Background, Element, Length, Theme};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
-    All,
     NoVideo,
     NoBackground,
     NoArt,
@@ -26,6 +25,33 @@ pub enum Filter {
     YourLevel,
     /// The same chart file more than once.
     ExactCopies,
+}
+
+impl Filter {
+    fn label(self) -> &'static str {
+        match self {
+            Filter::NoVideo => "video",
+            Filter::NoBackground => "background",
+            Filter::NoArt => "album art",
+            Filter::NoLyrics => "lyrics",
+            Filter::Duplicates => "duplicates",
+            Filter::Played => "played",
+            Filter::FullCombo => "full combos",
+            Filter::AlmostFc => "near FC",
+            Filter::YourLevel => "at your level",
+            Filter::ExactCopies => "exact copies",
+        }
+    }
+    /// As a chip, away from its group's heading.
+    fn chip(self) -> &'static str {
+        match self {
+            Filter::NoVideo => "no video",
+            Filter::NoBackground => "no background",
+            Filter::NoArt => "no album art",
+            Filter::NoLyrics => "no lyrics",
+            f => f.label(),
+        }
+    }
 }
 
 /// The tier a run shows you can play: a full combo or 95% counts as the chart's tier, 85% as a
@@ -137,6 +163,9 @@ impl std::fmt::Display for SortBy {
     }
 }
 
+/// A row: the song over its artist and charter.
+const ROW_H: f32 = 46.0;
+
 /// How long after Delete the warning's own button starts working, and how long it stays.
 const CONFIRM_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 const CONFIRM_FOR: std::time::Duration = std::time::Duration::from_secs(10);
@@ -155,12 +184,16 @@ pub enum Msg {
     /// A pattern pill: any → must have → must not have.
     CyclePattern(usize),
     Kind(KindOpt),
-    Sort(SortBy),
-    /// Picked from the Sort menu (a header click toggles instead).
     SortPicked(SortBy),
     Toggle(usize),
-    /// Opens (or closes) the details below a chart's row.
+    /// Opens a chart's details; closes them.
     Expand(usize),
+    Close,
+    ToggleFilters,
+    ToggleCleanup,
+    /// From the clean-up menu: shows just these.
+    Show(Filter),
+    ClearPattern(usize),
     SelectAllShown,
     ClearSelection,
     /// Asks to delete the selected charts (shows the warning; deletes nothing).
@@ -171,7 +204,6 @@ pub enum Msg {
     /// Four times a second while the warning shows (enables its button, and times it out).
     Tick,
     Rescan,
-    Open(PathBuf),
     Scrolled(scrollable::Viewport),
     /// Look for loose charts that are also in a pack.
     FindPackDuplicates,
@@ -194,8 +226,7 @@ pub enum Out {
     NearFc(u32),
     Rescan,
     Delete(Vec<PathBuf>),
-    Open(PathBuf),
-    /// The chart whose details are open below its row changed (`None`: closed).
+    /// The chart whose details are open changed (`None`: closed).
     Expanded(Option<Arc<LocalChart>>),
     FindPackDuplicates,
     RemoveVideos,
@@ -259,7 +290,10 @@ pub struct Page {
     kind: Option<ChartType>,
     sort: Option<SortBy>,
     selected: BTreeSet<PathBuf>,
-    /// The chart whose details are open below its row.
+    filters_open: bool,
+    /// The clean-up menu is open.
+    cleanup_open: bool,
+    /// The chart whose details are open.
     open: Option<PathBuf>,
     /// When Delete was pressed for the selected charts: the warning below the bar is showing,
     /// and its own button deletes them (not before `CONFIRM_AFTER`; it goes away after
@@ -399,8 +433,8 @@ impl Page {
             }
         }
         let best = self.best.get(i).and_then(Option::as_ref);
-        match self.filter.unwrap_or(Filter::All) {
-            Filter::All => true,
+        let Some(filter) = self.filter else { return true };
+        match filter {
             Filter::NoVideo => !c.has_video,
             Filter::NoBackground => !c.has_background,
             Filter::NoArt => !c.has_album_art,
@@ -419,7 +453,7 @@ impl Page {
     }
 
     fn apply(&mut self, cx: &Ctx) {
-        self.list.set_id("library-list");
+        self.list.set_up("library-list", ROW_H);
         let q = self.query.trim().to_lowercase();
         let words: Vec<&str> = q.split_whitespace().collect();
         // A pasted hash: a leaderboard track hash (Expert tracks Fretwork rates) or the chart's
@@ -511,7 +545,7 @@ impl Page {
                 self.apply(cx);
             }
             Msg::Filter(f) => {
-                self.filter = if self.filter == Some(f) || f == Filter::All { None } else { Some(f) };
+                self.filter = if self.filter == Some(f) { None } else { Some(f) };
                 self.apply(cx);
             }
             Msg::CyclePattern(k) => {
@@ -521,17 +555,6 @@ impl Page {
             Msg::Kind(k) => {
                 self.kind = k.0;
                 self.apply(cx);
-            }
-            Msg::Sort(s) => {
-                self.sort = match (self.sort, s) {
-                    // The Added heading flips between newest and oldest first.
-                    (Some(SortBy::Newest), SortBy::Newest) => Some(SortBy::Oldest),
-                    (Some(SortBy::Oldest), SortBy::Newest) => Some(SortBy::Newest),
-                    (cur, s) if cur == Some(s) => None,
-                    _ => Some(s),
-                };
-                self.apply(cx);
-                return self.sorted();
             }
             Msg::SortPicked(s) => {
                 self.sort = (s != SortBy::Artist).then_some(s);
@@ -553,11 +576,25 @@ impl Page {
             Msg::Expand(i) => {
                 let Some(c) = cx.catalog.get(i) else { return Out::None };
                 if self.open.as_ref() == Some(&c.path) {
-                    self.open = None;
-                    return Out::Expanded(None);
+                    return Out::None;
                 }
                 self.open = Some(c.path.clone());
                 return Out::Expanded(Some(c.clone()));
+            }
+            Msg::Close => {
+                self.open = None;
+                return Out::Expanded(None);
+            }
+            Msg::ToggleFilters => self.filters_open = !self.filters_open,
+            Msg::ToggleCleanup => self.cleanup_open = !self.cleanup_open,
+            Msg::Show(f) => {
+                self.cleanup_open = false;
+                self.filter = Some(f);
+                self.apply(cx);
+            }
+            Msg::ClearPattern(k) => {
+                self.patterns[k] = None;
+                self.apply(cx);
             }
             Msg::ClearSelection => self.selected.clear(),
             // Deleting what's selected takes two different buttons in two places, the second
@@ -582,12 +619,16 @@ impl Page {
             }
             Msg::Rescan => return Out::Rescan,
             Msg::RescanCloneHero => return Out::RescanCloneHero,
-            Msg::FindPackDuplicates => return Out::FindPackDuplicates,
+            Msg::FindPackDuplicates => {
+                self.cleanup_open = false;
+                return Out::FindPackDuplicates;
+            }
             Msg::RemoveVideos => {
                 if !self.confirm_videos {
                     self.confirm_videos = true;
                 } else {
                     self.confirm_videos = false;
+                    self.cleanup_open = false;
                     return Out::RemoveVideos;
                 }
             }
@@ -606,18 +647,20 @@ impl Page {
                     return Out::Delete(self.spares.iter().map(|&i| cx.catalog[i].path.clone()).collect());
                 }
             }
-            Msg::Open(p) => return Out::Open(p),
             Msg::Scrolled(vp) => self.list.on_scroll(vp),
         }
         Out::None
     }
 
-    /// The page; `details` (its height, and the widget) is drawn below the open chart's row.
-    pub fn view<'a>(&'a self, cx: &Ctx<'a>, details: Option<(f32, Element<'a, crate::Message>)>) -> Element<'a, crate::Message> {
-        self.view_inner(cx, details)
-    }
-
-    fn view_inner<'a>(&'a self, cx: &Ctx<'a>, details: Option<(f32, Element<'a, crate::Message>)>) -> Element<'a, crate::Message> {
+    /// The page: the toolbar, then the charts with the open one's `details` beside them (over
+    /// them in a narrow window). `update` is the app's own update button, when there is one.
+    pub fn view<'a>(
+        &'a self,
+        cx: &Ctx<'a>,
+        width: f32,
+        update: Option<Element<'a, crate::Message>>,
+        details: Option<Element<'a, crate::Message>>,
+    ) -> Element<'a, crate::Message> {
         use crate::Message::LibraryPage as M;
         if !cx.has_folders {
             return container(
@@ -625,200 +668,286 @@ impl Page {
                     text("No library folders set").size(18),
                     text("Add your Clone Hero / YARG songs folders in Settings.").size(13),
                 ]
+                .push(update)
                 .spacing(8)
                 .align_x(Alignment::Center),
             )
             .center(Length::Fill)
             .into();
         }
-        let cat = cx.catalog;
-        let open_row = self.open.as_ref().and_then(|p| self.shown.iter().position(|&i| &cat[i].path == p));
-        let lyrics_known = !cx.lyrics.is_empty();
-        let count = |f: fn(&LocalChart) -> bool| cat.iter().filter(|c| f(c)).count();
-        let no_lyrics = cat.iter().filter(|c| cx.lyrics.get(&c.path) == Some(&false)).count();
-        let dups = cat.iter().filter(|c| self.dup_keys.contains(&c.key)).count();
-        // One-line pills, number then label, in three labelled groups that wrap as wholes.
-        let thousands = crate::thousands;
-        let pill = |label: &'static str, n: String, f: Filter| -> Element<'a, Msg> {
-            crate::style::pill(Some(n), label, self.filter.unwrap_or(Filter::All) == f, Msg::Filter(f))
-        };
-        let group = |name: &'static str, pills: Vec<Element<'a, Msg>>| -> Element<'a, Msg> {
-            column![
-                text(name).size(11).font(crate::BOLD).style(|t: &Theme| text::Style { color: Some(crate::style::muted(t)) }),
-                iced::widget::Row::with_children(pills).spacing(6).wrap().vertical_spacing(6),
-            ]
-            .spacing(5)
-            .into()
-        };
-        let played = |n: usize| if cx.scores.is_some() { thousands(n) } else { "—".into() };
-        let tiles = row![
-            group(
-                "LIBRARY",
-                vec![
-                    pill("charts", thousands(cat.len()), Filter::All),
-                    pill("no video", thousands(count(|c| !c.has_video)), Filter::NoVideo),
-                    pill("no background", thousands(count(|c| !c.has_background)), Filter::NoBackground),
-                    pill("no album art", thousands(count(|c| !c.has_album_art)), Filter::NoArt),
-                    pill(
-                        "no lyrics",
-                        if lyrics_known { thousands(no_lyrics) } else if cx.lyrics_scanning { "…".into() } else { "—".into() },
-                        Filter::NoLyrics,
-                    ),
-                ],
-            ),
-            group(
-                "CLEAN-UP",
-                vec![
-                    pill("duplicates", thousands(dups), Filter::Duplicates),
-                    pill("exact copies", thousands(self.spares.len()), Filter::ExactCopies),
-                ],
-            ),
-            group(
-                "YOUR SCORES",
-                vec![
-                    pill("played", played(self.played), Filter::Played),
-                    pill("full combos", played(self.full_combos), Filter::FullCombo),
-                    pill("near FC", played(self.almost_fc), Filter::AlmostFc),
-                    pill(
-                        "at your level",
-                        if cx.rating.is_some() { "…".into() } else if self.level.is_some() { thousands(self.at_level) } else { "—".into() },
-                        Filter::YourLevel,
-                    ),
-                ],
-            ),
-        ]
-        .spacing(28)
-        .wrap()
-        .vertical_spacing(12);
-        // Note patterns (lead guitar), like Browse's: each pill cycles any → must → must not.
-        let pattern_pills = crate::patterns::Pattern::ALL.iter().enumerate().fold(row![].spacing(6), |r, (k, p)| {
-            let state = self.patterns[k];
-            let label = if state == Some(true) { format!("✓ {}", p.name()) } else { p.name().to_string() };
-            r.push(iced::widget::tooltip(
-                crate::style::pill_state(None, label.to_lowercase(), state, Some(Msg::CyclePattern(k))),
-                container(text(p.example()).size(12)).padding([4, 8]).style(crate::style::panel_solid),
-                iced::widget::tooltip::Position::Top,
-            ))
-        });
-        let mut patterns_group = column![pattern_pills.wrap().vertical_spacing(6)].spacing(8);
-        // While charts are being read for their patterns (the pills only find charts read so far).
-        if let Some((done, total)) = cx.rating.filter(|(_, total)| *total > 0) {
-            let f = done as f32 / total as f32;
-            patterns_group = patterns_group.push(
-                row![
-                    progress_bar(0.0..=1.0, f).length(260).girth(8),
-                    text(format!("Reading note patterns {:.0}%", f * 100.0)).size(12),
-                    text(format!("{} of {}", crate::thousands(done), crate::thousands(total)))
-                        .size(12)
-                        .style(|t: &Theme| text::Style { color: Some(crate::style::muted(t)) }),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            );
-        }
-        let tiles = column![tiles, group("PATTERNS", vec![patterns_group.into()])].spacing(12);
+        let search = text_input("Search your library", &self.query)
+            .on_input(Msg::Query)
+            .padding([7, 12])
+            .size(14)
+            .style(crate::style::search_input);
+        let tools = row![self.toolbar(cx).map(M)].push(update).spacing(8).align_y(Alignment::Center);
+        let search = Element::from(search).map(M);
+        let bar: Element<'a, crate::Message> =
+            if width < 940.0 { column![search, tools].spacing(8).into() } else { row![search, tools].spacing(10).align_y(Alignment::Center).into() };
 
-        let status = if cx.scanning {
-            "Scanning your library…".to_string()
-        } else if let Some(e) = cx.error {
-            e.to_string()
-        } else if let Some(e) = cx.scores_error.filter(|_| matches!(self.filter, Some(Filter::Played | Filter::FullCombo | Filter::AlmostFc | Filter::YourLevel))) {
-            e.to_string()
-        } else if self.filter == Some(Filter::ExactCopies) {
-            format!("{} spare loose copies (packs are left alone)", self.spares.len())
-        } else if self.filter == Some(Filter::AlmostFc) {
-            format!("{} charts", self.shown.len())
-        } else if let (true, Some((done, total))) = (self.patterns.iter().any(Option::is_some), cx.rating) {
-            if total == 0 { "Reading note patterns…".to_string() } else { format!("Reading note patterns: {done} of {total} (once)") }
-        } else if let (Some(Filter::YourLevel), Some((done, total))) = (self.filter, cx.rating) {
-            if total == 0 { "Reading Fretwork tiers…".to_string() } else { format!("Rating your charts: {done} of {total} (once)") }
-        } else if let (Some(Filter::YourLevel), Some(l)) = (self.filter, self.level) {
-            format!("{} unplayed, Fretwork {l}–{}", self.shown.len(), l + 1)
-        } else if self.filter == Some(Filter::YourLevel) {
-            "Play an Expert guitar chart in your library to find your level".to_string()
+        let nothing = || -> Element<'a, crate::Message> { space().width(0).height(0).into() };
+        // The list keeps its place in the layout whatever shows beside or over it, so it keeps
+        // its scroll position.
+        let head = container(self.list_head(cx).map(M)).padding(iced::Padding { top: 6.0, right: 8.0, bottom: 4.0, left: 14.0 });
+        let list = container(column![head, self.chart_list(cx)]).height(Length::Fill);
+        let (list, beside, over) = if split(width) {
+            let empty = || iced::widget::center(text("Select a chart").size(14).style(crate::style::muted_text)).into();
+            let pane: Element<'a, crate::Message> = row![crate::style::divider(true), details.unwrap_or_else(empty)].into();
+            (list.width(list_width(width)), pane, nothing())
         } else {
-            format!("{} of {} charts", self.shown.len(), cat.len())
-        };
-        // Wraps onto more lines in a narrow window rather than running off the edge.
-        let mut bar = row![
-            text_input("Search artist, song, charter, album…", &self.query).on_input(Msg::Query).padding(8).width(320),
-            pick_list(KindOpt::ALL, Some(KindOpt(self.kind)), Msg::Kind).padding(8),
-            pick_list(SortBy::ALL, Some(self.sort.unwrap_or(SortBy::Artist)), Msg::SortPicked).padding(8),
-            text(status).size(12).wrapping(text::Wrapping::None),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
-        // Clear takes Select all's place; Delete is at the far end of the bar (below), never where
-        // Select all was a click ago.
-        if !self.selected.is_empty() {
-            let n = self.selected.len();
-            bar = bar
-                .push(text(format!("{} selected", crate::thousands(n))).size(13).wrapping(text::Wrapping::None))
-                .push(button(text("Clear").size(13).wrapping(text::Wrapping::None)).padding([6, 12]).style(crate::style::secondary).on_press(Msg::ClearSelection));
-        } else {
-            bar = bar.push(
-                button(text("Select all shown").size(13).wrapping(text::Wrapping::None)).padding([6, 12]).style(crate::style::secondary).on_press(Msg::SelectAllShown),
-            );
-        }
-        if self.filter == Some(Filter::AlmostFc) {
-            let shown = self.near_text.clone().unwrap_or_else(|| cx.near_fc_misses.to_string());
-            bar = bar
-                .push(text("Misses, up to").size(13).wrapping(text::Wrapping::None))
-                .push(text_input("", &shown).on_input(Msg::NearFc).padding(6).size(13).width(52));
-        }
-        if self.filter == Some(Filter::ExactCopies) {
-            let n = self.spares.len();
-            bar = bar.push(
-                button(text(if self.confirm_copies { format!("Confirm: remove {n}") } else { format!("Remove {n} spare copies") }).size(13).wrapping(text::Wrapping::None))
-                    .padding([6, 12])
-                    .style(move |t: &Theme, s| if self.confirm_copies { button::danger(t, s) } else { button::secondary(t, s) })
-                    .on_press_maybe((n > 0 && !cx.busy && !cx.scanning).then_some(Msg::RemoveCopies)),
-            );
-        }
-        let videos = cat.iter().filter(|c| c.has_video && !c.is_sng()).count();
-        let idle = !cx.busy && !cx.scanning;
-        bar = bar
-            .push(
-                button(text("Merge pack duplicates").size(13).wrapping(text::Wrapping::None))
-                    .padding([6, 12])
-                    .style(crate::style::secondary)
-                    .on_press_maybe(idle.then_some(Msg::FindPackDuplicates)),
-            )
-            .push(
-                button(
-                    text(if self.confirm_videos { format!("Confirm: remove {videos} videos") } else { "Remove videos".to_string() })
-                        .size(13)
-                        .wrapping(text::Wrapping::None),
+            let over = details.map(|d| {
+                iced::widget::opaque(
+                    container(d).width(Length::Fill).height(Length::Fill).style(|t: &Theme| container::background(crate::style::bg(t))),
                 )
-                .padding([6, 12])
-                .style(move |t: &Theme, s| if self.confirm_videos { button::danger(t, s) } else { button::secondary(t, s) })
-                .on_press_maybe((idle && videos > 0).then_some(Msg::RemoveVideos)),
-            );
-        bar = bar.push(button(text("Refresh").size(13).wrapping(text::Wrapping::None)).padding([6, 12]).on_press(Msg::Rescan));
+            });
+            (list.width(Length::Fill), nothing(), over.unwrap_or_else(nothing))
+        };
+        column![
+            container(bar).padding([8, 14]),
+            crate::style::divider(false),
+            if self.filters_open { container(self.filter_panel(cx).map(M)).padding([12, 14]).into() } else { nothing() },
+            if self.filters_open { crate::style::divider(false) } else { nothing() },
+            self.notices(cx).map_or_else(nothing, |n| container(n.map(M)).padding([8, 14]).into()),
+            iced::widget::stack![row![list, beside].height(Length::Fill), over],
+        ]
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// How many filters are on.
+    fn filters_on(&self) -> usize {
+        usize::from(self.filter.is_some()) + usize::from(self.kind.is_some()) + self.patterns.iter().flatten().count()
+    }
+
+    /// Everything beside the search box.
+    fn toolbar<'a>(&'a self, cx: &Ctx<'a>) -> Element<'a, Msg> {
+        let one_line = |s: String| text(s).size(13).wrapping(text::Wrapping::None);
+        let on = self.filters_on();
+        let label = if on > 0 { format!("Filters · {on}") } else { "Filters".to_string() };
+        let filters = button(one_line(label)).padding([6, 12]).style(crate::style::quiet_button(self.filters_open || on > 0)).on_press(Msg::ToggleFilters);
+        let sort = pick_list(SortBy::ALL, Some(self.sort.unwrap_or(SortBy::Artist)), Msg::SortPicked)
+            .padding([6, 10])
+            .text_size(13)
+            .style(crate::style::quiet_pick_list);
+
+        let idle = !cx.busy && !cx.scanning;
+        let menu = self.cleanup_open.then(|| {
+            let item = |label: String, danger: bool, m: Option<Msg>| -> Element<'a, Msg> {
+                button(one_line(label))
+                    .width(Length::Fill)
+                    .padding([7, 12])
+                    .style(move |t: &Theme, s| if danger { button::danger(t, s) } else { crate::style::subtle_item(t, s) })
+                    .on_press_maybe(m)
+                    .into()
+            };
+            let videos = cx.catalog.iter().filter(|c| c.has_video && !c.is_sng()).count();
+            let dups = cx.catalog.iter().filter(|c| self.dup_keys.contains(&c.key)).count();
+            let n = |n: usize| crate::thousands(n);
+            container(column![
+                item(format!("Show duplicates ({})", n(dups)), false, (dups > 0).then_some(Msg::Show(Filter::Duplicates))),
+                item(format!("Show exact copies ({})", n(self.spares.len())), false, (!self.spares.is_empty()).then_some(Msg::Show(Filter::ExactCopies))),
+                item("Merge pack duplicates".into(), false, idle.then_some(Msg::FindPackDuplicates)),
+                crate::style::divider(false),
+                item(
+                    if self.confirm_videos { format!("Confirm: remove {} videos", n(videos)) } else { format!("Remove videos ({})", n(videos)) },
+                    self.confirm_videos,
+                    (idle && videos > 0).then_some(Msg::RemoveVideos),
+                ),
+            ])
+            .width(Length::Fill)
+            .padding(4)
+            .style(crate::style::panel_solid)
+            .into()
+        });
+        let cleanup = button(one_line(format!("Clean up {}", if self.cleanup_open { "▴" } else { "▾" })))
+            .padding([6, 12])
+            .style(crate::style::quiet_button(self.cleanup_open))
+            .on_press(Msg::ToggleCleanup);
+        let cleanup = crate::drop_down::DropDown::new(cleanup, menu).min_width(230.0).max_height(320.0).on_dismiss(Msg::ToggleCleanup);
+        let mut bar = row![filters, sort, cleanup]
+            .push(button(one_line("Refresh".into())).padding([6, 12]).style(crate::style::secondary).on_press(Msg::Rescan))
+            .spacing(8)
+            .align_y(Alignment::Center);
         if cx.fst {
             let busy = cx.fst_rescan.as_ref().is_some_and(|(_, busy)| *busy);
             bar = bar.push(
-                button(text("Rescan in Clone Hero").size(13).wrapping(text::Wrapping::None))
+                button(one_line("Rescan in Clone Hero".into()))
                     .padding([6, 12])
                     .style(crate::style::secondary)
                     .on_press_maybe((!busy).then_some(Msg::RescanCloneHero)),
             );
         }
-        if let Some((label, _)) = &cx.fst_rescan {
-            bar = bar.push(text(label.clone()).size(12).wrapping(text::Wrapping::None));
+        bar.into()
+    }
+
+    /// Every filter, in groups.
+    fn filter_panel<'a>(&'a self, cx: &Ctx<'a>) -> Element<'a, Msg> {
+        let cat = cx.catalog;
+        let thousands = crate::thousands;
+        let count = |f: fn(&LocalChart) -> bool| thousands(cat.iter().filter(|c| f(c)).count());
+        let lyrics = if !cx.lyrics.is_empty() {
+            thousands(cat.iter().filter(|c| cx.lyrics.get(&c.path) == Some(&false)).count())
+        } else if cx.lyrics_scanning {
+            "…".into()
+        } else {
+            "—".into()
+        };
+        let pill = |f: Filter, n: String| crate::style::pill(Some(n), f.label(), self.filter == Some(f), Msg::Filter(f));
+        let group = |name: &'static str, pills: Vec<Element<'a, Msg>>| -> Element<'a, Msg> {
+            column![
+                text(name).size(12).style(crate::style::muted_text),
+                iced::widget::Row::with_children(pills).spacing(6).wrap().vertical_spacing(6),
+            ]
+            .spacing(5)
+            .into()
+        };
+        let played = |n: usize| if cx.scores.is_some() || cx.local_scores.is_some() { thousands(n) } else { "—".into() };
+        let level = if cx.rating.is_some() { "…".into() } else if self.level.is_some() { thousands(self.at_level) } else { "—".into() };
+        let kinds = KindOpt::ALL
+            .into_iter()
+            .filter(|k| k.0.is_some())
+            .map(|k| {
+                let on = self.kind == k.0;
+                crate::style::pill(None, k.to_string(), on, Msg::Kind(if on { KindOpt(None) } else { k }))
+            })
+            .collect();
+        let top = row![
+            group(
+                "Your scores",
+                vec![
+                    pill(Filter::Played, played(self.played)),
+                    pill(Filter::FullCombo, played(self.full_combos)),
+                    pill(Filter::AlmostFc, played(self.almost_fc)),
+                    pill(Filter::YourLevel, level),
+                ],
+            ),
+            group(
+                "Missing",
+                vec![
+                    pill(Filter::NoArt, count(|c| !c.has_album_art)),
+                    pill(Filter::NoBackground, count(|c| !c.has_background)),
+                    pill(Filter::NoVideo, count(|c| !c.has_video)),
+                    pill(Filter::NoLyrics, lyrics),
+                ],
+            ),
+            group("File", kinds),
+        ]
+        .spacing(28)
+        .wrap()
+        .vertical_spacing(12);
+        // Note patterns (lead guitar), like Browse's: each pill cycles any → must → must not.
+        let patterns = crate::patterns::Pattern::ALL
+            .iter()
+            .enumerate()
+            .map(|(k, p)| {
+                iced::widget::tooltip(
+                    crate::style::pill_state(None, p.name().to_lowercase(), self.patterns[k], Some(Msg::CyclePattern(k))),
+                    container(text(p.example()).size(12)).padding([4, 8]).style(crate::style::panel_solid),
+                    iced::widget::tooltip::Position::Top,
+                )
+                .into()
+            })
+            .collect();
+        // While charts are being read for their patterns (the pills only find charts read so far).
+        let reading = cx.rating.filter(|(_, total)| *total > 0).map(|(done, total)| {
+            let f = done as f32 / total as f32;
+            row![
+                progress_bar(0.0..=1.0, f).length(260).girth(8),
+                text(format!("Reading note patterns {:.0}%", f * 100.0)).size(12),
+                text(format!("{} of {}", thousands(done), thousands(total))).size(12).style(crate::style::muted_text),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+        });
+        column![top, group("Patterns", patterns)].push(reading).spacing(12).into()
+    }
+
+    /// Above the list: the filters that are on (a click takes one off), then how many charts are
+    /// shown or selected.
+    fn list_head<'a>(&'a self, cx: &Ctx<'a>) -> Element<'a, Msg> {
+        let filter = self.filter;
+        let chip = |label: String, state: bool, m: Msg| crate::style::pill_state(None, format!("{label}  ×"), Some(state), Some(m));
+        let mut chips: Vec<Element<'a, Msg>> = Vec::new();
+        if let Some(f) = filter {
+            chips.push(chip(f.chip().into(), true, Msg::Filter(f)));
         }
-        if !self.selected.is_empty() {
-            let n = crate::thousands(self.selected.len());
-            bar = bar.push(space().width(24)).push(
-                button(text(format!("Delete {n}…")).size(13).wrapping(text::Wrapping::None))
-                    .padding([6, 12])
-                    .style(crate::style::secondary)
-                    .on_press_maybe(self.confirm_delete.is_none().then_some(Msg::Delete)),
+        if let Some(k) = self.kind {
+            chips.push(chip(KindOpt(Some(k)).to_string(), true, Msg::Kind(KindOpt(None))));
+        }
+        for (k, want) in self.patterns.iter().enumerate() {
+            if let Some(w) = want {
+                chips.push(chip(crate::patterns::Pattern::ALL[k].name().to_lowercase(), *w, Msg::ClearPattern(k)));
+            }
+        }
+        if filter == Some(Filter::AlmostFc) {
+            let shown = self.near_text.clone().unwrap_or_else(|| cx.near_fc_misses.to_string());
+            chips.push(
+                row![text("Misses, up to").size(12), text_input("", &shown).on_input(Msg::NearFc).padding([3, 6]).size(12).width(48)]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .into(),
             );
         }
-        let bar = bar.wrap().vertical_spacing(8);
+        if filter == Some(Filter::ExactCopies) {
+            let n = self.spares.len();
+            let armed = self.confirm_copies;
+            chips.push(
+                button(text(if armed { format!("Confirm: remove {n}") } else { format!("Remove {n} spare copies") }).size(12))
+                    .padding([5, 11])
+                    .style(move |t: &Theme, s| if armed { button::danger(t, s) } else { crate::style::secondary(t, s) })
+                    .on_press_maybe((n > 0 && !cx.busy && !cx.scanning).then_some(Msg::RemoveCopies))
+                    .into(),
+            );
+        }
+
+        let shown = self.shown.len();
+        let charts = format!("{} {}", crate::thousands(shown), if shown == 1 { "chart" } else { "charts" });
+        let by_score = matches!(filter, Some(Filter::Played | Filter::FullCombo | Filter::AlmostFc | Filter::YourLevel));
+        let status = if cx.scanning {
+            "Scanning your library…".to_string()
+        } else if let Some(e) = cx.error {
+            e.to_string()
+        } else if let Some(e) = cx.scores_error.filter(|_| by_score) {
+            format!("{charts} · {e}")
+        } else if let (true, Some((done, total))) = (filter == Some(Filter::YourLevel) || self.patterns.iter().any(Option::is_some), cx.rating) {
+            if total == 0 { "Reading your charts…".to_string() } else { format!("{charts} · read {} of {}", crate::thousands(done), crate::thousands(total)) }
+        } else if let (Some(Filter::YourLevel), Some(l)) = (filter, self.level) {
+            format!("{charts} · Fretwork {l}–{}", l + 1)
+        } else if filter == Some(Filter::YourLevel) {
+            "Play an Expert guitar chart in your library to find your level".to_string()
+        } else {
+            charts
+        };
+        let status = match &cx.fst_rescan {
+            Some((label, _)) => format!("{status} · {label}"),
+            None => status,
+        };
+        let line = |s: String| text(s).size(12).wrapping(text::Wrapping::None);
+        let quiet = |label: &'static str, m: Msg| button(line(label.into())).padding([4, 10]).style(crate::style::subtle).on_press(m);
+        // Clear takes Select all's place at the right edge; Delete is well to its left, never
+        // where Select all was a click ago.
+        let count = if self.selected.is_empty() {
+            row![text(status).size(12).style(crate::style::muted_text).width(Length::Fill), quiet("Select all", Msg::SelectAllShown)]
+        } else {
+            let n = crate::thousands(self.selected.len());
+            row![
+                text(format!("{n} selected")).size(12).width(Length::Fill),
+                button(line(format!("Delete {n}…")))
+                    .padding([4, 10])
+                    .style(crate::style::secondary)
+                    .on_press_maybe(self.confirm_delete.is_none().then_some(Msg::Delete)),
+                space().width(50),
+                quiet("Clear", Msg::ClearSelection),
+            ]
+        };
+        let chips = (!chips.is_empty()).then(|| iced::widget::Row::with_children(chips).spacing(6).align_y(Alignment::Center).wrap().vertical_spacing(6));
+        column![].push(chips).push(count.align_y(Alignment::Center)).spacing(4).into()
+    }
+
+    /// Delete's warning, and what the last clean-up did, while there's either.
+    fn notices<'a>(&'a self, cx: &Ctx<'a>) -> Option<Element<'a, Msg>> {
         // Delete's warning, on its own line: its button works only after a moment.
-        let warning: Option<Element<'_, Msg>> = self.confirm_delete.map(|t| {
+        let warning = self.confirm_delete.map(|t| {
             let n = self.selected.len();
             let ready = t.elapsed() >= CONFIRM_AFTER;
             let what = if n == 1 { "1 chart".to_string() } else { format!("{} charts", crate::thousands(n)) };
@@ -842,147 +971,65 @@ impl Page {
                 border: iced::Border { color: t.extended_palette().danger.base.color, width: 1.0, radius: 8.0.into() },
                 ..Default::default()
             })
-            .into()
         });
-        // What the last clean-up did, on its own line.
-        let top: Element<'_, Msg> = match cx.notice.filter(|_| !cx.scanning) {
-            Some(n) => column![tiles, bar].push(warning).push(text(n.to_string()).size(12).style(|t: &Theme| text::Style { color: Some(crate::style::muted(t)) }))
-                .spacing(10)
-                .into(),
-            None => column![tiles, bar].push(warning).spacing(10).into(),
-        };
+        let notice = cx.notice.filter(|_| !cx.scanning).map(|n| text(n.to_string()).size(12).style(crate::style::muted_text));
+        (warning.is_some() || notice.is_some()).then(|| column![].push(warning).push(notice).spacing(8).into())
+    }
 
-        // Header and rows share these widths, so every column lines up with its heading.
-        const CHECK_W: f32 = 22.0;
-        const TYPE_W: f32 = 56.0;
-        const ADDED_W: f32 = 84.0;
-        const ASSET_W: f32 = 48.0;
-        const OPEN_W: f32 = 56.0;
-        const SCORE_W: f32 = 92.0;
-        const GAP: f32 = 10.0;
-        // Right side leaves room for the scrollbar, which floats over the list.
-        let row_pad = iced::Padding { top: 0.0, right: 26.0, bottom: 0.0, left: 12.0 };
-
-        let sort_head = |label: &'static str, s: SortBy, width: Length| {
-            let arrow = match (self.sort, s) {
-                (Some(SortBy::Newest), SortBy::Newest) => " ▼",
-                (Some(SortBy::Oldest), SortBy::Newest) => " ▲",
-                (cur, s) if cur == Some(s) => " ▲",
-                _ => "",
-            };
-            button(text(format!("{label}{arrow}")).size(12).font(crate::BOLD))
-                .padding(0)
-                .width(width)
-                .style(|t: &Theme, st| button::Style {
-                    text_color: if matches!(st, button::Status::Hovered) {
-                        t.extended_palette().primary.strong.color
-                    } else {
-                        t.extended_palette().background.base.text
-                    },
-                    ..Default::default()
-                })
-                .on_press(Msg::Sort(s))
-        };
-        let fixed_head = |label: &'static str, w: f32| text(label).size(12).font(crate::BOLD).width(w).center();
-        let head = container(
-            row![
-                space().width(CHECK_W),
-                sort_head("Artist", SortBy::Artist, Length::FillPortion(3)),
-                sort_head("Song", SortBy::Song, Length::FillPortion(4)),
-                sort_head("Charter", SortBy::Charter, Length::FillPortion(2)),
-                // Sorted by plays, the column shows them instead of the date (a click switches
-                // between times played and the time they come to).
-                match self.sort {
-                    Some(SortBy::MostPlayed) => sort_head("Plays ▼", SortBy::MostTime, Length::Fixed(ADDED_W)),
-                    Some(SortBy::MostTime) => sort_head("Time ▼", SortBy::MostPlayed, Length::Fixed(ADDED_W)),
-                    _ => sort_head("Added", SortBy::Newest, Length::Fixed(ADDED_W)),
-                },
-                fixed_head("Type", TYPE_W),
-                fixed_head("Art", ASSET_W),
-                fixed_head("BG", ASSET_W),
-                fixed_head("Video", ASSET_W),
-                fixed_head("Lyrics", ASSET_W),
-                fixed_head("Score", SCORE_W),
-                space().width(OPEN_W),
-            ]
-            .spacing(GAP)
-            .align_y(Alignment::Center),
-        )
-        .padding(iced::Padding { top: 8.0, bottom: 8.0, ..row_pad });
-
-        let list = self.list.view(
+    /// The charts: song over artist and charter, what they're sorted by, and your best play.
+    fn chart_list<'a>(&'a self, cx: &Ctx<'a>) -> Element<'a, crate::Message> {
+        use crate::Message::LibraryPage as M;
+        let cat = cx.catalog;
+        // Room on the right for the scrollbar, which floats over the list.
+        let row_pad = iced::Padding { top: 0.0, right: 18.0, bottom: 0.0, left: 10.0 };
+        self.list.view(
             self.shown.len(),
             |r| {
                 let i = self.shown[r];
                 let c = &cat[i];
                 let sel = self.selected.contains(&c.path);
-                let is_open = open_row == Some(r);
-                let mark = |b: Option<bool>| {
-                    let (glyph, ok) = match b {
-                        Some(true) => ("✓", Some(true)),
-                        Some(false) => ("✗", Some(false)),
-                        None => ("·", None),
-                    };
-                    text(glyph).size(13).width(ASSET_W).center().style(move |t: &Theme| {
-                        let p = t.extended_palette();
-                        text::Style {
-                            color: Some(match ok {
-                                Some(true) => p.success.base.color,
-                                _ => p.background.base.text.scale_alpha(0.45),
-                            }),
-                        }
-                    })
-                };
-                // `raw`: the song.ini text with its colour tags, when it has any.
-                let cell = |s: &str, raw: Option<&str>, p: u16| {
-                    let content: Element<'_, Msg> = match raw.filter(|r| crate::rich::is_styled(r)) {
-                        Some(r) => crate::rich::view(r, 13, iced::Font::DEFAULT, None),
-                        None => text(s.to_string()).size(13).wrapping(text::Wrapping::None).into(),
-                    };
-                    container(content).width(Length::FillPortion(p)).clip(true)
-                };
+                let is_open = self.open.as_ref() == Some(&c.path);
                 let tagged = c.tagged.as_deref();
-                let dupes = matches!(self.filter, Some(Filter::Duplicates | Filter::ExactCopies));
-                let open = if c.is_sng() { c.path.parent().map(|p| p.to_path_buf()).unwrap_or_default() } else { c.path.clone() };
-                let song = if dupes {
-                    // Show where each copy is, so you can tell them apart.
-                    c.path
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .map(|n| format!("{}   — in {}", c.name, n.to_string_lossy()))
-                        .unwrap_or_else(|| c.name.clone())
-                } else {
-                    c.name.clone()
+                // `raw`: the song.ini text with its colour tags, when it has any.
+                let cell = |s: &str, raw: Option<&str>, size: u32, quiet: bool| -> Element<'a, Msg> {
+                    match raw.filter(|r| crate::rich::is_styled(r)) {
+                        Some(r) => crate::rich::view(r, size, iced::Font::DEFAULT, None),
+                        None => text(s.to_string())
+                            .size(size)
+                            .wrapping(text::Wrapping::None)
+                            .style(move |t: &Theme| if quiet { crate::style::muted_text(t) } else { text::Style::default() })
+                            .into(),
+                    }
                 };
+                let dot = || text("·").size(12).style(crate::style::muted_text);
+                let mut under = row![cell(&c.artist, tagged.map(|t| t.artist.as_str()), 12, true)].spacing(6);
+                if !c.charter.is_empty() {
+                    under = under.push(dot()).push(cell(&c.charter, tagged.map(|t| t.charter.as_str()), 12, true));
+                }
+                // Where each copy is, so you can tell them apart.
+                if matches!(self.filter, Some(Filter::Duplicates | Filter::ExactCopies))
+                    && let Some(n) = c.path.parent().and_then(|p| p.file_name())
+                {
+                    under = under.push(dot()).push(text(format!("in {}", n.to_string_lossy())).size(12).wrapping(text::Wrapping::None));
+                }
+                let title = cell(&c.name, tagged.filter(|_| !c.name.is_empty()).map(|t| t.name.as_str()), 14, false);
+                let names = column![container(title).width(Length::Fill).clip(true), container(under).width(Length::Fill).clip(true)].spacing(1);
                 let row: Element<'a, Msg> = button(
                     row![
-                        button(text(if sel { "☑" } else { "☐" }).size(14).width(CHECK_W).center())
+                        button(text(if sel { "☑" } else { "☐" }).size(14).width(26).height(Length::Fill).center())
                             .padding(0)
                             .style(button::text)
                             .on_press(Msg::Toggle(i)),
-                        cell(&c.artist, tagged.map(|t| t.artist.as_str()), 3),
-                        cell(&song, tagged.filter(|_| !dupes && !c.name.is_empty()).map(|t| t.name.as_str()), 4),
-                        cell(&c.charter, tagged.map(|t| t.charter.as_str()), 2),
-                        text(match self.sort {
-                            Some(SortBy::MostPlayed | SortBy::MostTime) if self.plays_of(i) == 0 => "·".to_string(),
-                            Some(SortBy::MostPlayed) => crate::thousands(self.plays_of(i) as usize),
-                            Some(SortBy::MostTime) if c.song_length_ms == 0 => "–".to_string(),
-                            Some(SortBy::MostTime) => crate::api::play_time(self.time_played(i, cx)),
-                            _ => added_date(c.added),
-                        })
-                        .size(12)
-                        .width(ADDED_W),
-                        text(c.chart_type.label()).size(12).width(TYPE_W).center(),
-                        mark(Some(c.has_album_art)),
-                        mark(Some(c.has_background)),
-                        mark(Some(c.has_video)),
-                        mark(cx.lyrics.get(&c.path).copied()),
-                        score_cell(self.best.get(i).and_then(Option::as_ref), self.filter == Some(Filter::AlmostFc), SCORE_W),
-                        container(button(text("Open").size(11)).padding([2, 8]).style(button::text).on_press(Msg::Open(open)))
-                            .width(OPEN_W)
-                            .center_x(OPEN_W),
+                        names.width(Length::Fill),
                     ]
-                    .spacing(GAP)
+                    .push(
+                        column![]
+                            .push(self.best.get(i).and_then(Option::as_ref).map(|b| score(b, self.filter == Some(Filter::AlmostFc))))
+                            .push(self.sorted_by(i, cx).map(|s| text(s).size(12).wrapping(text::Wrapping::None).style(crate::style::muted_text)))
+                            .spacing(2)
+                            .align_x(Alignment::End),
+                    )
+                    .spacing(8)
                     .height(Length::Fill)
                     .align_y(Alignment::Center),
                 )
@@ -990,51 +1037,55 @@ impl Page {
                 .height(Length::Fill)
                 .padding(row_pad)
                 .on_press(Msg::Expand(i))
-                .style(move |t: &Theme, s| {
-                    let p = t.extended_palette();
-                    button::Style {
-                        background: match (sel, s) {
-                            (true, _) => Some(Background::Color(crate::style::selected(t).scale_alpha(0.5))),
-                            _ if is_open => Some(Background::Color(crate::style::weak(t))),
-                            (false, button::Status::Hovered) => Some(Background::Color(crate::style::weak(t))),
-                            _ if r % 2 == 1 => Some(Background::Color(crate::style::weakest(t))),
-                            _ => None,
-                        },
-                        text_color: p.background.base.text,
-                        ..Default::default()
-                    }
+                .style(move |t: &Theme, s| button::Style {
+                    background: if is_open {
+                        Some(Background::Color(crate::style::accent_tint(t, 0.16)))
+                    } else if sel {
+                        Some(Background::Color(crate::style::selected(t).scale_alpha(0.5)))
+                    } else {
+                        matches!(s, button::Status::Hovered).then(|| Background::Color(crate::style::weak(t)))
+                    },
+                    text_color: crate::style::fg(t),
+                    ..Default::default()
                 })
                 .into();
                 row.map(M)
             },
-            open_row.zip(details).map(|(r, (h, d))| {
-                let d = container(d)
-                    .padding(iced::Padding { top: 10.0, right: 26.0, bottom: 14.0, left: 12.0 + CHECK_W + GAP })
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .style(|t: &Theme| container::Style { background: Some(crate::style::weakest(t).into()), ..Default::default() });
-                (r, h, Element::from(d))
-            }),
             |vp| M(Msg::Scrolled(vp)),
-        );
-
-        column![
-            Element::from(container(top).padding([12, 14])).map(M),
-            Element::from(head).map(M),
-            rule::horizontal(1).style(crate::style::rule),
-            list,
-        ]
-        .height(Length::Fill)
-        .into()
+        )
     }
+
+    /// What the list is sorted by, for one chart (nothing when the row already shows it).
+    fn sorted_by(&self, i: usize, cx: &Ctx) -> Option<String> {
+        let c = &cx.catalog[i];
+        match self.sort? {
+            SortBy::Artist | SortBy::Song | SortBy::Charter => None,
+            SortBy::Newest | SortBy::Oldest => Some(added_date(c.added)),
+            SortBy::Hardest | SortBy::Easiest => self.tiers.get(i).copied().flatten().map(|t| format!("Fretwork {t}")),
+            SortBy::ListedHardest | SortBy::ListedEasiest => c.diff_guitar.map(|d| format!("Guitar {d}")),
+            SortBy::MostPlayed | SortBy::MostTime if self.plays_of(i) == 0 => None,
+            SortBy::MostPlayed => Some(match self.plays_of(i) {
+                1 => "1 play".to_string(),
+                n => format!("{} plays", crate::thousands(n as usize)),
+            }),
+            SortBy::MostTime => (c.song_length_ms > 0).then(|| crate::api::play_time(self.time_played(i, cx))),
+        }
+    }
+}
+
+/// Whether the window has room for the open chart beside the list.
+pub fn split(width: f32) -> bool {
+    width >= 940.0
+}
+
+/// How wide the list is when the open chart is beside it.
+pub fn list_width(width: f32) -> f32 {
+    (width * 0.36).clamp(340.0, 600.0)
 }
 
 /// Your best play of a chart, in its row: a full-combo badge or the accuracy, the stars, and
 /// the instrument when it isn't guitar.
-fn score_cell<'a>(best: Option<&crate::scores::Best>, misses: bool, width: f32) -> Element<'a, Msg> {
-    let Some(b) = best else {
-        return text("·").size(13).width(width).center().style(|t: &Theme| text::Style { color: Some(t.extended_palette().background.base.text.scale_alpha(0.45)) }).into();
-    };
+fn score<'a>(b: &crate::scores::Best, misses: bool) -> Element<'a, Msg> {
     let lead = if b.is_pfc {
         "PFC".to_string()
     } else if b.is_fc {
@@ -1052,8 +1103,6 @@ fn score_cell<'a>(best: Option<&crate::scores::Best>, misses: bool, width: f32) 
     let fc = b.is_fc;
     text(format!("{inst}{lead} ★{}", b.stars))
         .size(12)
-        .width(width)
-        .center()
         .wrapping(text::Wrapping::None)
         .style(move |t: &Theme| text::Style { color: fc.then(|| t.extended_palette().success.base.color) })
         .into()
@@ -1130,9 +1179,32 @@ mod tests {
         let mut p = Page::with_sort("most-played");
         p.refresh(&cx);
         assert_eq!(names(&p), ["Short", "Long", "Once", "Never"]);
-        // The heading switches to time: 40 minutes, 10, 5.
-        assert!(matches!(p.update(Msg::Sort(SortBy::MostTime), &cx), Out::Sorted(k) if k == "most-time"));
+        // By time: 40 minutes, 10, 5.
+        assert!(matches!(p.update(Msg::SortPicked(SortBy::MostTime), &cx), Out::Sorted(k) if k == "most-time"));
         assert_eq!(names(&p), ["Long", "Short", "Once", "Never"]);
+    }
+
+    #[test]
+    fn opens_charts_and_shows_whats_filtered() {
+        let mut cat = vec![crate::library::test_chart("A", "One", 1), crate::library::test_chart("B", "Two", 2)];
+        cat[1].has_video = !cat[0].has_video;
+        let cat: Vec<Arc<LocalChart>> = cat.into_iter().map(Arc::new).collect();
+        let lyrics = HashMap::new();
+        let cx = test_cx(&cat, &lyrics);
+        let mut p = Page::default();
+        p.refresh(&cx);
+        assert!(matches!(p.update(Msg::Expand(1), &cx), Out::Expanded(Some(c)) if c.name == "Two"));
+        assert!(matches!(p.update(Msg::Expand(1), &cx), Out::None), "a second click leaves it open");
+        // It stays open when a filter leaves it out of the list, until it's closed.
+        p.update(Msg::Show(Filter::Duplicates), &cx);
+        assert_eq!((p.shown.len(), p.filters_on()), (0, 1));
+        assert!(p.open_chart().is_some());
+        p.update(Msg::Filter(Filter::Duplicates), &cx);
+        assert_eq!((p.shown.len(), p.filters_on()), (2, 0));
+        p.update(Msg::Filter(Filter::NoVideo), &cx);
+        assert_eq!(p.shown.len(), 1);
+        assert!(matches!(p.update(Msg::Close, &cx), Out::Expanded(None)));
+        assert!(p.open_chart().is_none());
     }
 
     #[test]
@@ -1149,8 +1221,8 @@ mod tests {
         p.refresh(&cx);
         assert_eq!(names(&p), ["One", "Three", "Two"]);
 
-        // The Added heading flips to oldest first, and the change is reported for saving.
-        assert!(matches!(p.update(Msg::Sort(SortBy::Newest), &cx), Out::Sorted(k) if k == "oldest"));
+        // A change of order is reported for saving.
+        assert!(matches!(p.update(Msg::SortPicked(SortBy::Oldest), &cx), Out::Sorted(k) if k == "oldest"));
         assert_eq!(names(&p), ["Two", "Three", "One"]);
 
         assert!(matches!(p.update(Msg::SortPicked(SortBy::Artist), &cx), Out::Sorted(k) if k.is_empty()));

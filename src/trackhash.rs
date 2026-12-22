@@ -281,8 +281,13 @@ fn hashes(parsed: &crate::chart::ParsedChart) -> Vec<(String, String, String)> {
     parsed.tracks.iter().map(|t| (t.instrument.to_string(), t.difficulty.to_string(), track_hash(parsed, t, CURRENT))).collect()
 }
 
-pub(crate) fn parse_files(files: &[(String, Vec<u8>)], ini: Option<&[(String, String)]>) -> Result<crate::chart::ParsedChart, String> {
-    let lower = |n: &str| n.rsplit(['/', '\\']).next().unwrap_or(n).to_ascii_lowercase();
+/// A file's name without its folder, in lower case.
+fn lower(n: &str) -> String {
+    n.rsplit(['/', '\\']).next().unwrap_or(n).to_ascii_lowercase()
+}
+
+/// The notes to read of a chart's files, and whether they're a .mid.
+pub(crate) fn notes_file(files: &[(String, Vec<u8>)]) -> Option<(&[u8], bool)> {
     let is_chart = |n: &str| n.ends_with(".chart") || n.ends_with(".mid");
     let mut charts: Vec<&(String, Vec<u8>)> = files.iter().filter(|(n, _)| is_chart(&lower(n))).collect();
     // notes.* first, then .mid before .chart.
@@ -290,7 +295,11 @@ pub(crate) fn parse_files(files: &[(String, Vec<u8>)], ini: Option<&[(String, St
         let n = lower(n);
         (!(n == "notes.chart" || n == "notes.mid"), !n.ends_with(".mid"))
     });
-    let (name, data) = charts.first().ok_or("This chart has no notes.chart or notes.mid.")?;
+    charts.first().map(|(n, d)| (d.as_slice(), lower(n).ends_with(".mid")))
+}
+
+pub(crate) fn parse_files(files: &[(String, Vec<u8>)], ini: Option<&[(String, String)]>) -> Result<crate::chart::ParsedChart, String> {
+    let (data, is_midi) = notes_file(files).ok_or("This chart has no notes.chart or notes.mid.")?;
     let mods = match ini {
         Some(pairs) => modifiers_from_ini(pairs),
         None => {
@@ -299,7 +308,7 @@ pub(crate) fn parse_files(files: &[(String, Vec<u8>)], ini: Option<&[(String, St
             ini.map(|(_, d)| modifiers_from_ini(&ini_pairs(d))).unwrap_or_default()
         }
     };
-    crate::chart::parse_chart_file(data, lower(name).ends_with(".mid"), &mods)
+    crate::chart::parse_chart_file(data, is_midi, &mods)
 }
 
 #[cfg(test)]

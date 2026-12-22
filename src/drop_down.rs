@@ -15,6 +15,8 @@ use iced::{Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vect
 
 /// Space between the anchor and the menu.
 const GAP: f32 = 4.0;
+/// Kept clear between a menu and the window's right edge.
+const EDGE: f32 = 8.0;
 
 pub struct DropDown<'a, Message> {
     anchor: Element<'a, Message>,
@@ -165,7 +167,7 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_,
         let (node, down) = if node.size().height <= below || below >= above { (node, true) } else { (fit(above), false) };
         let h = node.size().height;
         let y = if down { a.y + a.height + GAP } else { a.y - GAP - h };
-        let x = a.x.min(window.width - width).max(0.0);
+        let x = a.x.min(window.width - width - EDGE).max(0.0);
         node.move_to(Point::new(x, y))
     }
 

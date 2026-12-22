@@ -21,17 +21,6 @@ pub enum ChartType {
     None,
 }
 
-impl ChartType {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Chart => ".chart",
-            Self::Mid => ".mid",
-            Self::Sng => ".sng",
-            Self::None => "—",
-        }
-    }
-}
-
 /// Tagged originals of a library chart's text (see `LocalChart::tagged`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tagged {

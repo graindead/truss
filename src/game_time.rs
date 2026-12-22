@@ -107,23 +107,36 @@ fn fixed_drives() -> Vec<PathBuf> {
 /// folder), or in Documents, with or without a PlayerData folder. Every copy of the game found
 /// counts.
 fn folders() -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = data_folders().into_iter().map(|d| d.join("Logs")).filter(|d| d.is_dir()).collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// The folders the game may keep your things in (settings, logs, the last play's results), of
+/// every copy of it found.
+pub fn player_folders() -> Vec<PathBuf> {
+    let mut all = data_folders();
+    all.retain(|d| d.is_dir());
+    all.sort();
+    all.dedup();
+    all
+}
+
+fn data_folders() -> Vec<PathBuf> {
     let user = directories::UserDirs::new();
     let documents = user.as_ref().and_then(|u| u.document_dir()).map(|d| d.join("Clone Hero"));
     let onedrive = user.as_ref().map(|u| u.home_dir().join("OneDrive").join("Documents").join("Clone Hero"));
     // Where the colour profiles are: PlayerData\Custom\Colors.
     let colors = crate::color_profile::folder().and_then(|c| c.ancestors().nth(2).map(PathBuf::from));
-    let mut all: Vec<PathBuf> = [crate::ch_sprites::find_install(), documents, onedrive]
+    [crate::ch_sprites::find_install(), documents, onedrive]
         .into_iter()
         .flatten()
         .chain(run_folders())
         .chain(installs().iter().cloned())
-        .flat_map(|d| [d.join("PlayerData").join("Logs"), d.join("Logs")])
-        .chain(colors.map(|d| d.join("Logs")))
-        .filter(|d| d.is_dir())
-        .collect();
-    all.sort();
-    all.dedup();
-    all
+        .flat_map(|d| [d.join("PlayerData"), d])
+        .chain(colors)
+        .collect()
 }
 
 /// The sessions in these folders, with the ones kept in `cache` whose logs are gone. None when

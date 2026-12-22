@@ -227,7 +227,7 @@ impl IssueTool {
     }
 
     fn filter_rows(&mut self) {
-        self.list.set_id("issue-list");
+        self.list.set_up("issue-list", crate::vlist::ROW_H);
         self.shown = (0..self.rows.len()).filter(|&i| self.only.as_ref().is_none_or(|k| &self.rows[i].issue == k)).collect();
         self.list.reset();
     }
@@ -345,7 +345,6 @@ impl IssueTool {
                                 })
                                 .into()
                             },
-                            None,
                             IssueMsg::Scrolled,
                         ),
                     ]
