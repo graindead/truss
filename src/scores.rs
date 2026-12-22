@@ -26,6 +26,11 @@ pub struct Best {
     pub accuracy: String,
     pub notes_hit: u32,
     pub note_count: u32,
+    /// When it was played (as the server gives it).
+    pub played_at: String,
+    /// The score in the game's older file, which leaves out what newer versions add.
+    #[serde(skip)]
+    pub file_score: u64,
 }
 
 impl Best {
@@ -83,6 +88,11 @@ impl Scores {
     /// The same, for a chart's `key` worked out already.
     pub fn best_for_key(&self, key: &str) -> Option<&Best> {
         self.by_chart.get(key)?.iter().max_by_key(|b| b.rank())
+    }
+
+    /// When the last of your best scores on a chart was made (seconds since 1970).
+    pub fn last_played(&self, key: &str) -> Option<i64> {
+        self.by_chart.get(key)?.iter().filter_map(|b| chrono::DateTime::parse_from_rfc3339(&b.played_at).ok()).map(|t| t.timestamp()).max()
     }
 }
 
@@ -164,6 +174,8 @@ impl From<open_chl_api::Score> for Best {
             accuracy: s.accuracy.unwrap_or_default(),
             notes_hit: s.notes_hit,
             note_count: s.note_count,
+            played_at: s.created_at,
+            file_score: 0,
         }
     }
 }

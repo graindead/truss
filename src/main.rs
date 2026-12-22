@@ -66,6 +66,7 @@ mod color_editor;
 mod color_profile;
 mod scores;
 mod library_fretwork;
+mod local_board;
 mod local_scores;
 mod replays;
 mod sections;
@@ -346,6 +347,7 @@ impl std::fmt::Display for GraphInst {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibTab {
     Leaderboard,
+    Local,
     Missed,
     Patterns,
 }
@@ -529,6 +531,8 @@ struct App {
     local_scores_busy: bool,
     /// Your plays kept section by section, and how the open chart's are shown.
     section_plays: Arc<sections::Plays>,
+    /// The part picked under Local scores.
+    local_part: Option<local_board::Part>,
     sections_view: sections::View,
     scores_asked: Option<std::time::Instant>,
     /// Fretwork tiers of the library's charts, the catalog they're for (its `catalog_rev`), and
@@ -648,8 +652,8 @@ enum Message {
     /// A leaderboard score was clicked: show its card. Then its picture (with its score id).
     OpenScore(Box<open_chl_api::Score>),
     OptimalFound(optimal::Key, Option<i64>),
-    /// The card's picture, and whether it has the optimal score.
-    ScoreDrawn(u64, bool, Option<Arc<players::score_card::Picture>>),
+    /// The card's picture, and which drawing of it this is.
+    ScoreDrawn(u64, u32, Option<Arc<players::score_card::Picture>>),
     SaveScore,
     CopyScore,
     /// What copying or saving a card did (its score id; None: not saved after all).
@@ -701,6 +705,7 @@ enum Message {
     /// The replays were read; the plays kept, when some were new.
     ReplaysRead(Option<Arc<sections::Plays>>),
     LibraryTab(LibTab),
+    LocalPart(local_board::Part),
     LibraryMore,
     Sections(sections::Msg),
     /// Preview the library chart whose details are open.
@@ -1139,6 +1144,7 @@ impl App {
             local_scores_for: None,
             local_scores_busy: false,
             section_plays: Arc::default(),
+            local_part: None,
             sections_view: Default::default(),
             catalog_stale: false,
             library_error: None,
@@ -1378,6 +1384,7 @@ impl App {
             busy: self.library_busy,
             scores: self.my_scores.as_deref(),
             local_scores: self.local_scores.as_deref(),
+            section_plays: &self.section_plays,
             scores_error: self.scores_error.as_deref(),
             near_fc_misses: self.settings.near_fc_misses,
             tiers: self.library_tiers.as_deref(),
@@ -1659,6 +1666,7 @@ impl App {
                 let tab = |label: &'static str, t: LibTab| style::tab(label, self.lib_tab == t, 13, Message::LibraryTab(t));
                 let shown: Element<'_, Message> = match self.lib_tab {
                     LibTab::Leaderboard => self.leaderboard_body(c, false),
+                    LibTab::Local => self.local_board_view(d),
                     LibTab::Missed => self
                         .sections_view(d.notes_md5.as_ref(), &d.starts)
                         .unwrap_or_else(|| text("No plays recorded yet").size(12).style(style::muted_text).into()),
@@ -1669,7 +1677,7 @@ impl App {
                     .push(self.library_header(d, c, inner))
                     .push(self.library_graph(c, 150.0))
                     .push(column![
-                        row![tab("Leaderboard", LibTab::Leaderboard), tab("Missed notes", LibTab::Missed), tab("Patterns", LibTab::Patterns)].spacing(16),
+                        row![tab("Leaderboard", LibTab::Leaderboard), tab("Local scores", LibTab::Local), tab("Missed notes", LibTab::Missed), tab("Patterns", LibTab::Patterns)].spacing(16),
                         style::divider(false),
                     ])
                     .push(container(shown).max_width(860))
@@ -2798,7 +2806,7 @@ impl App {
                     }
                 }
                 self.art_version += 1;
-                self.pump_art()
+                Task::batch([self.pump_art(), self.cover_loaded()])
             }
 
             Message::Download(i) => {
@@ -3261,10 +3269,9 @@ impl App {
             Message::FindScores(md5) => self.find_scores(md5),
             Message::OpenScore(s) => self.open_score(*s),
             Message::OptimalFound(key, o) => self.optimal_found(key, o),
-            // (A picture without the optimal score may be ready after the one with it.)
-            Message::ScoreDrawn(id, with, picture) => {
-                if let Some(c) = self.score_card.as_mut().filter(|c| c.score.score_id == id && c.optimal.is_some() == with) {
-                    c.drawn(picture);
+            Message::ScoreDrawn(id, n, picture) => {
+                if let Some(c) = self.score_card.as_mut().filter(|c| c.score.score_id == id) {
+                    c.drawn(n, picture);
                 }
                 Task::none()
             }
@@ -3541,6 +3548,10 @@ impl App {
                 self.lib_tab = t;
                 self.load_board()
             }
+            Message::LocalPart(p) => {
+                self.local_part = Some(p);
+                Task::none()
+            }
             Message::LibraryMore => {
                 self.lib_more = !self.lib_more;
                 Task::none()
@@ -3548,6 +3559,8 @@ impl App {
             Message::ReplaysRead(None) => Task::none(),
             Message::SectionPlays(p) | Message::ReplaysRead(Some(p)) => {
                 self.section_plays = p;
+                // (For what was played last.)
+                self.refresh_pages();
                 Task::none()
             }
             Message::Sections(m) => {
@@ -3730,7 +3743,7 @@ impl App {
                     self.watch_pending.1 = false;
                 }
                 self.watch_local = found.map(|(chart, art)| (k, chart, art));
-                Task::none()
+                self.cover_loaded()
             }
             Message::WatchChart(k, chart) => {
                 if self.watch_chart.as_ref().is_some_and(|(have, _)| *have == k) {

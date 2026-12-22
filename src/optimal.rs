@@ -40,11 +40,6 @@ fn options(s: &Score) -> Option<Options> {
     })
 }
 
-/// Whether a score's part has a best score to show.
-pub fn possible(s: &Score) -> bool {
-    options(s).is_some()
-}
-
 /// What a best score is kept by: scores on the same part, at the same speed and with the same
 /// timing, have the same one.
 pub type Key = (String, String, String, u32, bool);
@@ -91,13 +86,14 @@ mod tests {
     #[test]
     fn only_for_parts_and_modifiers_chopt_does() {
         let s = Score { instrument: "guitar".into(), difficulty: "expert".into(), speed: 150, ..Default::default() };
+        let some = |s: &Score| key(s).is_some();
         let with = |m: &str| Score { modifiers: vec![m.into()], ..s.clone() };
-        assert!(possible(&s) && possible(&with("mirrorMode")));
+        assert!(some(&s) && some(&with("mirrorMode")));
         assert_eq!(options(&with("precisionMode")).map(|o| (o.precision, o.speed)), Some((true, 150)));
         assert_ne!(key(&s), key(&with("precisionMode")));
-        assert!(!possible(&with("noteShuffle")) && !possible(&with("modFull")));
-        assert!(!possible(&Score { instrument: "prodrums".into(), ..s.clone() }));
-        assert!(!possible(&Score { speed: 101, ..s }));
+        assert!(!some(&with("noteShuffle")) && !some(&with("modFull")));
+        assert!(!some(&Score { instrument: "prodrums".into(), ..s.clone() }));
+        assert!(!some(&Score { speed: 101, ..s }));
     }
 
     #[test]

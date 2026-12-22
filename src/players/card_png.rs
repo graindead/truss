@@ -20,7 +20,7 @@ pub struct Colors {
     pub(super) bg: Rgb,
     /// The top band of the single-player card.
     tint: Rgb,
-    accent: Rgb,
+    pub(super) accent: Rgb,
     pub(super) raised: Rgb,
     pub(super) line: Rgb,
     pub(super) text: Rgb,
@@ -118,6 +118,13 @@ fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     b.finish()
 }
 
+/// The middle of a picture, cut to this shape (width over height).
+fn middle(img: &image::RgbaImage, shape: f32) -> image::RgbaImage {
+    let (w, h) = (img.width().max(1), img.height().max(1));
+    let (cw, ch) = if w as f32 / h as f32 > shape { (((h as f32 * shape) as u32).max(1), h) } else { (w, ((w as f32 / shape) as u32).max(1)) };
+    image::imageops::crop_imm(img, (w - cw.min(w)) / 2, (h - ch.min(h)) / 2, cw, ch).to_image()
+}
+
 impl Card {
     /// An empty card, its size in card units.
     pub(super) fn new(w: f32, h: f32, k: Colors) -> Option<Card> {
@@ -143,6 +150,62 @@ impl Card {
             let stroke = tiny_skia::Stroke { width: 1.5 * SCALE, ..Default::default() };
             self.pix.stroke_path(&path, &paint(o), &stroke, Transform::identity(), None);
         }
+    }
+
+    /// A rounded box of a see-through colour.
+    pub(super) fn wash(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgb, alpha: f32) {
+        let Some(path) = rounded(x, y, w, h, r) else { return };
+        let mut p = paint(c);
+        p.set_color_rgba8(c[0], c[1], c[2], (alpha * 255.0).round() as u8);
+        self.pix.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+    }
+
+    /// A star around a point.
+    pub(super) fn star(&mut self, x: f32, y: f32, radius: f32, c: Rgb) {
+        let mut b = PathBuilder::new();
+        for i in 0..10 {
+            let r = if i % 2 == 0 { radius } else { radius * 0.45 } * SCALE;
+            let (sin, cos) = (i as f32 * std::f32::consts::PI / 5.0).sin_cos();
+            let (px, py) = (x * SCALE + r * sin, y * SCALE - r * cos);
+            if i == 0 { b.move_to(px, py) } else { b.line_to(px, py) }
+        }
+        b.close();
+        if let Some(path) = b.finish() {
+            self.pix.fill_path(&path, &paint(c), FillRule::Winding, Transform::identity(), None);
+        }
+    }
+
+    /// A cover, cropped to a square, in a rounded box.
+    pub(super) fn cover(&mut self, img: &image::RgbaImage, x: f32, y: f32, side: f32, r: f32) {
+        let px = (side * SCALE) as u32;
+        let img = image::imageops::resize(&middle(img, 1.0), px, px, image::imageops::FilterType::CatmullRom);
+        self.picture((px, px, img.as_raw()), x, y, side, r);
+    }
+
+    /// A cover, blurred, over the whole card.
+    pub(super) fn blurred(&mut self, img: &image::RgbaImage) {
+        let (w, h) = (self.pix.width(), self.pix.height());
+        // Blurred small, then stretched: the same to look at, and much quicker.
+        let (sw, sh) = (150, 150 * h / w.max(1));
+        let small = image::imageops::resize(&middle(img, w as f32 / h as f32), sw, sh.max(1), image::imageops::FilterType::Triangle);
+        let small = image::imageops::blur(&small, 9.0);
+        let big = image::imageops::resize(&small, w, h, image::imageops::FilterType::CatmullRom);
+        for (to, from) in self.pix.data_mut().chunks_exact_mut(4).zip(big.pixels()) {
+            to.copy_from_slice(&[from[0], from[1], from[2], 255]);
+        }
+    }
+
+    /// How wide some text is.
+    pub(super) fn width(&self, s: &str, size: f32, bold: bool) -> f32 {
+        let mut guard = crate::chopt::draw::fonts().lock().unwrap_or_else(|e| e.into_inner());
+        let fs = &mut guard.0;
+        let px = size * SCALE;
+        let mut buf = Buffer::new(fs, Metrics::new(px, px * 1.3));
+        buf.set_size(fs, None, None);
+        let attrs = Attrs::new().family(Family::Name("Segoe UI")).weight(if bold { Weight::BOLD } else { Weight::NORMAL });
+        buf.set_text(fs, s, &attrs, Shaping::Advanced, None);
+        buf.shape_until_scroll(fs, false);
+        buf.layout_runs().fold(0.0f32, |w, r| w.max(r.line_w)) / SCALE
     }
 
     /// A picture with see-through parts, this tall, around `x`.
@@ -208,14 +271,7 @@ impl Card {
 
     /// The size at which text fits in `max`: `size`, or smaller down to `least`.
     fn size_to_fit(&self, s: &str, size: f32, least: f32, bold: bool, max: f32) -> f32 {
-        let mut guard = crate::chopt::draw::fonts().lock().unwrap_or_else(|e| e.into_inner());
-        let fs = &mut guard.0;
-        let attrs = Attrs::new().family(Family::Name("Segoe UI")).weight(if bold { Weight::BOLD } else { Weight::NORMAL });
-        let mut buf = Buffer::new(fs, Metrics::new(size * SCALE, size * SCALE * 1.3));
-        buf.set_size(fs, None, None);
-        buf.set_text(fs, s, &attrs, Shaping::Advanced, None);
-        buf.shape_until_scroll(fs, false);
-        let width = buf.layout_runs().map(|r| r.line_w).fold(0.0, f32::max) / SCALE;
+        let width = self.width(s, size, bold);
         // A hair smaller than it works out to, as letters don't scale perfectly evenly.
         if width <= max { size } else { (size * max / width * 0.99).max(least) }
     }
