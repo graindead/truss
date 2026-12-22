@@ -274,6 +274,17 @@ pub fn subtle(t: &Theme, s: button::Status) -> button::Style {
     }
 }
 
+/// A drop-down menu's item: plain text, shaded on hover, faded when it can't be used.
+pub fn subtle_item(t: &Theme, s: button::Status) -> button::Style {
+    let hover = matches!(s, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: hover.then(|| Background::Color(raised(t))),
+        text_color: if matches!(s, button::Status::Disabled) { muted(t).scale_alpha(0.5) } else { fg(t) },
+        border: Border::default().rounded(4),
+        ..Default::default()
+    }
+}
+
 /// Divider lines in the theme's hairline colour.
 pub fn rule(t: &Theme) -> iced::widget::rule::Style {
     let mut st = iced::widget::rule::default(t);

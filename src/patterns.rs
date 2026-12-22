@@ -306,11 +306,12 @@ pub fn tagged(s: &Shares, k: usize) -> bool {
 }
 
 /// The patterns of a library chart's Expert guitar track, with their shares, if it has one.
-pub fn for_local_chart(path: &std::path::Path) -> Option<Shares> {
-    let (files, ini) = crate::leaderboard::local_note_files(path).ok()?;
-    let parsed = crate::trackhash::parse_files(&files, ini.as_deref()).ok()?;
-    let t = parsed.tracks.iter().find(|t| t.difficulty == "expert" && t.instrument == "guitar")?;
-    Some(shares(t))
+pub fn for_local_chart(path: &std::path::Path) -> (Option<Shares>, crate::sections::Starts) {
+    let parsed = crate::leaderboard::local_note_files(path).and_then(|(files, ini)| crate::trackhash::parse_files(&files, ini.as_deref()));
+    let Ok(parsed) = parsed else { return Default::default() };
+    let guitar = parsed.tracks.iter().find(|t| t.difficulty == "expert" && t.instrument == "guitar").map(shares);
+    let starts = parsed.section_names.iter().zip(&parsed.sections).map(|(n, t)| (n.clone(), t.ms)).collect();
+    (guitar, starts)
 }
 
 #[cfg(test)]
@@ -369,7 +370,7 @@ mod tests {
         }
         let mut charts = Vec::new();
         walk(std::path::Path::new(&std::env::var("TRUSS_PATTERN_LIB").unwrap()), &mut charts);
-        let all: Vec<Shares> = charts.iter().filter_map(|c| for_local_chart(c)).collect();
+        let all: Vec<Shares> = charts.iter().filter_map(|c| for_local_chart(c).0).collect();
         println!("{} charts with Expert guitar", all.len());
         for (k, p) in Pattern::ALL.iter().enumerate() {
             let mut v: Vec<f32> = all.iter().map(|s| s[k]).collect();

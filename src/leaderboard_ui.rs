@@ -5,6 +5,7 @@ use crate::api::Chart;
 use crate::leaderboard::{self, Hashes, Track};
 use crate::players::score_card;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use crate::{App, Message, style};
 use iced::widget::{button, column, container, pick_list, row, scrollable, text};
 use iced::{Alignment, Border, Color, Element, Length, Task, Theme};
@@ -46,8 +47,18 @@ pub struct ScoreCard {
     pub score: open_chl_api::Score,
     /// The picture, to save and to show, once it's drawn (None in it: it couldn't be).
     picture: Option<Option<(Arc<score_card::Picture>, iced::widget::image::Handle)>>,
+    /// The most points the chart can give, once it's worked out.
+    pub optimal: Option<i64>,
+    /// Stops working it out.
+    cancel: Arc<AtomicBool>,
     /// What the last copy or save did.
     pub note: Option<Result<String, String>>,
+}
+
+impl Drop for ScoreCard {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 impl ScoreCard {
@@ -140,7 +151,9 @@ impl App {
             Some(Hashes::Working) => return Task::none(),
             _ => {}
         }
-        if !self.settings.show_leaderboard {
+        // The Library shows it in a tab; Browse in a section that can be closed.
+        let showing = if self.screen == crate::Screen::Library { self.lib_tab == crate::LibTab::Leaderboard } else { self.settings.show_leaderboard };
+        if !showing {
             return Task::none();
         }
         let Some(track) = self.board_track(c) else { return Task::none() };
@@ -164,7 +177,13 @@ impl App {
         if !open {
             return header.into();
         }
-        let mut col = column![header].spacing(8);
+        column![header, self.leaderboard_body(c, true)].spacing(8).into()
+    }
+
+    /// A chart's leaderboard and its pickers; the scores in a scrolling box, or (not `boxed`)
+    /// all of them.
+    pub fn leaderboard_body(&self, c: &Chart, boxed: bool) -> Element<'_, Message> {
+        let mut col = column![].spacing(8);
 
         let state = self.hashes.get(&c.md5);
         if matches!(state, Some(Hashes::Working)) {
@@ -245,12 +264,12 @@ impl App {
             return col.push(text("No scores yet for this chart version.").size(12).style(muted)).into();
         }
 
-        col.push(self.board_body(board, None)).into()
+        col.push(self.board_body(board, None, boxed)).into()
     }
 
-    /// A board's scores (in a scrolling panel), under how many there are and the website's link. `me`'s row is highlighted.
+    /// A board's scores (in a scrolling panel if `boxed`), under how many there are and the website's link. `me`'s row is highlighted.
     /// Clicking a score opens its card.
-    pub fn board_body<'a>(&'a self, board: &'a leaderboard::Board, me: Option<u64>) -> Element<'a, Message> {
+    pub fn board_body<'a>(&'a self, board: &'a leaderboard::Board, me: Option<u64>, boxed: bool) -> Element<'a, Message> {
         let mut list = column![].spacing(2);
         for s in &board.scores {
             let badge: Element<_> = if s.is_pfc || s.is_fc {
@@ -303,7 +322,11 @@ impl App {
             })
             .on_press_with(move || Message::OpenScore(Box::new(s.clone()))));
         }
-        let list_panel = container(scrollable(list).spacing(4).height(Length::Shrink)).max_height(300).padding(4).style(style::panel);
+        let list_panel = if boxed {
+            container(scrollable(list).spacing(4).height(Length::Shrink)).max_height(300).padding(4).style(style::panel)
+        } else {
+            container(list)
+        };
 
         // The player count covers every speed and modifier, the list only normal runs.
         let players = format!(
@@ -321,13 +344,52 @@ impl App {
         column![about, list_panel].spacing(6).into()
     }
 
-    /// Shows a score's card: drawn in the background, in the theme's colours.
+    /// Shows a score's card, and works out the chart's optimal score for it.
     pub fn open_score(&mut self, score: open_chl_api::Score) -> Task<Message> {
+        let key = crate::optimal::key(&score);
+        let optimal = key.as_ref().and_then(|k| self.optimal_scores.get(k)).copied();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let find = match key {
+            Some(k) if optimal.is_none() => {
+                let sources = self.score_sources();
+                Task::perform(crate::optimal::find(score.clone(), sources, cancel.clone()), move |o| Message::OptimalFound(k.clone(), o))
+            }
+            _ => Task::none(),
+        };
+        self.score_card = Some(ScoreCard { score, picture: None, optimal, cancel, note: None });
+        Task::batch([self.draw_score(), find])
+    }
+
+    /// Where to read the chart whose leaderboard is showing.
+    fn score_sources(&self) -> Vec<leaderboard::Source> {
+        let charts: Vec<&Chart> = if self.screen == crate::Screen::Watched {
+            let local = self.watch_local.as_ref().map(|(_, c, _)| &**c);
+            local.into_iter().chain(self.watch_chart.as_ref().and_then(|(_, c)| c.as_deref())).collect()
+        } else {
+            self.current_chart().into_iter().collect()
+        };
+        charts.into_iter().filter_map(|c| self.chart_source(c)).filter(leaderboard::Source::is_cheap).collect()
+    }
+
+    /// Keeps an optimal score, and adds it to the open card if it's that part's.
+    pub fn optimal_found(&mut self, key: crate::optimal::Key, optimal: Option<i64>) -> Task<Message> {
+        let Some(o) = optimal else { return Task::none() };
+        let Some(card) = self.score_card.as_mut().filter(|c| crate::optimal::key(&c.score).as_ref() == Some(&key)) else {
+            self.optimal_scores.insert(key, o);
+            return Task::none();
+        };
+        card.optimal = Some(o);
+        self.optimal_scores.insert(key, o);
+        self.draw_score()
+    }
+
+    /// Draws the open card in the background, in the theme's colours.
+    fn draw_score(&self) -> Task<Message> {
+        let Some(card) = &self.score_card else { return Task::none() };
         let colors = crate::players::card_png::Colors::from_theme(&self.theme);
-        let (id, s) = (score.score_id, score.clone());
-        self.score_card = Some(ScoreCard { score, picture: None, note: None });
-        Task::perform(async move { tokio::task::spawn_blocking(move || score_card::draw(&s, colors).map(Arc::new)).await.ok().flatten() }, move |p| {
-            Message::ScoreDrawn(id, p)
+        let (id, s, o) = (card.score.score_id, card.score.clone(), card.optimal);
+        Task::perform(async move { tokio::task::spawn_blocking(move || score_card::draw(&s, o, colors).map(Arc::new)).await.ok().flatten() }, move |p| {
+            Message::ScoreDrawn(id, o.is_some(), p)
         })
     }
 

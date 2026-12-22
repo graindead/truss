@@ -72,26 +72,22 @@ pub fn source(c: &Chart) -> Option<Source> {
 
 /// Reads a chart's notes and works out its track hashes.
 pub async fn compute(src: Source) -> Result<Computed, String> {
+    let (files, meta) = note_files(src).await?;
+    tokio::task::spawn_blocking(move || crate::trackhash::hash_files(&files, meta.as_deref())).await.map_err(|e| e.to_string())?
+}
+
+/// Reads a chart's notes and song.ini.
+pub async fn note_files(src: Source) -> Result<NoteFiles, String> {
     match src {
-        Source::Encore(url) => {
-            let (meta, files) = crate::sng::fetch_remote_notes(&url).await?;
-            tokio::task::spawn_blocking(move || crate::trackhash::hash_files(&files, Some(&meta))).await.map_err(|e| e.to_string())?
-        }
-        Source::Local(path) => tokio::task::spawn_blocking(move || {
-            let (files, meta) = local_note_files(&path)?;
-            crate::trackhash::hash_files(&files, meta.as_deref())
-        })
-        .await
-        .map_err(|e| e.to_string())?,
+        Source::Encore(url) => crate::sng::fetch_remote_notes(&url).await.map(|(meta, files)| (files, Some(meta))),
+        Source::Local(path) => tokio::task::spawn_blocking(move || local_note_files(&path)).await.map_err(|e| e.to_string())?,
         #[cfg(feature = "rhythmverse")]
-        Source::RhythmVerse(rv) => {
-            let files = crate::rhythmverse::fetch_note_files(&rv).await?;
-            tokio::task::spawn_blocking(move || crate::trackhash::hash_files(&files, None)).await.map_err(|e| e.to_string())?
-        }
+        Source::RhythmVerse(rv) => crate::rhythmverse::fetch_note_files(&rv).await.map(|files| (files, None)),
     }
 }
 
-type NoteFiles = (Vec<(String, Vec<u8>)>, Option<Vec<(String, String)>>);
+/// A chart's files (name, bytes), and a .sng's metadata.
+pub type NoteFiles = (Vec<(String, Vec<u8>)>, Option<Vec<(String, String)>>);
 
 /// The notes and song.ini of a chart on disk: a folder's files, or a .sng's entries and metadata.
 pub fn local_note_files(path: &std::path::Path) -> Result<NoteFiles, String> {
