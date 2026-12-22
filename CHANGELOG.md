@@ -3,6 +3,12 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.59
+
+- **Fixed:** Truss Rating left out v12's note adjustment for charts in your own library, so the
+  same player could show a different TR on different computers. Numbers may change, for you and for
+  anyone you look up.
+
 ## v0.1.58
 
 - **Note patterns:** chart details in Library and Browse show tags for the patterns a chart is full
