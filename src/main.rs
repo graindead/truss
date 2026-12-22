@@ -139,6 +139,10 @@ fn main() -> iced::Result {
         if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
             std::env::set_var("TOKIO_WORKER_THREADS", "4");
         }
+        #[cfg(target_os = "linux")]
+        if let Some(cookie) = platform::blank_sound_cookie() {
+            std::env::set_var("PULSE_COOKIE", cookie);
+        }
         // DX12 starts faster and uses ~40% less memory than Vulkan/GL on Windows.
         #[cfg(windows)]
         if std::env::var_os("WGPU_BACKEND").is_none() {
