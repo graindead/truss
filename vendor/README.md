@@ -8,3 +8,5 @@ used through `[patch.crates-io]` in `Cargo.toml`. Each has a few lines changed, 
   through a DirectComposition visual) and prefers pre-multiplied alpha, which DXGI composition
   swapchains require.
 - `iced_winit` 0.14.1: creates a transparent window without a GDI redirection surface.
+
+`iced_wgpu` also rounds the window's corners on Linux (`src/window/corners.rs`), where the program has to.

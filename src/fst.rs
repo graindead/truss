@@ -56,6 +56,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(60);
 /// How often to read `FST.status` while waiting.
 pub const POLL: Duration = Duration::from_millis(250);
 
+#[cfg(windows)]
 const EVENT_NAME: &str = r"Local\FST.Rescan";
 
 /// Whether Clone Hero is running with FST (its event exists). The handle is closed again

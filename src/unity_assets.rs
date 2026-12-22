@@ -459,8 +459,7 @@ fn read_atlas(f: &AssetFile, id: i64) -> R<HashMap<([u8; 16], i64), Placement>> 
 
 /// Clone Hero's data folder ("Clone Hero_Data") in an install folder, if it's one.
 pub fn data_folder(install: &Path) -> Option<PathBuf> {
-    let d = install.join("Clone Hero_Data");
-    d.join("resources.assets").is_file().then_some(d)
+    crate::platform::DATA_FOLDERS.iter().map(|n| install.join(n)).find(|d| d.join("resources.assets").is_file())
 }
 
 #[cfg(test)]

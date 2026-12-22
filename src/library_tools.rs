@@ -149,6 +149,7 @@ pub fn video_files(catalog: &[Arc<LocalChart>]) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn exact_copies_keep_the_best_and_spare_packs() {
         let chart = |path: &str, hash: &str, art: bool, added: u64| {
@@ -177,6 +178,17 @@ mod tests {
         assert_eq!(in_group, vec![true, true, true, true, true, true, false]);
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn only_top_level_charts_are_loose() {
+        let roots = [PathBuf::from("/m/Songs"), PathBuf::from("/m/Songs/Packs")];
+        assert!(is_loose(Path::new("/m/Songs/Artist - Song (Me)"), &roots));
+        assert!(is_loose(Path::new("/m/Songs/Packs/Artist - Song"), &roots));
+        assert!(!is_loose(Path::new("/m/Songs/Rage Quit/Tier 1/Song"), &roots));
+        assert!(!is_loose(Path::new("/m/Songs/Packs/Rage Quit/Song"), &roots));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn only_top_level_charts_are_loose() {
         let roots = [PathBuf::from(r"C:\Songs"), PathBuf::from(r"C:\Songs\!!1 Packs")];

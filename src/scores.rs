@@ -101,10 +101,15 @@ pub fn key(artist: &str, name: &str, charter: &str) -> String {
     format!("{}|{}|{}", norm(artist), norm(name), norm(charter))
 }
 
-/// Clone Hero's own folder of logs and caches (AppData\LocalLow\srylain Inc_\Clone Hero).
+/// Clone Hero's own folder of logs and caches (AppData\LocalLow\srylain Inc_\Clone Hero, or
+/// ~/.config/unity3d/srylain Inc_/Clone Hero on Linux).
 pub fn game_data_dir() -> Option<PathBuf> {
-    let home = directories::UserDirs::new()?.home_dir().to_path_buf();
-    Some(home.join("AppData").join("LocalLow").join("srylain Inc_").join("Clone Hero"))
+    let unity = if cfg!(windows) {
+        directories::UserDirs::new()?.home_dir().join("AppData").join("LocalLow")
+    } else {
+        directories::BaseDirs::new()?.config_dir().join("unity3d")
+    };
+    Some(unity.join("srylain Inc_").join("Clone Hero"))
 }
 
 /// Every account number in the game's last two logs, with how often each comes up (most

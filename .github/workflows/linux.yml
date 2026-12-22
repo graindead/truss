@@ -1,0 +1,73 @@
+# Tests and builds Truss for Linux, then opens it on a virtual screen to check it starts.
+# Used by release.yml, and runs on its own for pushes to the `linux` branch.
+
+name: Linux
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches: [linux]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # The oldest runner: a program built here also runs on newer systems (glibc 2.35 and up).
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config cmake ninja-build \
+            xvfb x11-utils imagemagick mesa-vulkan-drivers libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 fonts-dejavu-core
+
+      # Third-party actions pinned to a commit, so a moved tag can't change what builds releases.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Open it
+        run: |
+          mkdir -p smoke/config smoke/cache
+          export TRUSS_CONFIG_DIR="$PWD/smoke/config" TRUSS_CACHE_DIR="$PWD/smoke/cache" TRUSS_LOG=warn
+          xvfb-run -a -s "-screen 0 1400x950x24" bash -c '
+            target/release/truss > smoke/log.txt 2>&1 & pid=$!
+            sleep 25
+            xwininfo -root -tree > smoke/windows.txt
+            import -window root smoke/truss.png
+            kill -0 $pid && grep -q "\"Truss\"" smoke/windows.txt; ok=$?
+            kill $pid
+            exit $ok
+          ' || { cat smoke/log.txt; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke
+          path: |
+            smoke/truss.png
+            smoke/log.txt
+            smoke/windows.txt
+
+      - name: Checksum
+        run: |
+          cp target/release/truss truss-linux-x86_64
+          sha256sum truss-linux-x86_64 | tee truss-linux-x86_64.sha256
+          ldd truss-linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: truss-linux
+          path: |
+            truss-linux-x86_64
+            truss-linux-x86_64.sha256

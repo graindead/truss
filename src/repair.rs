@@ -86,6 +86,9 @@ pub fn parse(text: &str) -> Vec<Entry> {
 
 fn is_path(s: &str) -> bool {
     let b = s.as_bytes();
+    if cfg!(not(windows)) && b.len() > 3 && b[0] == b'/' {
+        return true;
+    }
     b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
@@ -118,7 +121,7 @@ impl Step {
                 format!("Write a song.ini (name \"{name}\")")
             }
             Step::AddName(n) => format!("Add the song name \"{n}\" to song.ini"),
-            Step::RemoveCopy { keep } => format!("Move this copy to the Recycle Bin; keep {}", short(keep)),
+            Step::RemoveCopy { keep } => format!("Move this copy to the {}; keep {}", crate::platform::BIN, short(keep)),
         }
     }
 }
@@ -171,6 +174,8 @@ const MAX_PATH: usize = 259;
 
 /// A path with each part spelled as it is on disk (it's unchanged if it can't be found).
 fn real_path(p: &Path) -> PathBuf {
+    #[cfg(not(windows))]
+    let p = &crate::platform::any_case(p).unwrap_or_else(|| p.to_path_buf());
     match std::fs::canonicalize(p) {
         Ok(c) => {
             let s = c.to_string_lossy();
@@ -213,7 +218,7 @@ fn folder_fix(e: &Entry, roots: &[PathBuf]) -> Result<Vec<Step>, String> {
     // A path too long for Windows' usual limit.
     let longest = files.iter().map(|(n, _)| n.len()).max().unwrap_or(0).max("notes.chart".len());
     let dir_len = dir.as_os_str().len();
-    if dir_len + 1 + longest > MAX_PATH {
+    if cfg!(windows) && dir_len + 1 + longest > MAX_PATH {
         if !crate::library_tools::is_loose(dir, roots) {
             return Err("Its path is longer than Windows allows (260 characters). It's inside a pack, so Truss won't rename it; moving the pack closer to the Songs folder fixes it.".into());
         }
@@ -414,12 +419,12 @@ fn reverse(changes: &[Change]) -> Result<(), String> {
                     return Err(format!("{} is already back.", short(path)));
                 }
                 let want = path.to_string_lossy().to_lowercase();
-                let items = trash::os_limited::list().map_err(|e| format!("Couldn't read the Recycle Bin: {e}"))?;
+                let items = trash::os_limited::list().map_err(|e| format!("Couldn't read the {}: {e}", crate::platform::BIN))?;
                 let item = items
                     .into_iter()
                     .filter(|i| i.original_path().to_string_lossy().to_lowercase() == want)
                     .max_by_key(|i| i.time_deleted)
-                    .ok_or_else(|| format!("{} isn't in the Recycle Bin any more.", short(path)))?;
+                    .ok_or_else(|| format!("{} isn't in the {} any more.", short(path), crate::platform::BIN))?;
                 trash::os_limited::restore_all([item]).map_err(|e| format!("Couldn't restore {}: {e}", short(path)))?;
             }
         }
@@ -433,8 +438,8 @@ fn apply_blocking(path: &Path, steps: &[Step]) -> Result<(String, Vec<Change>), 
         if a.is_empty() || a != library::track_hashes(keep) {
             return Err("The copies' notes no longer match; nothing was removed.".into());
         }
-        trash::delete(path).map_err(|e| format!("Couldn't move it to the Recycle Bin: {e}"))?;
-        return Ok(("Moved to the Recycle Bin".into(), vec![Change::Recycled { path: path.to_path_buf() }]));
+        trash::delete(path).map_err(|e| format!("Couldn't move it to the {}: {e}", crate::platform::BIN))?;
+        return Ok((format!("Moved to the {}", crate::platform::BIN), vec![Change::Recycled { path: path.to_path_buf() }]));
     }
     // What the chart reads as now (with the chart file it will have), to compare afterwards.
     let expected = expected_hashes(path, steps);
@@ -607,7 +612,8 @@ fn now_id() -> u64 {
 
 fn short(p: &Path) -> String {
     let parts: Vec<String> = p.components().rev().take(3).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    format!("…\\{}", parts.into_iter().rev().collect::<Vec<_>>().join("\\"))
+    let sep = std::path::MAIN_SEPARATOR_STR;
+    format!("…{sep}{}", parts.into_iter().rev().collect::<Vec<_>>().join(sep))
 }
 
 // ---------- The tool ----------
@@ -866,7 +872,7 @@ impl RepairTool {
         let read_label = if self.items.is_empty() { "Read badsongs.txt" } else { "Read again" };
         let top = column![
             text("Repair bad songs").size(15).font(crate::BOLD),
-            text("Clone Hero lists the songs it couldn't load in badsongs.txt (beside your Songs folder) after a scan. Truss fixes what it can without changing how any chart plays: it renames files and folders, writes missing song.ini details, and moves exact duplicates to the Recycle Bin. It never edits notes, and it undoes any fix that would change a chart's leaderboard hashes.")
+            text(format!("Clone Hero lists the songs it couldn't load in badsongs.txt (beside your Songs folder) after a scan. Truss fixes what it can without changing how any chart plays: it renames files and folders, writes missing song.ini details, and moves exact duplicates to the {}. It never edits notes, and it undoes any fix that would change a chart's leaderboard hashes.", crate::platform::BIN))
                 .size(12)
                 .style(muted),
             row![
@@ -1007,6 +1013,16 @@ c:\\songs\\pack\\c\r\n";
         assert_eq!(e[3].kind, Kind::NoChart);
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn reads_linux_badsongs() {
+        let e = parse("ERROR: These folders contain charts that another song has (duplicate charts)!\n/home/me/songs/x (y) (/home/me/songs/z)\n");
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].path, PathBuf::from("/home/me/songs/x (y)"));
+        assert_eq!(e[0].other.as_deref(), Some(Path::new("/home/me/songs/z")));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn names_from_folders() {
         assert_eq!(name_from_folder(Path::new(r"C:\S\Artist - Song (Me)")), ("Artist".into(), "Song".into(), "Me".into()));

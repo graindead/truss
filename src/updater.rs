@@ -12,7 +12,15 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 const REPO: &str = "graindead/truss";
-const EXE_ASSET: &str = "truss.exe";
+const EXE_ASSET: &str = if cfg!(windows) { "truss.exe" } else { "truss-linux-x86_64" };
+
+/// This program's own path, found when Truss starts: on Linux, asking after an update has moved
+/// the running one aside gives the old version's new name.
+static EXE: LazyLock<Option<PathBuf>> = LazyLock::new(|| std::env::current_exe().ok()); // nosemgrep: the updater finds its own exe to replace it
+
+pub fn remember_exe() {
+    LazyLock::force(&EXE);
+}
 
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -245,7 +253,7 @@ fn old_path(exe: &Path) -> PathBuf {
 }
 
 async fn install_inner(rel: &Release, tx: &mut Sender<InstallEvent>) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?; // nosemgrep: the updater finds its own exe to replace it
+    let exe = EXE.clone().ok_or("Couldn't find Truss's own file")?;
     // Next to the exe, so the swap is a rename on the same drive.
     let new = exe.with_extension("exe.new");
 
@@ -258,7 +266,7 @@ async fn install_inner(rel: &Release, tx: &mut Sender<InstallEvent>) -> Result<(
     let mut hasher = Sha256::new();
     {
         use std::io::Write;
-        let file = std::fs::File::create(&new).map_err(|e| format!("Can't write next to truss.exe: {e}"))?;
+        let file = std::fs::File::create(&new).map_err(|e| format!("Can't write next to Truss's own file: {e}"))?;
         let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
         let mut stream = resp.bytes_stream();
         let mut done = 0u64;
@@ -279,6 +287,12 @@ async fn install_inner(rel: &Release, tx: &mut Sender<InstallEvent>) -> Result<(
         let _ = std::fs::remove_file(&new);
         return Err("The download didn't match the release's checksum, so it wasn't installed.".into());
     }
+    // A downloaded file can't be run on Linux until it's marked as a program.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
     swap(&exe, &new)
 }
 
@@ -289,7 +303,7 @@ fn swap(exe: &Path, new: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(&old);
     std::fs::rename(exe, &old).map_err(|e| {
         let _ = std::fs::remove_file(new);
-        format!("Couldn't replace truss.exe (is it in a protected folder?): {e}")
+        format!("Couldn't replace Truss's own file (is it in a protected folder?): {e}")
     })?;
     if let Err(e) = std::fs::rename(new, exe) {
         let _ = std::fs::rename(&old, exe); // put the old version back
@@ -301,7 +315,7 @@ fn swap(exe: &Path, new: &Path) -> Result<(), String> {
 
 /// Starts the (updated) exe and exits this one.
 pub fn restart() -> ! {
-    if let Ok(exe) = std::env::current_exe() { // nosemgrep: restarts its own exe after an update
+    if let Some(exe) = EXE.as_ref() {
         let _ = std::process::Command::new(exe).spawn();
     }
     std::process::exit(0)
@@ -309,8 +323,8 @@ pub fn restart() -> ! {
 
 /// Deletes the previous version left by an update (it may still be closing for a moment).
 pub fn cleanup_old() {
-    let Ok(exe) = std::env::current_exe() else { return }; // nosemgrep: finds its own exe to clean up after an update
-    let old = old_path(&exe);
+    let Some(exe) = EXE.as_ref() else { return };
+    let old = old_path(exe);
     let new = exe.with_extension("exe.new");
     std::thread::spawn(move || {
         for _ in 0..20 {

@@ -147,13 +147,14 @@ pub fn folder() -> Option<PathBuf> {
     let mut tries = Vec::new();
     // In the Clone Hero folder picked in Settings, first.
     if let Some(i) = crate::ch_sprites::chosen_install() {
-        tries.push(i.join(r"PlayerData\Custom\Colors"));
-        tries.push(i.join(r"Custom\Colors"));
+        tries.push(i.join("PlayerData").join("Custom").join("Colors"));
+        tries.push(i.join("Custom").join("Colors"));
     }
     if let Some(d) = user.document_dir() {
-        tries.push(d.join(r"Clone Hero\PlayerData\Custom\Colors"));
-        tries.push(d.join(r"Clone Hero\Custom\Colors"));
+        tries.push(d.join("Clone Hero").join("PlayerData").join("Custom").join("Colors"));
+        tries.push(d.join("Clone Hero").join("Custom").join("Colors"));
     }
+    tries.extend(crate::platform::game_homes().into_iter().map(|h| h.join("Custom").join("Colors")));
     tries.push(user.home_dir().join(r"OneDrive\Documents\Clone Hero\PlayerData\Custom\Colors"));
     tries.into_iter().find(|p| p.is_dir())
 }

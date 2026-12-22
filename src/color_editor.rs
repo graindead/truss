@@ -378,7 +378,7 @@ impl ColorTool {
                 self.confirm_delete = false;
                 if let Some(o) = self.open.take() {
                     match o.path.as_ref().map(trash::delete) {
-                        Some(Ok(())) => self.status = Some((true, format!("Moved {} to the Recycle Bin.", o.name))),
+                        Some(Ok(())) => self.status = Some((true, format!("Moved {} to the {}.", o.name, crate::platform::BIN))),
                         Some(Err(e)) => {
                             self.status = Some((false, format!("Couldn't delete {}: {e}", o.name)));
                             self.open = Some(o);
@@ -470,7 +470,7 @@ impl ColorTool {
             column![
                 title,
                 row![
-                    text(format!("Delete \"{}\"? It goes to the Recycle Bin.", o.name)).size(13).width(Length::Fill),
+                    text(format!("Delete \"{}\"? It goes to the {}.", o.name, crate::platform::BIN)).size(13).width(Length::Fill),
                     button(text("Delete").size(13)).padding([5, 12]).style(button::danger).on_press(Msg::DeleteConfirmed),
                     button(text("Cancel").size(13)).padding([5, 12]).style(crate::style::secondary).on_press(Msg::DeleteCancelled),
                 ]

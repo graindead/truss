@@ -9,8 +9,8 @@
 # - licenses:   every licence must be one Truss (GPL-3.0) can ship with.
 
 [graph]
-# Truss only ships for 64-bit Windows; crates that only build elsewhere don't matter.
-targets = ["x86_64-pc-windows-msvc"]
+# Truss ships for 64-bit Windows and Linux; crates that only build elsewhere don't matter.
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 all-features = true
 
 [advisories]

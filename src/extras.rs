@@ -97,7 +97,7 @@ impl App {
             .on_press_maybe(can_delete.then_some(Message::DeleteChart(i)));
         let mut col = column![row![redownload, delete].spacing(6)].spacing(4);
         if armed {
-            col = col.push(text("Click again to move it to the Recycle Bin.").size(11));
+            col = col.push(text(format!("Click again to move it to the {}.", crate::platform::BIN)).size(11));
         }
         if let Some(e) = &self.delete_error {
             col = col.push(text(e.clone()).size(11).style(text::danger));
