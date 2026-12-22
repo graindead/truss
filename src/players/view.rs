@@ -613,14 +613,16 @@ fn table_head<'a>(cols: Cols) -> El<'a> {
 }
 
 fn table_rows<'a>(rows: &'a [Value], cols: Cols) -> El<'a> {
-    let mut out = column![].spacing(8);
+    let mut out = column![];
     for (i, r) in rows.iter().enumerate() {
         // A run's tier; a song (all its runs together) has its place in the list.
         let lead: El = match r.get("tier") {
             Some(_) => chip(num(r, "/tier"), 26.0),
             None => line((i + 1).to_string(), 12).style(muted).width(26).align_x(Alignment::Center).into(),
         };
-        let name: El = match r.pointer("/url").and_then(Value::as_str) {
+        // A run opens its card; a song (all its runs together) its page.
+        let run = r.pointer("/id").and_then(Value::as_u64).filter(|id| *id > 0);
+        let name: El = match r.pointer("/url").and_then(Value::as_str).filter(|_| run.is_none()) {
             Some(u) => button(line(song(r), 14)).padding(0).style(style::nav_button(true)).on_press(Msg::Open(u.to_string())).into(),
             None => line(song(r), 14).into(),
         };
@@ -630,9 +632,14 @@ fn table_rows<'a>(rows: &'a [Value], cols: Cols) -> El<'a> {
         for (_, f) in cols {
             l = l.push(line(f(r), 13).width(90).align_x(Alignment::End));
         }
-        out = out.push(l);
+        out = match run {
+            Some(id) => out.push(button(l.padding([4, 0])).padding(0).width(Length::Fill).style(style::row_button(false, false)).on_press(Msg::Card(id))),
+            None => out.push(l),
+        };
     }
-    out.into()
+    // (A run's row has space of its own, to be lit up when it's pointed at.)
+    let runs = rows.first().is_some_and(|r| r.pointer("/id").and_then(Value::as_u64).is_some_and(|id| id > 0));
+    out.spacing(if runs { 0 } else { 8 }).into()
 }
 
 fn tier_panel(t: &Value) -> El<'_> {

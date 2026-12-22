@@ -90,9 +90,14 @@ impl Scores {
         self.by_chart.get(key)?.iter().max_by_key(|b| b.rank())
     }
 
+    /// All your best scores on a chart, by its `key`.
+    pub fn of(&self, key: &str) -> &[Best] {
+        self.by_chart.get(key).map_or(&[], Vec::as_slice)
+    }
+
     /// When the last of your best scores on a chart was made (seconds since 1970).
     pub fn last_played(&self, key: &str) -> Option<i64> {
-        self.by_chart.get(key)?.iter().filter_map(|b| chrono::DateTime::parse_from_rfc3339(&b.played_at).ok()).map(|t| t.timestamp()).max()
+        self.of(key).iter().filter_map(|b| chrono::DateTime::parse_from_rfc3339(&b.played_at).ok()).map(|t| t.timestamp()).max()
     }
 }
 

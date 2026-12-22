@@ -533,6 +533,8 @@ struct App {
     section_plays: Arc<sections::Plays>,
     /// The part picked under Local scores.
     local_part: Option<local_board::Part>,
+    /// Your submitted runs, by account and song name.
+    my_runs: HashMap<(u64, String), local_board::Runs>,
     sections_view: sections::View,
     scores_asked: Option<std::time::Instant>,
     /// Fretwork tiers of the library's charts, the catalog they're for (its `catalog_rev`), and
@@ -652,6 +654,10 @@ enum Message {
     /// A leaderboard score was clicked: show its card. Then its picture (with its score id).
     OpenScore(Box<open_chl_api::Score>),
     OptimalFound(optimal::Key, Option<i64>),
+    /// The chart of the card's score (its number) was looked for.
+    ScoreChart(u64, leaderboard_ui::FoundChart),
+    /// The card's score's place on its leaderboard (None: not there, or not known).
+    ScorePlace(u64, Option<u32>),
     /// The card's picture, and which drawing of it this is.
     ScoreDrawn(u64, u32, Option<Arc<players::score_card::Picture>>),
     SaveScore,
@@ -706,6 +712,7 @@ enum Message {
     ReplaysRead(Option<Arc<sections::Plays>>),
     LibraryTab(LibTab),
     LocalPart(local_board::Part),
+    RunsLoaded((u64, String), Result<Arc<Vec<open_chl_api::Score>>, String>),
     LibraryMore,
     Sections(sections::Msg),
     /// Preview the library chart whose details are open.
@@ -1145,6 +1152,7 @@ impl App {
             local_scores_busy: false,
             section_plays: Arc::default(),
             local_part: None,
+            my_runs: HashMap::new(),
             sections_view: Default::default(),
             catalog_stale: false,
             library_error: None,
@@ -1796,7 +1804,7 @@ impl App {
     /// album art and details).
     fn open_watch_details(&mut self, k: String) -> Task<Message> {
         let Some(s) = self.watch_page.selected().cloned() else { return Task::none() };
-        let track = leaderboard::Track { instrument: s.instrument.clone(), difficulty: s.difficulty.clone(), hashes: vec![s.track_hash.clone()], speed: players::watch::speed(&s) };
+        let track = leaderboard::Track { instrument: s.instrument.clone(), difficulty: s.difficulty.clone(), hashes: vec![s.track_hash.clone()] };
         let board = if self.boards.contains_key(&track) {
             Task::none()
         } else {
@@ -1811,44 +1819,16 @@ impl App {
         // are only candidates: one counts once the track hash worked out from its notes is the
         // leaderboard's (so it's this exact version, not another chart of the song).
         let local = {
-            let name = strip_tags(&s.name);
-            let candidates: Vec<Arc<library::LocalChart>> =
-                self.catalog.iter().filter(|c| strip_tags(&c.name).eq_ignore_ascii_case(&name)).take(8).cloned().collect();
+            let candidates = self.named_like(&s);
             if candidates.is_empty() {
                 self.watch_pending.1 = false;
                 Task::none()
             } else {
-                let (want, k) = (s.track_hash.clone(), k.clone());
-                Task::perform(
-                    async move {
-                        for c in candidates {
-                            let Ok(hashes) = leaderboard::compute(leaderboard::Source::Local(c.path.clone())).await else { continue };
-                            if hashes.tracks.iter().any(|(_, _, h)| *h == want) {
-                                return tokio::task::spawn_blocking(move || {
-                                    let (chart, art) = library::details(&c);
-                                    (Arc::new(chart), art.map(image::Handle::from_bytes))
-                                })
-                                .await
-                                .ok();
-                            }
-                        }
-                        None
-                    },
-                    move |r| Message::WatchLocal(k.clone(), r),
-                )
+                let k = k.clone();
+                Task::perform(leaderboard_ui::local_copy(candidates, s.track_hash.clone()), move |r| Message::WatchLocal(k.clone(), r))
             }
         };
-        // The leaderboard's hashes aren't Encore's, so match by name and charter.
-        let (name, charter) = (strip_tags(&s.name), strip_tags(&s.charter));
-        let find = Task::perform(api::search(name.clone(), api::Common::new(1, None, None, None)), move |r| {
-            let found = r.ok().and_then(|r| {
-                r.data.into_iter().find(|c| {
-                    strip_tags(c.name.as_deref().unwrap_or("")).eq_ignore_ascii_case(&name)
-                        && strip_tags(c.charter.as_deref().unwrap_or("")).eq_ignore_ascii_case(&charter)
-                })
-            });
-            Message::WatchChart(k.clone(), found)
-        });
+        let find = Task::perform(leaderboard_ui::encore_chart(s), move |found| Message::WatchChart(k.clone(), found));
         Task::batch([board, find, local])
     }
 
@@ -1907,7 +1887,7 @@ impl App {
         let open = found.as_ref().map(|c| {
             button(text("Open in Browse").size(13)).padding([6, 12]).style(style::secondary).on_press(Message::SearchFor(c.md5.clone()))
         });
-        let track = leaderboard::Track { instrument: s.instrument.clone(), difficulty: s.difficulty.clone(), hashes: vec![s.track_hash.clone()], speed: players::watch::speed(&s) };
+        let track = leaderboard::Track { instrument: s.instrument.clone(), difficulty: s.difficulty.clone(), hashes: vec![s.track_hash.clone()] };
         let board: Element<'_, Message> = match self.boards.get(&track) {
             None => text("Loading scores…").size(12).style(muted).into(),
             Some(Err(e)) => text(e.clone()).size(12).style(muted).into(),
@@ -3268,6 +3248,8 @@ impl App {
             }
             Message::FindScores(md5) => self.find_scores(md5),
             Message::OpenScore(s) => self.open_score(*s),
+            Message::ScoreChart(id, found) => self.score_chart(id, found),
+            Message::ScorePlace(id, place) => self.score_place(id, place),
             Message::OptimalFound(key, o) => self.optimal_found(key, o),
             Message::ScoreDrawn(id, n, picture) => {
                 if let Some(c) = self.score_card.as_mut().filter(|c| c.score.score_id == id) {
@@ -3546,7 +3528,11 @@ impl App {
             }
             Message::LibraryTab(t) => {
                 self.lib_tab = t;
-                self.load_board()
+                Task::batch([self.load_runs(), self.load_board()])
+            }
+            Message::RunsLoaded(key, r) => {
+                self.runs_loaded(key, r);
+                Task::none()
             }
             Message::LocalPart(p) => {
                 self.local_part = Some(p);
@@ -3573,7 +3559,7 @@ impl App {
                 d.art = art;
                 (d.patterns, d.starts) = found;
                 d.notes_md5 = md5;
-                self.load_board()
+                Task::batch([self.load_runs(), self.load_board()])
             }
             Message::LibraryGraphInstrument(i) => {
                 self.lib_graph_inst = Some(i);
@@ -3753,6 +3739,7 @@ impl App {
                 self.watch_chart = Some((k, chart));
                 self.ensure_full_art(art.as_ref())
             }
+            Message::ToolsPage(tools_ui::Msg::Players(players::Msg::CardFound(s))) => self.open_players_score(*s),
             Message::ToolsPage(m) => {
                 let mut page = std::mem::take(&mut self.tools_page);
                 let (task, out) = page.update(m, &self.tools_ctx());

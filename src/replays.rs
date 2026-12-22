@@ -4,7 +4,7 @@
 //! numbers of notes. Plays that fit no chart are left out. The replays are only read.
 
 use crate::library::LocalChart;
-use crate::sections::{Outcome, Play, Plays, Section};
+use crate::sections::{Detail, Outcome, Play, Plays, Section};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
@@ -64,7 +64,22 @@ fn parse(b: &[u8]) -> Option<Replay> {
         let (base, notes) = (n(0)?, i64::from(int(totals + 4)?));
         let stars = *b.get(end - 11)?;
         let adds_up = base > 0 && stars <= 7 && n(6)? + n(7)? + n(8)? + n(9)? == base;
-        adds_up.then_some(Outcome { score: base + n(1)? + n(2)?, stars, fc: n(3)? >= notes, pfc: false })
+        let count = |v: Option<i64>| u32::try_from(v?).ok();
+        // After the totals: Star Power phrases hit, and in the song.
+        let phrases = (count(n(12))?, count(n(13))?);
+        let detail = Detail {
+            notes: n(6)?,
+            sustains: n(7)?,
+            combo: n(8)?,
+            sp: n(9)?,
+            solo: n(1)?,
+            clean: n(2)?,
+            phrases,
+            streak: count(n(3))?,
+            excess: count(n(5))?,
+            ..Default::default()
+        };
+        adds_up.then_some(Outcome { score: base + n(1)? + n(2)?, stars, fc: n(3)? >= notes, pfc: false, detail: Some(detail) })
     };
     let outcome = outcome();
     let mut texts = texts.into_iter();
@@ -182,8 +197,10 @@ fn import_now(catalog: &[Arc<LocalChart>]) -> Option<Arc<Plays>> {
     crate::library::lower_priority();
     let cache = crate::settings::cache_dir().map(|d| {
         // (From before scores were read too: every replay is read once more.)
-        let _ = std::fs::remove_file(d.join("replays-tried.msgpack"));
-        d.join("replays-read.msgpack")
+        for old in ["replays-tried.msgpack", "replays-read.msgpack"] {
+            let _ = std::fs::remove_file(d.join(old));
+        }
+        d.join("replays-scores.msgpack")
     });
     let mut tried: Tried = cache.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| rmp_serde::from_slice(&b).ok()).unwrap_or_default();
     let before = tried.clone();
@@ -262,6 +279,8 @@ mod tests {
         put(25, 100);
         put(totals, pairs.iter().map(|p| p.1).sum());
         put(totals + 4, pairs.iter().map(|p| p.0).sum());
+        put(totals + 8, 3);
+        put(totals + 12, 4);
         put(count, pairs.len() as i32);
         // 1,000 (600 + 50 + 300 + 50), a solo bonus of 200 and 30 for clean play; streak 29.
         for (i, v) in [1000, 200, 30, 29, 5, 0, 600, 50, 300, 50].into_iter().enumerate() {
@@ -285,7 +304,11 @@ mod tests {
             let r = parse(&replay(layout, &[(10, 9), (20, 20)])).unwrap();
             assert_eq!((r.song.as_str(), r.player.as_str(), r.difficulty, r.speed), ("Song", "nick", "expert", 100));
             assert_eq!(r.sections, [(10, 9), (20, 20)]);
-            assert_eq!(r.outcome, Some(Outcome { score: 1230, stars: 6, fc: false, pfc: false }));
+            let o = r.outcome.unwrap();
+            assert_eq!((o.score, o.stars, o.fc), (1230, 6, false));
+            let d = o.detail.unwrap();
+            assert_eq!((d.notes, d.sustains, d.combo, d.sp, d.solo, d.clean), (600, 50, 300, 50, 200, 30));
+            assert_eq!((d.phrases, d.streak, d.excess, d.squeezes), ((3, 4), 29, 0, None));
         }
         // More hits than notes, or cut short.
         assert_eq!(parse(&replay((155, 79), &[(10, 11)])), None);

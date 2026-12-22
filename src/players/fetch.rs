@@ -57,6 +57,11 @@ fn with_kept(new: &[Score], kept: &[Score], total: u64) -> Option<Vec<Score>> {
     (all.len() as u64 == total).then_some(all)
 }
 
+/// The place of a player's row on a board, if it's this run of theirs.
+fn place_if_same(run: &Score, row: &Score) -> Option<u32> {
+    row.placement.filter(|_| row.score_id == run.score_id)
+}
+
 pub fn fetcher() -> Result<&'static Fetcher, String> {
     FETCHER.as_ref().map_err(Clone::clone)
 }
@@ -187,16 +192,29 @@ impl Fetcher {
         Ok(self.standing(id, s).await?.mine.and_then(|r| r.placement))
     }
 
+    /// Where this very run is among those with exactly its speed and modifiers: None when the
+    /// player has a better one there.
+    pub async fn place_of(&self, s: &Score) -> Option<u32> {
+        let mine = self.board_of(s.account_id, s, &s.modifiers).await.ok()?.mine?;
+        place_if_same(s, &mine)
+    }
+
     /// The same look-up, with the player's row (their place and current best there) and the
     /// board's #1.
     pub async fn standing(&self, id: u64, s: &Score) -> Result<Standing, String> {
+        self.board_of(id, s, &[]).await
+    }
+
+    /// The board of runs with exactly these modifiers, at the speed of `s`.
+    async fn board_of(&self, id: u64, s: &Score, modifiers: &[String]) -> Result<Standing, String> {
         let controller = if s.controller_type.is_empty() { open_chl_api::default_controller(&s.instrument).to_string() } else { s.controller_type.clone() };
-        let q = open_chl_api::ScoresQuery::track(s.track_hash.clone(), s.instrument.clone(), s.difficulty.clone())
+        let mut q = open_chl_api::ScoresQuery::track(s.track_hash.clone(), s.instrument.clone(), s.difficulty.clone())
             .speed(super::watch::speed(s))
             .top(1)
             .sort("score")
             .controller(controller)
             .near(id, 0, 0);
+        q.modifiers = modifiers.to_vec();
         let board: open_chl_api::Scores = self.get("/scores", &q.pairs()).await?;
         let mine = |sec: &open_chl_api::Section| sec.score_data.iter().find(|r| r.account_id == id).cloned();
         let leader = board.top.score_data.first().cloned();
@@ -331,6 +349,24 @@ impl Fetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_is_the_runs_own() {
+        let row = Score { score_id: 7, placement: Some(3), ..Default::default() };
+        assert_eq!(place_if_same(&Score { score_id: 7, ..Default::default() }, &row), Some(3));
+        // An older run, with a better one on the board.
+        assert_eq!(place_if_same(&Score { score_id: 6, ..Default::default() }, &row), None);
+    }
+
+    /// Not a check: a real run's place (TRUSS_PLACE=<a player's saved .json>, its first few).
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn live_places() {
+        let p: Player = serde_json::from_slice(&std::fs::read(std::env::var("TRUSS_PLACE").unwrap()).unwrap()).unwrap();
+        for s in p.scores.iter().take(8) {
+            println!("PLACE {} {} at {}% {:?}: {:?}", s.username, s.name, s.speed, s.modifiers, fetcher().unwrap().place_of(s).await);
+        }
+    }
 
     fn headers(h: &[(&'static str, &str)]) -> HeaderMap {
         h.iter().map(|(k, v)| (reqwest::header::HeaderName::from_static(k), v.parse().unwrap())).collect()

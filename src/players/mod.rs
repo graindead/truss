@@ -8,10 +8,16 @@ mod plays;
 mod ratings;
 pub(crate) mod score_card;
 mod skill;
-mod stats;
+pub mod stats;
 mod versus;
 mod view;
 pub mod watch;
+
+/// Where a run is among those with its speed and modifiers, if it's still its player's best
+/// there. One request.
+pub async fn place_of(s: open_chl_api::Score) -> Option<u32> {
+    fetch::fetcher().ok()?.place_of(&s).await
+}
 
 #[cfg(test)]
 pub(crate) use fetch::Player;
@@ -75,6 +81,10 @@ pub enum Msg {
     WithMe,
     StopCompare,
     Open(String),
+    /// A run of the player shown was clicked (its score's number): show its card.
+    Card(u64),
+    /// Its score, for the app to show.
+    CardFound(Box<open_chl_api::Score>),
     /// Save the card of the player shown as a picture.
     SaveCard,
     CardSaved(Option<Result<std::path::PathBuf, String>>),
@@ -428,6 +438,16 @@ impl PlayersTool {
                 Task::none()
             }
             Msg::Open(url) => return (Task::none(), Some(url)),
+            // (The scores are kept on disk, not here.)
+            Msg::Card(id) => match self.main.as_ref().map(|s| s.id) {
+                Some(player) => Task::perform(
+                    async move { fetch::fetcher().ok()?.cached(player).await?.scores.into_iter().find(|s| s.score_id == id) },
+                    |s| s.map(|s| Msg::CardFound(Box::new(s))),
+                )
+                .and_then(Task::done),
+                None => Task::none(),
+            },
+            Msg::CardFound(_) => Task::none(),
             Msg::Runs(l) => {
                 self.runs = l;
                 self.show_played()
