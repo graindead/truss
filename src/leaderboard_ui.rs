@@ -3,7 +3,7 @@
 
 use crate::api::Chart;
 use crate::leaderboard::{self, Hashes, Track};
-use crate::players::score_card;
+use crate::players::score_card::{self, Optimal};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::{App, Message, style};
@@ -42,13 +42,47 @@ fn muted(t: &Theme) -> text::Style {
     }
 }
 
+/// "FC" or "PFC" in a gold frame, or nothing.
+pub fn combo_badge<'a>(fc: bool, pfc: bool) -> Element<'a, Message> {
+    if !fc && !pfc {
+        return iced::widget::space().into();
+    }
+    container(text(if pfc { "PFC" } else { "FC" }).size(10))
+        .padding([0, 4])
+        .style(|t: &Theme| {
+            let gold = Color::from_rgb8(0xe0, 0xb0, 0x40);
+            container::Style {
+                text_color: Some(gold),
+                border: Border { color: gold.scale_alpha(0.6), width: 1.0, radius: 3.0.into() },
+                background: Some(style::bg(t).into()),
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+/// A loaded picture's pixels.
+fn pixels(h: &iced::widget::image::Handle) -> Option<image::RgbaImage> {
+    use iced::widget::image::Handle;
+    match h {
+        Handle::Path(_, p) => Some(image::open(p).ok()?.to_rgba8()),
+        Handle::Bytes(_, b) => Some(image::load_from_memory(b).ok()?.to_rgba8()),
+        Handle::Rgba { width, height, pixels, .. } => image::RgbaImage::from_raw(*width, *height, pixels.to_vec()),
+    }
+}
+
 /// A leaderboard score's card, over the page.
 pub struct ScoreCard {
     pub score: open_chl_api::Score,
     /// The picture, to save and to show, once it's drawn (None in it: it couldn't be).
     picture: Option<Option<(Arc<score_card::Picture>, iced::widget::image::Handle)>>,
-    /// The most points the chart can give, once it's worked out.
-    pub optimal: Option<i64>,
+    /// How many times it's been drawn, and which of those is showing.
+    drawing: u32,
+    drawn: u32,
+    /// The cover on it.
+    cover: Option<iced::advanced::image::Id>,
+    /// The most points the chart can give.
+    optimal: Optimal,
     /// Stops working it out.
     cancel: Arc<AtomicBool>,
     /// What the last copy or save did.
@@ -62,7 +96,12 @@ impl Drop for ScoreCard {
 }
 
 impl ScoreCard {
-    pub fn drawn(&mut self, p: Option<Arc<score_card::Picture>>) {
+    /// The `n`th drawing is ready (not always in order: an older one is passed over).
+    pub fn drawn(&mut self, n: u32, p: Option<Arc<score_card::Picture>>) {
+        if n < self.drawn {
+            return;
+        }
+        self.drawn = n;
         self.picture = Some(p.map(|p| {
             let handle = iced::widget::image::Handle::from_rgba(p.0, p.1, p.2.clone());
             (p, handle)
@@ -272,22 +311,7 @@ impl App {
     pub fn board_body<'a>(&'a self, board: &'a leaderboard::Board, me: Option<u64>, boxed: bool) -> Element<'a, Message> {
         let mut list = column![].spacing(2);
         for s in &board.scores {
-            let badge: Element<_> = if s.is_pfc || s.is_fc {
-                container(text(if s.is_pfc { "PFC" } else { "FC" }).size(10))
-                    .padding([0, 4])
-                    .style(move |t: &Theme| {
-                        let gold = Color::from_rgb8(0xe0, 0xb0, 0x40);
-                        container::Style {
-                            text_color: Some(gold),
-                            border: Border { color: gold.scale_alpha(0.6), width: 1.0, radius: 3.0.into() },
-                            background: Some(style::bg(t).into()),
-                            ..Default::default()
-                        }
-                    })
-                    .into()
-            } else {
-                iced::widget::space().into()
-            };
+            let badge = combo_badge(s.is_fc, s.is_pfc);
             let mut who = row![text(s.username.clone()).size(12).wrapping(text::Wrapping::None)]
                 .spacing(6)
                 .align_y(Alignment::Center);
@@ -347,16 +371,19 @@ impl App {
     /// Shows a score's card, and works out the chart's optimal score for it.
     pub fn open_score(&mut self, score: open_chl_api::Score) -> Task<Message> {
         let key = crate::optimal::key(&score);
-        let optimal = key.as_ref().and_then(|k| self.optimal_scores.get(k)).copied();
+        let optimal = match &key {
+            Some(k) => self.optimal_scores.get(k).map_or(Optimal::Working, |o| Optimal::Found(*o)),
+            None => Optimal::Unknown,
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let find = match key {
-            Some(k) if optimal.is_none() => {
+            Some(k) if optimal == Optimal::Working => {
                 let sources = self.score_sources();
                 Task::perform(crate::optimal::find(score.clone(), sources, cancel.clone()), move |o| Message::OptimalFound(k.clone(), o))
             }
             _ => Task::none(),
         };
-        self.score_card = Some(ScoreCard { score, picture: None, optimal, cancel, note: None });
+        self.score_card = Some(ScoreCard { score, picture: None, drawing: 0, drawn: 0, cover: None, optimal, cancel, note: None });
         Task::batch([self.draw_score(), find])
     }
 
@@ -371,28 +398,56 @@ impl App {
         charts.into_iter().filter_map(|c| self.chart_source(c)).filter(leaderboard::Source::is_cheap).collect()
     }
 
+    /// The cover of the chart whose leaderboard is showing, as far as it's loaded.
+    fn score_cover(&self) -> Option<iced::widget::image::Handle> {
+        let encore = |c: &Chart| match c.album_art_md5.as_ref().and_then(|m| self.art.get(m)) {
+            Some(crate::Art::Ready { thumb, full }) => Some(full.as_ref().unwrap_or(thumb).clone()),
+            _ => None,
+        };
+        match self.screen {
+            crate::Screen::Library => self.lib_details.as_ref()?.art.clone(),
+            crate::Screen::Watched => {
+                // (Your copy may still be the last song's.)
+                let (key, found) = self.watch_chart.as_ref()?;
+                let own = self.watch_local.as_ref().filter(|(k, ..)| k == key).and_then(|(_, _, art)| art.clone());
+                own.or_else(|| encore(found.as_deref()?))
+            }
+            _ => encore(self.current_chart()?),
+        }
+    }
+
     /// Keeps an optimal score, and adds it to the open card if it's that part's.
     pub fn optimal_found(&mut self, key: crate::optimal::Key, optimal: Option<i64>) -> Task<Message> {
-        let Some(o) = optimal else { return Task::none() };
-        let Some(card) = self.score_card.as_mut().filter(|c| crate::optimal::key(&c.score).as_ref() == Some(&key)) else {
-            self.optimal_scores.insert(key, o);
-            return Task::none();
-        };
-        card.optimal = Some(o);
-        self.optimal_scores.insert(key, o);
+        if let Some(o) = optimal {
+            self.optimal_scores.insert(key.clone(), o);
+        }
+        let Some(card) = self.score_card.as_mut().filter(|c| crate::optimal::key(&c.score).as_ref() == Some(&key)) else { return Task::none() };
+        card.optimal = optimal.map_or(Optimal::Unknown, Optimal::Found);
         self.draw_score()
     }
 
+    /// Draws the open card again if its chart's cover has arrived since (or a sharper one).
+    pub fn cover_loaded(&mut self) -> Task<Message> {
+        let cover = self.score_cover().map(|c| c.id());
+        if self.score_card.as_ref().is_some_and(|c| cover.is_some() && c.cover != cover) { self.draw_score() } else { Task::none() }
+    }
+
     /// Draws the open card in the background, in the theme's colours.
-    fn draw_score(&self) -> Task<Message> {
-        let Some(card) = &self.score_card else { return Task::none() };
+    fn draw_score(&mut self) -> Task<Message> {
         let colors = crate::players::card_png::Colors::from_theme(&self.theme);
-        let (id, s, o) = (card.score.score_id, card.score.clone(), card.optimal);
+        let cover = self.score_cover();
+        let Some(card) = &mut self.score_card else { return Task::none() };
+        card.cover = cover.as_ref().map(|c| c.id());
+        card.drawing += 1;
+        let (id, n, s, o) = (card.score.score_id, card.drawing, card.score.clone(), card.optimal);
         let draw = move || {
-            let crown = (s.is_fc || s.is_pfc).then(|| crate::ch_sprites::crown(s.is_pfc)).flatten();
-            score_card::draw(&s, o, crown.as_ref(), colors).map(Arc::new)
+            let art = score_card::Art {
+                cover: cover.and_then(|c| pixels(&c)),
+                crown: (s.is_fc || s.is_pfc).then(|| crate::ch_sprites::crown(s.is_pfc)).flatten(),
+            };
+            score_card::draw(&s, o, &art, colors).map(Arc::new)
         };
-        Task::perform(async move { tokio::task::spawn_blocking(draw).await.ok().flatten() }, move |p| Message::ScoreDrawn(id, o.is_some(), p))
+        Task::perform(async move { tokio::task::spawn_blocking(draw).await.ok().flatten() }, move |p| Message::ScoreDrawn(id, n, p))
     }
 
     pub fn save_score(&mut self) -> Task<Message> {

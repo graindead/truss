@@ -20,9 +20,11 @@ pub struct Chart {
     pub best: Vec<Best>,
     /// Times played, on any instrument.
     pub plays: u32,
+    /// The MD5 of its notes file, as the game's results write it.
+    pub notes: String,
 }
 
-/// The library's charts you've played, by `chart_hash`.
+/// The library's charts, by `chart_hash`: also those not played, with just their `notes`.
 pub type LocalScores = HashMap<String, Chart>;
 
 /// The score files as they were when read (path, size, modified time).
@@ -115,6 +117,7 @@ fn parse(bytes: &[u8], ext: &HashMap<(Md5Sum, u16), (bool, u32)>) -> Option<Hash
                 is_pfc: fc && perfect,
                 total_score: u64::from(if online_score > 0 { online_score } else { score }),
                 accuracy: percent.to_string(),
+                file_score: u64::from(score),
                 ..Default::default()
             });
         }
@@ -153,9 +156,14 @@ fn read_files(folders: &[PathBuf]) -> Option<HashMap<Md5Sum, Chart>> {
     Some(all)
 }
 
-/// `notes_md5` as the game's results write it: in capitals.
+/// An MD5 as the game's results write it: in capitals.
+fn text(id: Md5Sum) -> String {
+    id.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+/// `notes_md5`, that way.
 pub fn notes_md5_text(c: &LocalChart) -> Option<String> {
-    Some(notes_md5(c)?.iter().map(|b| format!("{b:02X}")).collect())
+    notes_md5(c).map(text)
 }
 
 /// The MD5 of a chart's notes file.
@@ -221,7 +229,8 @@ pub async fn read(charts: Vec<Arc<LocalChart>>, last: Option<Stamp>) -> Option<(
             return Some((now, Arc::default()));
         }
         let cache = crate::settings::cache_dir().map(|d| d.join("notes-md5.msgpack"));
-        let scores = library_md5s(&charts, cache.as_deref()).into_iter().filter_map(|(h, id)| Some((h, plays.get(&id)?.clone()))).collect();
+        let known = |id| Chart { notes: text(id), ..plays.get(&id).cloned().unwrap_or_default() };
+        let scores = library_md5s(&charts, cache.as_deref()).into_iter().map(|(h, id)| (h, known(id))).collect();
         Some((now, Arc::new(scores)))
     })
     .await

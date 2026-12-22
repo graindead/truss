@@ -107,13 +107,15 @@ pub enum SortBy {
     /// By the guitar difficulty the charter gave it (song.ini), hardest first; none given last.
     ListedHardest,
     ListedEasiest,
+    /// The last played first.
+    LastPlayed,
     /// By times played on this computer, and by how long that comes to.
     MostPlayed,
     MostTime,
 }
 
 impl SortBy {
-    const ALL: [SortBy; 11] = [
+    const ALL: [SortBy; 12] = [
         SortBy::Artist,
         SortBy::Song,
         SortBy::Charter,
@@ -123,6 +125,7 @@ impl SortBy {
         SortBy::Easiest,
         SortBy::ListedHardest,
         SortBy::ListedEasiest,
+        SortBy::LastPlayed,
         SortBy::MostPlayed,
         SortBy::MostTime,
     ];
@@ -139,6 +142,7 @@ impl SortBy {
             SortBy::Easiest => "easiest",
             SortBy::ListedHardest => "listed-hardest",
             SortBy::ListedEasiest => "listed-easiest",
+            SortBy::LastPlayed => "last-played",
             SortBy::MostPlayed => "most-played",
             SortBy::MostTime => "most-time",
         }
@@ -157,6 +161,7 @@ impl std::fmt::Display for SortBy {
             SortBy::Easiest => "Easiest first (Fretwork)",
             SortBy::ListedHardest => "Hardest first (charter's difficulty)",
             SortBy::ListedEasiest => "Easiest first (charter's difficulty)",
+            SortBy::LastPlayed => "Recently played",
             SortBy::MostPlayed => "Most played",
             SortBy::MostTime => "Most time played",
         })
@@ -252,6 +257,8 @@ pub struct Ctx<'a> {
     pub scores: Option<&'a crate::scores::Scores>,
     /// The scores Clone Hero keeps on this computer, once read.
     pub local_scores: Option<&'a crate::local_scores::LocalScores>,
+    /// The plays Truss has kept, with their dates.
+    pub section_plays: &'a crate::sections::Plays,
     pub scores_error: Option<&'a str>,
     /// Missed notes a play can have and still be a Near FC.
     pub near_fc_misses: u32,
@@ -316,6 +323,8 @@ pub struct Page {
     best: Vec<Option<crate::scores::Best>>,
     /// Times each catalog entry has been played on this computer.
     plays: Vec<u32>,
+    /// When each was last played, if that's known (seconds since 1970).
+    last: Vec<Option<i64>>,
     played: usize,
     full_combos: usize,
     almost_fc: usize,
@@ -366,6 +375,16 @@ impl Page {
         }
         let local = |c: &LocalChart| cx.local_scores.and_then(|l| l.get(c.chart_hash.as_ref()?));
         self.plays = cx.catalog.iter().map(|c| local(c).map_or(0, |l| l.plays)).collect();
+        self.last = self
+            .score_keys
+            .iter()
+            .zip(cx.catalog)
+            .map(|(k, c)| {
+                // (Kept plays are newest first.)
+                let here = local(c).and_then(|l| cx.section_plays.get(&l.notes)?.first()?.time());
+                here.max(cx.scores.and_then(|s| s.last_played(k)))
+            })
+            .collect();
         self.best = self
             .score_keys
             .iter()
@@ -508,6 +527,8 @@ impl Page {
                     None => (1, std::cmp::Reverse(0)),
                 });
             }
+            // Those played at some unknown time come after the ones with a date.
+            Some(SortBy::LastPlayed) => shown.sort_by_key(|&i| std::cmp::Reverse((self.last.get(i).copied().flatten(), self.plays_of(i) > 0))),
             Some(SortBy::MostPlayed) => shown.sort_by_key(|&i| std::cmp::Reverse(self.plays_of(i))),
             Some(SortBy::MostTime) => shown.sort_by_key(|&i| std::cmp::Reverse((self.time_played(i, cx), self.plays_of(i)))),
             // Duplicates sit next to each other.
@@ -1063,6 +1084,7 @@ impl Page {
             SortBy::Newest | SortBy::Oldest => Some(added_date(c.added)),
             SortBy::Hardest | SortBy::Easiest => self.tiers.get(i).copied().flatten().map(|t| format!("Fretwork {t}")),
             SortBy::ListedHardest | SortBy::ListedEasiest => c.diff_guitar.map(|d| format!("Guitar {d}")),
+            SortBy::LastPlayed => self.last.get(i).copied().flatten().map(|t| added_date(t as u64)),
             SortBy::MostPlayed | SortBy::MostTime if self.plays_of(i) == 0 => None,
             SortBy::MostPlayed => Some(match self.plays_of(i) {
                 1 => "1 play".to_string(),
@@ -1132,6 +1154,8 @@ mod tests {
     }
 
     /// A page's surroundings: just these charts.
+    static NO_PLAYS: std::sync::LazyLock<crate::sections::Plays> = std::sync::LazyLock::new(Default::default);
+
     fn test_cx<'a>(cat: &'a [Arc<LocalChart>], lyrics: &'a HashMap<PathBuf, bool>) -> Ctx<'a> {
         Ctx {
             catalog: cat,
@@ -1145,6 +1169,7 @@ mod tests {
             busy: false,
             scores: None,
             local_scores: None,
+            section_plays: &NO_PLAYS,
             scores_error: None,
             near_fc_misses: 5,
             tiers: None,
@@ -1182,6 +1207,32 @@ mod tests {
         // By time: 40 minutes, 10, 5.
         assert!(matches!(p.update(Msg::SortPicked(SortBy::MostTime), &cx), Out::Sorted(k) if k == "most-time"));
         assert_eq!(names(&p), ["Long", "Short", "Once", "Never"]);
+    }
+
+    #[test]
+    fn sorts_by_when_they_were_last_played() {
+        // (name, times played, a day in December Truss kept a play from)
+        let songs = [("Never", 0, None), ("Undated", 4, None), ("Older", 1, Some(3)), ("Newer", 1, Some(20))];
+        let (mut local, mut kept) = (crate::local_scores::LocalScores::new(), crate::sections::Plays::new());
+        let cat: Vec<Arc<LocalChart>> = songs
+            .into_iter()
+            .map(|(n, plays, day)| {
+                let mut c = crate::library::test_chart("Band", n, 1);
+                c.chart_hash = Some(n.into());
+                local.insert(n.into(), crate::local_scores::Chart { plays, notes: n.to_uppercase(), ..Default::default() });
+                if let Some(day) = day {
+                    let play = serde_json::json!({"chart": "", "at": format!("2026-12-{day:02}T12:00:00.5Z"), "instrument": "", "difficulty": "", "speed": 100, "sections": []});
+                    kept.insert(n.to_uppercase(), vec![serde_json::from_value(play).unwrap()]);
+                }
+                Arc::new(c)
+            })
+            .collect();
+        let lyrics = HashMap::new();
+        let cx = Ctx { local_scores: Some(&local), section_plays: &kept, ..test_cx(&cat, &lyrics) };
+        let mut p = Page::with_sort("last-played");
+        p.refresh(&cx);
+        assert_eq!(p.shown.iter().map(|&i| cat[i].name.as_str()).collect::<Vec<_>>(), ["Newer", "Older", "Undated", "Never"]);
+        assert_eq!((p.sorted_by(3, &cx).as_deref(), p.sorted_by(1, &cx)), (Some("2026-12-20"), None));
     }
 
     #[test]

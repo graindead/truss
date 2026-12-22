@@ -7,7 +7,7 @@ use crate::{App, Message, style};
 use iced::widget::{column, container, pick_list, row, space, text};
 use iced::{Alignment, Element, Length, Theme};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -35,6 +35,16 @@ impl Section {
     }
 }
 
+/// What a play came to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Outcome {
+    pub score: i64,
+    pub stars: u8,
+    /// A full combo, and a perfect one (replays don't say which full combos were perfect).
+    pub fc: bool,
+    pub pfc: bool,
+}
+
 /// One player's play of a song.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Play {
@@ -55,6 +65,9 @@ pub struct Play {
     pub difficulty: String,
     pub speed: u32,
     pub sections: Vec<Section>,
+    /// None for plays kept before Truss noted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Outcome>,
 }
 
 impl Play {
@@ -78,7 +91,17 @@ impl Play {
         let hits = |p: &Play| p.sections.iter().map(|s| (s.hit, s.notes)).collect::<Vec<_>>();
         self.chart == o.chart && ((&self.at, self.player) == (&o.at, o.player) || (self.replay != o.replay && near() && hits(self) == hits(o)))
     }
-    fn when(&self) -> String {
+    /// Notes hit, in percent, to a tenth. Rounded down: only every note is 100.
+    pub fn accuracy(&self) -> String {
+        let (notes, hit) = (u64::from(self.notes()), u64::from(self.notes() - self.missed()));
+        let tenths = (hit * 1000).checked_div(notes).unwrap_or(0);
+        if tenths % 10 == 0 { format!("{}", tenths / 10) } else { format!("{}.{}", tenths / 10, tenths % 10) }
+    }
+    /// When it was played (seconds since 1970).
+    pub fn time(&self) -> Option<i64> {
+        chrono::DateTime::parse_from_rfc3339(&self.at).ok().map(|t| t.timestamp())
+    }
+    pub fn when(&self) -> String {
         match chrono::DateTime::parse_from_rfc3339(&self.at) {
             Ok(t) => t.with_timezone(&chrono::Local).format("%b %-d, %Y %H:%M").to_string(),
             Err(_) => self.at.clone(),
@@ -112,6 +135,14 @@ fn parse(bytes: &[u8]) -> Option<Vec<Play>> {
         #[serde(default)]
         is_bot: bool,
         #[serde(default)]
+        score: Option<i64>,
+        #[serde(default)]
+        stars: u8,
+        #[serde(default)]
+        is_fc: bool,
+        #[serde(default)]
+        is_pfc: bool,
+        #[serde(default)]
         section_stats: Vec<Stat>,
     }
     #[derive(Deserialize)]
@@ -139,6 +170,7 @@ fn parse(bytes: &[u8]) -> Option<Vec<Play>> {
                 difficulty: p.difficulty,
                 speed: f.playback_speed,
                 sections: p.section_stats.into_iter().map(|s| Section { name: s.section_name, hit: s.notes_hit, notes: s.notes_count }).collect(),
+                outcome: p.score.map(|score| Outcome { score, stars: p.stars, fc: p.is_fc || p.is_pfc, pfc: p.is_pfc }),
             })
             .filter(|p| p.notes() > 0)
             .collect(),
@@ -146,9 +178,22 @@ fn parse(bytes: &[u8]) -> Option<Vec<Play>> {
 }
 
 /// The plays kept, one to a line (a line that can't be read, cut short by a crash say, is
-/// passed over).
+/// passed over). A play that's there again, with more known about it, replaces the first.
 fn kept(file: &Path) -> Vec<Play> {
-    std::fs::read(file).map(|b| b.split(|c| *c == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect()).unwrap_or_default()
+    let bytes = std::fs::read(file).unwrap_or_default();
+    let mut at: HashMap<(String, String, usize), usize> = HashMap::new();
+    let mut plays: Vec<Play> = Vec::new();
+    for p in bytes.split(|c| *c == b'\n').filter_map(|l| serde_json::from_slice::<Play>(l).ok()) {
+        match at.entry((p.chart.clone(), p.at.clone(), p.player)) {
+            Entry::Occupied(e) if p.outcome.is_some() => plays[*e.get()] = p,
+            Entry::Occupied(_) => {}
+            Entry::Vacant(e) => {
+                e.insert(plays.len());
+                plays.push(p);
+            }
+        }
+    }
+    plays
 }
 
 /// The plays in FST's history: a results file to a line. Lines that aren't one are passed over.
@@ -194,19 +239,27 @@ impl Store {
         Store { plays: file.as_deref().map(kept).unwrap_or_default(), file }
     }
 
-    /// Keeps the plays that aren't kept yet. Whether there were some.
+    /// Keeps the plays that aren't kept yet, and the scores of those kept without one. Whether
+    /// there were some.
     fn add(&mut self, found: Vec<Play>) -> bool {
-        let had = self.plays.len();
+        let mut new = Vec::new();
         for p in found {
-            if !self.plays.iter().any(|h| h.same(&p)) {
-                self.plays.push(p);
+            match self.plays.iter_mut().find(|h| h.same(&p)) {
+                Some(h) if h.outcome.is_none() && p.outcome.is_some() => {
+                    h.outcome = p.outcome;
+                    new.push(h.clone());
+                }
+                Some(_) => {}
+                None => {
+                    self.plays.push(p.clone());
+                    new.push(p);
+                }
             }
         }
-        let new = &self.plays[had..];
         if new.is_empty() {
             return false;
         }
-        if let Some(Err(e)) = self.file.as_ref().map(|f| keep(f, new)) {
+        if let Some(Err(e)) = self.file.as_ref().map(|f| keep(f, &new)) {
             log::warn!("couldn't keep a play's sections: {e}");
         }
         true
@@ -488,7 +541,7 @@ mod tests {
         std::fs::write(dir.join("scorestats.json"), results("2026-12-01T10:00:00Z", [10, 14], "")).unwrap();
         assert!(w.look());
         assert!(!w.look(), "nothing changed");
-        std::fs::write(dir.join("scorestats.json"), results("2026-12-02T10:00:00Z", [9, 19], " ")).unwrap();
+        std::fs::write(dir.join("scorestats.json"), results("2026-12-02T10:00:00Z", [9, 19], "   ")).unwrap();
         assert!(w.look());
         // Truss started again, after a line was cut short: both plays, once each.
         std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"\n{\"chart\":\"AB").unwrap();
@@ -510,6 +563,24 @@ mod tests {
         let (n, mean) = average(plays).unwrap();
         assert_eq!((n, mean[0].2, mean[1].2), (2, 0.5, 3.5));
         assert_eq!((count(mean[1].2), count(6.0)), ("3.5".into(), "6".into()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn adds_scores_to_plays_kept_without_one() {
+        let dir = crate::test_dir().join("sections-scores");
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("kept.jsonl");
+        let old = parse(&results("2026-12-01T10:00:00Z", [10, 19], "")).unwrap();
+        assert_eq!((old[0].outcome.as_ref(), old[0].accuracy().as_str()), (None, "96.6"));
+        assert!(Store::open(Some(file.clone())).add(old));
+        let more = String::from_utf8(results("2026-12-01T10:00:00Z", [10, 19], "")).unwrap().replace(r#""Expert","#, r#""Expert","score":4321,"stars":5,"is_fc":false,"#);
+        let more = parse(more.as_bytes()).unwrap();
+        let mut s = Store::open(Some(file.clone()));
+        assert!(s.add(more.clone()) && !s.add(more.clone()));
+        let s = Store::open(Some(file));
+        assert_eq!(s.plays, more, "one play, with its score");
+        assert_eq!(s.plays[0].outcome, Some(Outcome { score: 4321, stars: 5, fc: false, pfc: false }));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

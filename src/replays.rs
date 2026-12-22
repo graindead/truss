@@ -4,7 +4,7 @@
 //! numbers of notes. Plays that fit no chart are left out. The replays are only read.
 
 use crate::library::LocalChart;
-use crate::sections::{Play, Plays, Section};
+use crate::sections::{Outcome, Play, Plays, Section};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
@@ -25,6 +25,7 @@ struct Replay {
     speed: u32,
     /// Notes and hits in each section.
     sections: Vec<(u32, u32)>,
+    outcome: Option<Outcome>,
 }
 
 /// Reads a replay's results. None unless everything adds up.
@@ -43,7 +44,7 @@ fn parse(b: &[u8]) -> Option<Replay> {
     }
     let end = at + b.get(at..)?.windows(4).position(|w| w == b"CHNF")?;
     // Where the section count and the hit total (then the note total) are, in the two layouts.
-    let sections = [(155, 79), (159, 87)].into_iter().find_map(|(count, totals)| {
+    let (sections, totals) = [(155, 79), (159, 87)].into_iter().find_map(|(count, totals)| {
         let n = usize::try_from(int(at + count)?).ok().filter(|n| (1..4096).contains(n))?;
         let first = at + count + 4;
         if first + n * 8 + 11 != end {
@@ -54,8 +55,18 @@ fn parse(b: &[u8]) -> Option<Replay> {
             .collect::<Option<_>>()?;
         let sum = |f: fn(&(u32, u32)) -> u32| pairs.iter().map(|p| i64::from(f(p))).sum::<i64>();
         let adds_up = sum(|p| p.1) == i64::from(int(at + totals)?) && sum(|p| p.0) == i64::from(int(at + totals + 4)?);
-        (adds_up && pairs.iter().all(|(notes, hit)| hit <= notes)).then_some(pairs)
+        (adds_up && pairs.iter().all(|(notes, hit)| hit <= notes)).then_some((pairs, at + totals))
     })?;
+    // Ten numbers before the totals: the score without its bonuses, the solo and clean play
+    // bonuses, the longest streak, the last one, extra strums, then what the first is made of.
+    let n = |i: usize| int(totals - 40 + i * 4).map(i64::from);
+    let outcome = || {
+        let (base, notes) = (n(0)?, i64::from(int(totals + 4)?));
+        let stars = *b.get(end - 11)?;
+        let adds_up = base > 0 && stars <= 7 && n(6)? + n(7)? + n(8)? + n(9)? == base;
+        adds_up.then_some(Outcome { score: base + n(1)? + n(2)?, stars, fc: n(3)? >= notes, pfc: false })
+    };
+    let outcome = outcome();
     let mut texts = texts.into_iter();
     Some(Replay {
         song: texts.next()?,
@@ -65,6 +76,7 @@ fn parse(b: &[u8]) -> Option<Replay> {
         difficulty: *["easy", "medium", "hard", "expert"].get(usize::try_from(int(at + 17)?).ok()?)?,
         speed: u32::try_from(int(at + 25)?).ok().filter(|s| (1..=1000).contains(s))?,
         sections,
+        outcome,
     })
 }
 
@@ -146,6 +158,7 @@ fn play(r: &Replay, charts: &[(String, Vec<Part>)]) -> Option<Play> {
         difficulty: name(part.difficulty),
         speed: r.speed,
         sections,
+        outcome: r.outcome.clone(),
     })
 }
 
@@ -167,7 +180,11 @@ pub async fn import(catalog: Vec<Arc<LocalChart>>) -> Option<Arc<Plays>> {
 
 fn import_now(catalog: &[Arc<LocalChart>]) -> Option<Arc<Plays>> {
     crate::library::lower_priority();
-    let cache = crate::settings::cache_dir().map(|d| d.join("replays-tried.msgpack"));
+    let cache = crate::settings::cache_dir().map(|d| {
+        // (From before scores were read too: every replay is read once more.)
+        let _ = std::fs::remove_file(d.join("replays-tried.msgpack"));
+        d.join("replays-read.msgpack")
+    });
     let mut tried: Tried = cache.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| rmp_serde::from_slice(&b).ok()).unwrap_or_default();
     let before = tried.clone();
     let new = read(&crate::game_time::player_folders(), catalog, &mut tried);
@@ -246,10 +263,14 @@ mod tests {
         put(totals, pairs.iter().map(|p| p.1).sum());
         put(totals + 4, pairs.iter().map(|p| p.0).sum());
         put(count, pairs.len() as i32);
+        // 1,000 (600 + 50 + 300 + 50), a solo bonus of 200 and 30 for clean play; streak 29.
+        for (i, v) in [1000, 200, 30, 29, 5, 0, 600, 50, 300, 50].into_iter().enumerate() {
+            put(totals - 40 + i * 4, v);
+        }
         h[30..38].copy_from_slice(&1_766_861_870_123i64.to_le_bytes());
         b.extend(h);
         b.extend(pairs.iter().flat_map(|p| [p.0.to_le_bytes(), p.1.to_le_bytes()].concat()));
-        b.extend([0; 11]);
+        b.extend([6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         b.extend(b"CHNF....");
         b
     }
@@ -264,6 +285,7 @@ mod tests {
             let r = parse(&replay(layout, &[(10, 9), (20, 20)])).unwrap();
             assert_eq!((r.song.as_str(), r.player.as_str(), r.difficulty, r.speed), ("Song", "nick", "expert", 100));
             assert_eq!(r.sections, [(10, 9), (20, 20)]);
+            assert_eq!(r.outcome, Some(Outcome { score: 1230, stars: 6, fc: false, pfc: false }));
         }
         // More hits than notes, or cut short.
         assert_eq!(parse(&replay((155, 79), &[(10, 11)])), None);
