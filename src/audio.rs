@@ -140,41 +140,81 @@ impl Stem {
     }
 }
 
-/// Streaming linear-interpolation resampler (only used when a stem's rate differs from the device).
+/// Streaming resampler (only used when a stem's rate differs from the device): a windowed sinc,
+/// so high notes stay clean. Straight lines between samples put a false tone under each of them.
 struct Resampler {
     step: f64,
+    /// Where the next output sample falls in `past`.
     pos: f64,
-    prev: [f32; 2],
+    past: Vec<[f32; 2]>,
+    /// The filter at each of `PHASES` + 1 places between two samples, `TAPS` values each.
+    filter: Vec<f32>,
     bypass: bool,
 }
 
+const TAPS: usize = 64;
+const PHASES: usize = 256;
+/// Samples the filter needs before the one it's at.
+const BEFORE: usize = TAPS / 2 - 1;
+
 impl Resampler {
     fn new(from: u32, to: u32) -> Self {
-        Self { step: from as f64 / to as f64, pos: 0.0, prev: [0.0; 2], bypass: from == to }
+        let bypass = from == to;
+        let filter = if bypass { Vec::new() } else { sinc_filter((to as f64 / from as f64).min(1.0) * 0.93) };
+        let mut r = Self { step: from as f64 / to as f64, pos: 0.0, past: Vec::new(), filter, bypass };
+        r.reset();
+        r
     }
     fn reset(&mut self) {
-        self.pos = 0.0;
-        self.prev = [0.0; 2];
+        self.past.clear();
+        self.past.resize(BEFORE, [0.0; 2]);
+        self.pos = BEFORE as f64;
     }
     fn process(&mut self, input: impl Iterator<Item = [f32; 2]>, out: &mut VecDeque<[f32; 2]>) {
         if self.bypass {
             out.extend(input);
             return;
         }
-        // `pos` is the fractional position between `prev` (0.0) and the current sample (1.0).
-        for cur in input {
-            while self.pos <= 1.0 {
-                let t = self.pos as f32;
-                out.push_back([
-                    self.prev[0] + (cur[0] - self.prev[0]) * t,
-                    self.prev[1] + (cur[1] - self.prev[1]) * t,
-                ]);
-                self.pos += self.step;
+        self.past.extend(input);
+        while self.pos as usize + TAPS / 2 < self.past.len() {
+            let at = self.pos as usize;
+            let phase = self.pos.fract() * PHASES as f64;
+            let (p, t) = (phase as usize, phase.fract() as f32);
+            let (near, next) = (&self.filter[p * TAPS..][..TAPS], &self.filter[(p + 1) * TAPS..][..TAPS]);
+            let mut sum = [0f32; 2];
+            for ((s, a), b) in self.past[at - BEFORE..][..TAPS].iter().zip(near).zip(next) {
+                let k = a + (b - a) * t;
+                sum[0] += s[0] * k;
+                sum[1] += s[1] * k;
             }
-            self.pos -= 1.0;
-            self.prev = cur;
+            out.push_back(sum);
+            self.pos += self.step;
         }
+        let done = (self.pos as usize - BEFORE).min(self.past.len());
+        self.past.drain(..done);
+        self.pos -= done as f64;
     }
+}
+
+/// The filter for `Resampler`: passes up to `cutoff` (1 = half the input rate).
+fn sinc_filter(cutoff: f64) -> Vec<f32> {
+    use std::f64::consts::PI;
+    // Kaiser window, about 80 dB down.
+    let bessel = |x: f64| (1..30).fold((1.0, 1.0), |(sum, term), k| { let t = term * (x / 2.0 / k as f64).powi(2); (sum + t, t) }).0;
+    let mut filter = Vec::with_capacity((PHASES + 1) * TAPS);
+    for p in 0..=PHASES {
+        let row: Vec<f64> = (0..TAPS)
+            .map(|i| {
+                let x = i as f64 - BEFORE as f64 - p as f64 / PHASES as f64;
+                let sinc = if x.abs() < 1e-9 { 1.0 } else { (PI * x * cutoff).sin() / (PI * x * cutoff) };
+                let edge = (x / (TAPS as f64 / 2.0)).clamp(-1.0, 1.0);
+                sinc * bessel(8.0 * (1.0 - edge * edge).sqrt())
+            })
+            .collect();
+        let total: f64 = row.iter().sum();
+        filter.extend(row.iter().map(|v| (v / total) as f32));
+    }
+    filter
 }
 
 /// Where a stem's (compressed) bytes come from.
@@ -212,13 +252,68 @@ struct Shared {
     generation: AtomicU32,
     acked: AtomicU32,
     volume: AtomicU32,
-    /// Output latency reported by the device, in microseconds.
-    latency_us: AtomicU64,
+    /// Seconds of audio heard since the last seek = seconds since `epoch` + this (f64 bits; NaN
+    /// while nothing plays).
+    clock: AtomicU64,
+    epoch: std::time::Instant,
+    /// Seconds heard when it was last paused (f64 bits).
+    held: AtomicU64,
     /// Decoder has produced everything up to the chart end.
     source_done: AtomicBool,
     ended: AtomicBool,
     /// Playback speed since the last seek (f64 bits; 1 = normal).
     speed: AtomicU64,
+}
+
+impl Shared {
+    /// Seconds of audio heard since the last seek. Runs on between the device's requests for
+    /// more, which can be 40 ms apart: the notes would move in steps otherwise.
+    fn heard(&self) -> f64 {
+        let held = f64::from_bits(self.held.load(Relaxed));
+        let clock = f64::from_bits(self.clock.load(Relaxed));
+        if !self.playing.load(Relaxed) || clock.is_nan() {
+            return held;
+        }
+        let sent = self.frames.load(Relaxed) as f64 / self.rate as f64;
+        (self.epoch.elapsed().as_secs_f64() + clock).min(sent).max(held)
+    }
+
+    /// Back to the start of the buffer, after a seek.
+    fn restart(&self) {
+        self.frames.store(0, Relaxed);
+        self.held.store(0f64.to_bits(), Relaxed);
+        self.clock.store(f64::NAN.to_bits(), Relaxed);
+    }
+}
+
+/// Follows the times a device reports, which jitter and are sometimes seconds off.
+#[derive(Default)]
+struct Clock {
+    at: Option<f64>,
+    odd: u32,
+}
+
+impl Clock {
+    /// The clock after a new reading of it.
+    fn follow(&mut self, reading: f64) -> f64 {
+        let at = match self.at {
+            Some(at) if (reading - at).abs() < 0.15 => {
+                self.odd = 0;
+                at + (reading - at) * 0.1
+            }
+            // Far off: believed once it keeps saying so.
+            Some(at) if self.odd < 8 => {
+                self.odd += 1;
+                at
+            }
+            _ => {
+                self.odd = 0;
+                reading
+            }
+        };
+        self.at = Some(at);
+        at
+    }
 }
 
 enum Cmd {
@@ -251,6 +346,19 @@ pub struct Player {
 /// is never louder than the volume allows. Broken samples are silent.
 fn limit(v: f32) -> f32 {
     if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
+}
+
+/// A sample as a 16-bit device will play it, dithered: a preview starts quiet enough to use only
+/// a hundred or so of the 65,536 steps, and rounding to those alone sounds like crackling.
+fn to_16_bit(v: f32, seed: &mut u32) -> f32 {
+    let mut noise = || {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 17;
+        *seed ^= *seed << 5;
+        (*seed >> 8) as f32 / (1u32 << 24) as f32
+    };
+    let dither = noise() - noise();
+    (v * 32767.0 + dither).round().clamp(-32767.0, 32767.0) / 32768.0
 }
 
 impl Drop for Player {
@@ -295,6 +403,7 @@ impl Player {
     }
 
     pub fn pause(&self) {
+        self.shared.held.store(self.shared.heard().to_bits(), Relaxed);
         self.shared.playing.store(false, Relaxed);
     }
 
@@ -330,12 +439,10 @@ impl Player {
         if s.generation.load(Acquire) != s.acked.load(Acquire) {
             return seek; // seek in flight
         }
-        let played = s.frames.load(Relaxed) as f64 * 1000.0 / s.rate as f64;
-        let latency = if played > 0.0 { s.latency_us.load(Relaxed) as f64 / 1000.0 } else { 0.0 };
         // What's been heard, in chart time (slowed down by the speed: the stretcher's output
         // keeps to the song's timeline, each frame of it `speed` frames of the song).
         let speed = f64::from_bits(s.speed.load(Relaxed));
-        (seek + (played - latency).max(0.0) * speed).min(self.end_ms)
+        (seek + s.heard() * 1000.0 * speed).min(self.end_ms)
     }
 }
 
@@ -352,8 +459,22 @@ fn audio_thread(
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or("No audio output device")?;
         let supported = device.default_output_config().map_err(|e| e.to_string())?;
-        let config = supported.config();
-        Ok((device, config, supported.sample_format()))
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut config = supported.config();
+        // PulseAudio buffers about two seconds unless asked not to: more than is decoded ahead
+        // here, and a long wait after every seek. 40 ms instead.
+        #[cfg(target_os = "linux")]
+        if host.id() == cpal::HostId::PulseAudio {
+            config.buffer_size = cpal::BufferSize::Fixed(config.sample_rate / 25);
+        }
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut format = supported.sample_format();
+        // It converts from this to whatever the card takes. (16 bits is dithered here instead.)
+        #[cfg(target_os = "linux")]
+        if host.id() == cpal::HostId::PulseAudio && format != cpal::SampleFormat::I16 {
+            format = cpal::SampleFormat::F32;
+        }
+        Ok((device, config, format))
     })();
     let (device, config, sample_format) = match setup {
         Ok(v) => v,
@@ -381,7 +502,9 @@ fn audio_thread(
         generation: AtomicU32::new(0),
         acked: AtomicU32::new(0),
         volume: AtomicU32::new(0f32.to_bits()),
-        latency_us: AtomicU64::new(0),
+        clock: AtomicU64::new(f64::NAN.to_bits()),
+        epoch: std::time::Instant::now(),
+        held: AtomicU64::new(0f64.to_bits()),
         source_done: AtomicBool::new(false),
         ended: AtomicBool::new(false),
         speed: AtomicU64::new(1f64.to_bits()),
@@ -444,7 +567,7 @@ fn audio_thread(
             }
             if shared.acked.load(Acquire) != seek_generation {
                 // Callback isn't running (device stalled); acknowledge ourselves.
-                shared.frames.store(0, Relaxed);
+                shared.restart();
                 shared.acked.store(seek_generation, Release);
             }
             // From here on, at this speed (the stretcher starts afresh from the new spot).
@@ -614,12 +737,10 @@ fn build_stream(
         consumer: &mut Consumer<f32>,
         shared: &Shared,
         my_gen: &mut u32,
+        clock: &mut Clock,
+        dither: &mut Option<u32>,
         out_channels: usize,
     ) {
-        let ts = info.timestamp();
-        let latency = ts.playback.duration_since(ts.callback);
-        shared.latency_us.store(latency.as_micros() as u64, Relaxed);
-
         let g = shared.generation.load(Acquire);
         if g != *my_gen {
             // Seek: discard everything buffered and restart the clock.
@@ -627,7 +748,8 @@ fn build_stream(
             if let Ok(c) = consumer.read_chunk(n) {
                 c.commit_all();
             }
-            shared.frames.store(0, Relaxed);
+            shared.restart();
+            *clock = Clock::default();
             *my_gen = g;
             shared.acked.store(g, Release);
         }
@@ -635,7 +757,18 @@ fn build_stream(
         let frames = data.len() / out_channels;
         if !shared.playing.load(Relaxed) {
             data.fill(T::EQUILIBRIUM);
+            *clock = Clock::default();
+            shared.clock.store(f64::NAN.to_bits(), Relaxed);
             return;
+        }
+        // When the first of these frames will be heard.
+        let ts = info.timestamp();
+        let latency = ts.playback.duration_since(ts.callback).as_secs_f64();
+        let sent = shared.frames.load(Relaxed) as f64 / shared.rate as f64;
+        // (Now and then a sound server says two seconds for a while; nothing really lags that much.)
+        if latency < 0.5 || clock.at.is_none() {
+            let reading = sent - latency.min(0.5) - shared.epoch.elapsed().as_secs_f64();
+            shared.clock.store(clock.follow(reading).to_bits(), Relaxed);
         }
         let vol = f32::from_bits(shared.volume.load(Relaxed));
         let avail = (consumer.slots() / 2).min(frames);
@@ -643,8 +776,12 @@ fn build_stream(
             let (a, b) = chunk.as_slices();
             let mut it = a.iter().chain(b.iter());
             for frame in data.chunks_exact_mut(out_channels).take(avail) {
-                let l = limit(*it.next().unwrap_or(&0.0)) * vol;
-                let r = limit(*it.next().unwrap_or(&0.0)) * vol;
+                let mut l = limit(*it.next().unwrap_or(&0.0)) * vol;
+                let mut r = limit(*it.next().unwrap_or(&0.0)) * vol;
+                if let Some(seed) = dither.as_mut().filter(|_| vol > 0.0) {
+                    l = to_16_bit(l, seed);
+                    r = to_16_bit(r, seed);
+                }
                 for (c, s) in frame.iter_mut().enumerate() {
                     *s = T::from_sample(match c {
                         0 => l,
@@ -660,6 +797,7 @@ fn build_stream(
         }
         shared.frames.fetch_add(avail as u64, Relaxed);
         if avail < frames && shared.source_done.load(Relaxed) && consumer.slots() == 0 {
+            shared.held.store((shared.frames.load(Relaxed) as f64 / shared.rate as f64).to_bits(), Relaxed);
             shared.ended.store(true, Relaxed);
             shared.playing.store(false, Relaxed);
         }
@@ -667,11 +805,13 @@ fn build_stream(
 
     let err = |e| eprintln!("audio stream error: {e}");
     let mut my_gen = 0u32;
+    let mut clock = Clock::default();
+    let mut dither = (format == cpal::SampleFormat::I16).then_some(0x9E37_79B9u32);
     macro_rules! build {
         ($t:ty) => {
             device.build_output_stream::<$t, _, _>(
                 config.clone(),
-                move |data, info| callback(data, info, &mut consumer, &shared, &mut my_gen, out_channels),
+                move |data, info| callback(data, info, &mut consumer, &shared, &mut my_gen, &mut clock, &mut dither, out_channels),
                 err,
                 None,
             )
@@ -691,6 +831,37 @@ fn build_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A high note stays a clean note when its rate is changed, whatever sizes it arrives in.
+    #[test]
+    fn resampling_is_clean() {
+        for (from, to) in [(48000u32, 44100u32), (44100, 48000)] {
+            let tone = |i: usize, rate: u32| (i as f64 * 9000.0 * std::f64::consts::TAU / rate as f64).sin() as f32;
+            let mut r = Resampler::new(from, to);
+            let mut out = VecDeque::new();
+            let input: Vec<[f32; 2]> = (0..from as usize).map(|i| [tone(i, from), 0.0]).collect();
+            for part in input.chunks(700) {
+                r.process(part.iter().copied(), &mut out);
+            }
+            assert!((out.len() as i64 - to as i64).abs() < 64, "{}", out.len());
+            // The first few come in from silence.
+            let worst = out.iter().enumerate().skip(100).map(|(i, s)| (s[0] - tone(i, to)).abs()).fold(0.0, f32::max);
+            assert!(worst < 0.002, "{from} to {to}: {worst}");
+        }
+    }
+
+    #[test]
+    fn clock_ignores_a_wild_reading() {
+        let mut c = Clock::default();
+        assert_eq!(c.follow(1.0), 1.0);
+        assert!((c.follow(1.02) - 1.002).abs() < 1e-9);
+        assert!((c.follow(-0.9) - 1.002).abs() < 1e-9);
+        // Unless it goes on.
+        for _ in 0..8 {
+            c.follow(-0.9);
+        }
+        assert_eq!(c.follow(-0.9), -0.9);
+    }
 
     /// TRUSS_TEST_SNG=<file.sng>: decode every stem from 3:30 and report speed.
     #[test]

@@ -83,8 +83,10 @@ pub fn load(chart: Arc<Chart>, keep_video: bool, local: Option<std::path::PathBu
         if let Some(path) = local {
             let fallback_preview = chart.preview_start_time.unwrap_or(-1) as f64;
             let r = tokio::task::spawn_blocking(move || load_local(&path, fallback_preview)).await;
-            if let Ok(Ok(loaded)) = r {
-                let _ = tx.send(LoadEvent::Done(Ok(Arc::new(loaded)))).await;
+            let r = r.unwrap_or_else(|e| Err(e.to_string()));
+            // A chart that's only in the library has nowhere to be downloaded from.
+            if r.is_ok() || crate::library::local_path(&chart).is_some() {
+                let _ = tx.send(LoadEvent::Done(r.map(Arc::new))).await;
                 return;
             }
         }
@@ -927,7 +929,9 @@ impl<Message> canvas::Program<Message> for Highway<'_> {
             let bottom = sy - (clip_lo - y) / 0.5 * k;
             if rect.y >= top && rect.y + rect.height <= bottom {
                 frame.draw_image(rect, image);
-            } else if bottom > top {
+            } else if bottom > rect.y && top < rect.y + rect.height && bottom > top {
+                // (Not left to the clip when nothing of it shows: some OpenGL drivers then draw
+                // all of it, over whatever is below the preview.)
                 let clip = Rectangle::new(Point::new(rect.x - 1.0, top), Size::new(rect.width + 2.0, bottom - top));
                 frame.with_clip(clip, |f| f.draw_image(rect, image));
             }
@@ -1156,5 +1160,36 @@ mod sync_tests {
         // "1HP": delay = 2000 -> notes 2 s later, i.e. the audio starts 2 s before chart time 0.
         assert_eq!(audio_start_ms(0.0, 2000.0), -2000.0);
         assert_eq!(audio_start_ms(0.0, 0.0), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chart that's only in the library says why it won't play; it's never looked for online.
+    #[test]
+    fn a_library_chart_is_never_downloaded() {
+        let path = crate::test_dir().join("truss-no-such-chart");
+        let chart = Chart { md5: format!("{}{}", crate::library::LOCAL_MD5, path.display()), ..Default::default() };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let events = rt.block_on(futures::StreamExt::collect::<Vec<_>>(load(Arc::new(chart), false, Some(path))));
+        assert!(matches!(&events[..], [LoadEvent::Done(Err(e))] if !e.contains("Download failed")), "{}", events.len());
+    }
+
+    /// Plays TRUSS_PREVIEW_CHART (a chart folder) for two seconds, silently, on this computer's
+    /// sound device.
+    #[test]
+    #[ignore]
+    fn plays_a_chart() {
+        let path = std::path::PathBuf::from(std::env::var_os("TRUSS_PREVIEW_CHART").expect("TRUSS_PREVIEW_CHART"));
+        let l = load_local(&path, 0.0).map_err(|e| e.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        l.player.set_volume(0.0);
+        let from = l.player.position_ms();
+        l.player.play();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let played = l.player.position_ms() - from;
+        eprintln!("played {played:.0} ms in 2000");
+        assert!((1500.0..2300.0).contains(&played));
     }
 }

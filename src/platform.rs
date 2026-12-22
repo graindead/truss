@@ -101,6 +101,22 @@ pub fn any_case(path: &std::path::Path) -> Option<PathBuf> {
     Some(at)
 }
 
+/// A blank PulseAudio cookie for the preview's sound, when this user has none (None if they do).
+/// The sound server hangs up on a client that sends no cookie at all, which is what cpal does
+/// without one; PulseAudio's own library sends zeros, as this does.
+#[cfg(target_os = "linux")]
+pub fn blank_sound_cookie() -> Option<PathBuf> {
+    let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
+    if std::env::var_os("PULSE_COOKIE").is_some() || [".config/pulse/cookie", ".pulse-cookie"].iter().any(|f| home.join(f).exists()) {
+        return None;
+    }
+    let dir = crate::settings::cache_dir()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = dir.join("sound-cookie");
+    std::fs::write(&file, [0u8; 256]).ok()?;
+    Some(file)
+}
+
 /// Secrets in a settings file. Windows encrypts them for this Windows user only (DPAPI; user
 /// scope, no extra entropy, so values saved by earlier versions still decrypt).
 #[cfg(windows)]
