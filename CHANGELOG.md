@@ -13,9 +13,14 @@ Each release's notes on GitHub are taken from its section here (see
 - **Weak spots:** a chart opens at its Patterns tab, looping the pattern you picked, and patterns
   are always those at normal speed.
 - **Weak spots:** charts to practice on show right away, from the last time your library was rated.
+- **New patterns:** zigs are now triple, quad or quint zigs. Modified zigs go up through some frets
+  and back down through others (R-B-O-B-Y), or have a wiggle at one end (G-R-Y-R-Y-R). Modified
+  sweeps have it halfway (G-R-Y-B-Y-R-Y-R), and modified chimneys are chimneys without the way back
+  down (G-B-R-Y). Triplets, quads and zigs also count when their top note changes.
 - Fewer wrong patterns: a trill is at least 5 notes, a trill with one more note isn't a wall or a
-  castle, walls and castles aren't also chimneys, and more sweeps are found: with one more step back (R-Y-B Y-B Y-B-O), or in two-note
-  steps that jump about (R-G O-B Y-R B-Y).
+  castle, and walls and castles aren't also chimneys. Ladders may skip a rung (R-G B-Y O-B). More
+  sweeps are found: with one more step back (R-Y-B Y-B Y-B-O), triplets that jump on the way
+  (O-Y-R Y-R-G), or two-note steps that jump about (R-G O-B Y-R B-Y).
 
 ## v0.1.63
 

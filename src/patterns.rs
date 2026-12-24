@@ -25,10 +25,10 @@ const TRILL: usize = 5;
 const STEP_NOTES: usize = 8;
 
 /// Goes up when the patterns are found differently, so that shares kept from before are redone.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 10;
 
 /// How many patterns there are.
-pub const COUNT: usize = 13;
+pub const COUNT: usize = 17;
 /// A track's shares of each pattern (0 to 1, in `Pattern::ALL` order), then its number of notes.
 pub type Shares = [f32; COUNT + 1];
 
@@ -39,13 +39,17 @@ pub enum Pattern {
     Quads,
     Quints,
     Ladders,
-    Zigs,
+    TripleZigs,
+    QuadZigs,
     QuintZigs,
+    ModifiedZigs,
     Chimneys,
     ReverseChimneys,
+    ModifiedChimneys,
     Castles,
     Walls,
     Sweeps,
+    ModifiedSweeps,
     StaminaStrumming,
 }
 
@@ -56,13 +60,17 @@ impl Pattern {
         Pattern::Quads,
         Pattern::Quints,
         Pattern::Ladders,
-        Pattern::Zigs,
+        Pattern::TripleZigs,
+        Pattern::QuadZigs,
         Pattern::QuintZigs,
+        Pattern::ModifiedZigs,
         Pattern::Chimneys,
         Pattern::ReverseChimneys,
+        Pattern::ModifiedChimneys,
         Pattern::Castles,
         Pattern::Walls,
         Pattern::Sweeps,
+        Pattern::ModifiedSweeps,
         Pattern::StaminaStrumming,
     ];
 
@@ -73,13 +81,17 @@ impl Pattern {
             Pattern::Quads => "Quads",
             Pattern::Quints => "Quints",
             Pattern::Ladders => "Ladders",
-            Pattern::Zigs => "Zigs",
+            Pattern::TripleZigs => "Triple zigs",
+            Pattern::QuadZigs => "Quad zigs",
             Pattern::QuintZigs => "Quint zigs",
+            Pattern::ModifiedZigs => "Modified zigs",
             Pattern::Chimneys => "Chimneys",
             Pattern::ReverseChimneys => "Reverse chimneys",
+            Pattern::ModifiedChimneys => "Modified chimneys",
             Pattern::Castles => "Castles",
             Pattern::Walls => "Walls",
             Pattern::Sweeps => "Sweeps",
+            Pattern::ModifiedSweeps => "Modified sweeps",
             Pattern::StaminaStrumming => "Stamina strumming",
         }
     }
@@ -92,13 +104,17 @@ impl Pattern {
             Pattern::Quads => "G-R-Y-B G-R-Y-B",
             Pattern::Quints => "G-R-Y-B-O G-R-Y-B-O",
             Pattern::Ladders => "R-G Y-R B-Y O-B",
-            Pattern::Zigs => "R-Y-B-Y R-Y-B-Y",
+            Pattern::TripleZigs => "R-Y-B-Y R-Y-B-Y",
+            Pattern::QuadZigs => "G-R-Y-B-Y-R",
+            Pattern::ModifiedZigs => "R-B-O-B-Y R-B-O-B-Y",
             Pattern::QuintZigs => "G-R-Y-B-O-B-Y-R",
             Pattern::Chimneys => "B-G-R-Y-R-G",
             Pattern::ReverseChimneys => "G-Y-R-G-R-Y",
+            Pattern::ModifiedChimneys => "G-B-R-Y G-B-R-Y",
             Pattern::Castles => "R-G-Y-G-B-G-O-G",
             Pattern::Walls => "Y-O-R-O-G-O",
             Pattern::Sweeps => "G-R-Y-R-Y-B",
+            Pattern::ModifiedSweeps => "G-R-Y-B-Y-R-Y-R",
             Pattern::StaminaStrumming => "R-R-R-R-Y-Y-Y-Y-B-B-B-B-O-O-O-O strummed",
         }
     }
@@ -224,13 +240,19 @@ fn found(times: &[f64], masks: &[u8], strums: &[bool]) -> Vec<[bool; COUNT]> {
                     found[j][Pattern::Trills as usize] = false;
                 }
             }
+            // Nor is a zig's wiggle (G-R-Y-R-Y-R).
+            if p == Pattern::ModifiedZigs {
+                for &j in &idx[idx.len() - len..] {
+                    found[j][Pattern::Trills as usize] = false;
+                }
+            }
         }
     }
-    // A ladder starting over isn't jumping steps. Short triplets inside of those (O-B Y-R B-Y
-    // R-G) aren't triplets, unless they began before.
+    // A ladder starting over isn't jumping steps, nor are quads and quints. Short triplets inside
+    // of those (O-B Y-R B-Y R-G) aren't triplets, unless they began before.
     for last in jumps {
         let steps = last + 1 - STEP_NOTES..=last;
-        if steps.clone().any(|j| found[j][Pattern::Ladders as usize]) {
+        if steps.clone().any(|j| [Pattern::Ladders, Pattern::Quads, Pattern::Quints].iter().any(|p| found[j][*p as usize])) {
             continue;
         }
         let began = *steps.start() > 0 && found[*steps.start() - 1][Pattern::Triplets as usize];
@@ -238,6 +260,10 @@ fn found(times: &[f64], masks: &[u8], strums: &[bool]) -> Vec<[bool; COUNT]> {
             f[Pattern::Triplets as usize] &= began;
             f[Pattern::Sweeps as usize] = true;
         }
+    }
+    // The slope with the wiggle is a sweep by itself, but the loop has its own name.
+    for f in &mut found {
+        f[Pattern::Sweeps as usize] &= !f[Pattern::ModifiedSweeps as usize];
     }
     // Where a trill starts or ends on another fret (B-O-B-O-B-O-G-O-B) looks like a wall or a
     // castle. Those have to be one without the trill's notes, bar the one they can share.
@@ -301,6 +327,48 @@ fn jumping_steps(r: &[i32]) -> bool {
     same_way && !moves.contains(&0) && !ladder && different.len() >= 3
 }
 
+/// Zigs over this many frets.
+fn zigs_of(frets: usize) -> Pattern {
+    match frets {
+        ..=3 => Pattern::TripleZigs,
+        4 => Pattern::QuadZigs,
+        _ => Pattern::QuintZigs,
+    }
+}
+
+/// Whether a run ends with a loop of `p` notes twice, the same but for its highest note, or its
+/// lowest (R-Y-B-Y R-Y-O-Y).
+fn end_changes(r: &[i32], p: usize) -> bool {
+    let Some(from) = r.len().checked_sub(2 * p) else { return false };
+    let (a, b) = r[from..].split_at(p);
+    let mut changed = (0..p).filter(|&j| a[j] != b[j]);
+    let (Some(t), None) = (changed.next(), changed.next()) else { return false };
+    let end = |c: &[i32], s: i32| (0..p).all(|j| j == t || c[j] * s < c[t] * s);
+    (end(a, 1) && end(b, 1)) || (end(a, -1) && end(b, -1))
+}
+
+/// A zig with a wiggle, two notes played twice, in a loop of `c`: at the zig's top or bottom
+/// (G-R-Y-R-Y-R) it's a modified zig; halfway (G-R-Y-B-Y-R-Y-R) that slope is a sweep, so it's a
+/// modified sweep.
+fn wiggle(c: &[i32]) -> Option<Pattern> {
+    let p = c.len();
+    let (low, high) = (*c.iter().min()?, *c.iter().max()?);
+    (0..p).find_map(|o| {
+        let q = |j: usize| c[(o + j) % p];
+        // Without the wiggle's first two notes it's a plain zig.
+        let zig = |t: usize| {
+            let m = p - 2;
+            let z = |j: usize| q(2 + (t + j) % m);
+            (0..m / 2).all(|j| z(j) < z(j + 1)) && (1..m).all(|j| z(j) == z(m - j))
+        };
+        if q(0) != q(2) || q(1) != q(3) || !(0..p - 2).any(zig) {
+            return None;
+        }
+        let at_an_end = [q(0), q(1)].iter().any(|f| *f == low || *f == high);
+        Some(if at_an_end { Pattern::ModifiedZigs } else { Pattern::ModifiedSweeps })
+    })
+}
+
 /// The patterns the latest note of a run of single notes (frets 0–4) completes, each with how
 /// many of the run's last notes it takes up.
 fn in_run(r: &[i32]) -> Vec<(Pattern, usize)> {
@@ -329,7 +397,15 @@ fn in_run(r: &[i32]) -> Vec<(Pattern, usize)> {
                 out.push((kind, 2 * p));
             } else if p >= 4 && p % 2 == 0 && turns == 2 && ups == downs && distinct == p / 2 + 1 {
                 // Straight up then straight down.
-                out.push((if distinct >= 5 { Pattern::QuintZigs } else { Pattern::Zigs }, 2 * p));
+                out.push((zigs_of(distinct), 2 * p));
+            } else if turns == 2 && ups >= 2 && downs >= 2 {
+                // Up through some frets and back down through others: a triple zig one way and a
+                // quad zig the other, say.
+                out.push((Pattern::ModifiedZigs, 2 * p));
+            } else if p == 4 && turns == 4 && distinct == 4 {
+                // A chimney without the way back down: a low note held, a high one tapped, then
+                // the two between.
+                out.push((Pattern::ModifiedChimneys, 2 * p));
             } else if p >= 6 && p % 2 == 0 {
                 // A top note, then a zig below it that goes up and back down (B-G-R-Y-R-G, or
                 // Y-G-R-Y-R-G peaking on the top note itself); reverse chimneys upside down.
@@ -350,6 +426,38 @@ fn in_run(r: &[i32]) -> Vec<(Pattern, usize)> {
             }
         }
     }
+    // Triplets, quads, and triple and quad zigs whose end note (the top one, or the bottom one)
+    // changes.
+    for p in [3, 4, 6].into_iter().filter(|&p| end_changes(r, p)) {
+        let c = &r[k - p..];
+        let one_way = |s: i32| (0..p).filter(|&j| (c[(j + 1) % p] - c[j]) * s > 0).count() == p - 1;
+        let mirrored = p % 2 == 0 && (0..p).any(|t| (1..p).all(|j| c[(t + j) % p] == c[(t + p - j) % p]) && (0..p / 2).all(|j| c[(t + j) % p] > c[(t + j + 1) % p]));
+        if mirrored {
+            out.push((zigs_of(p / 2 + 1), 2 * p));
+        } else if p == 3 && c[0] != c[1] && c[1] != c[2] && c[0] != c[2] {
+            out.push((Pattern::Triplets, 2 * p));
+        } else if p == 4 && (one_way(1) || one_way(-1)) {
+            out.push((Pattern::Quads, 2 * p));
+        }
+    }
+    for p in [6, 8].into_iter().filter(|&p| k >= 2 * p && r[k - p..] == r[k - 2 * p..k - p]) {
+        let c = &r[k - p..];
+        if let Some(kind) = wiggle(c) {
+            out.push((kind, 2 * p));
+        }
+        // Back to the same fret every other note, with one of the three others on its far side
+        // (G-R-O-R-B-R): zigs and castles in one, or zigs and walls.
+        for start in [0, 1].into_iter().filter(|_| p == 6) {
+            let pedal = c[start];
+            let others = [c[1 - start], c[3 - start], c[5 - start]];
+            let different = others[0] != others[1] && others[1] != others[2] && others[0] != others[2];
+            let above = others.iter().filter(|x| **x > pedal).count();
+            if different && !others.contains(&pedal) && c[start + 2] == pedal && c[start + 4] == pedal && (1..=2).contains(&above) {
+                out.push((Pattern::TripleZigs, 2 * p));
+                out.push((if above == 2 { Pattern::Castles } else { Pattern::Walls }, 2 * p));
+            }
+        }
+    }
     if k >= 6 {
         let d = |j: usize| r[k - j] - r[k - j - 1]; // the j-th latest step
         // Ladders: two-note steps, R-G Y-R B-Y O-B (up 2, down 1), or the mirror.
@@ -360,9 +468,11 @@ fn in_run(r: &[i32]) -> Vec<(Pattern, usize)> {
             out.push((Pattern::Ladders, 6));
         }
         // Sweeps: up, up, back one, up, up (G-R-Y then R-Y-B), looping or climbing on, or the
-        // same going down. Or with one more step back on the way (R-Y-B Y-B Y-B-O).
+        // same going down. Triplets that jump on the way in or out are too (O-Y-R Y-R-G). Or with
+        // one more step back on the way (R-Y-B Y-B Y-B-O).
         let sweep = |steps: &[i32]| k > steps.len() && [1, -1].iter().any(|s| steps.iter().rev().enumerate().all(|(j, x)| d(j + 1) == s * x));
-        if sweep(&[1, 1, -1, 1, 1]) {
+        let triplets = |a: &[i32]| a[1] == a[3] && a[2] == a[4] && [1, -1].iter().any(|s| [0, 1, 3, 4].iter().all(|&j| (a[j + 1] - a[j]) * s > 0));
+        if triplets(&r[k - 6..]) {
             out.push((Pattern::Sweeps, 6));
         } else if sweep(&[1, 1, -1, 1, -1, 1, 1]) {
             out.push((Pattern::Sweeps, 8));
@@ -393,15 +503,16 @@ fn in_run(r: &[i32]) -> Vec<(Pattern, usize)> {
 /// notes, so a rare pattern needs a real section of it rather than one passing run.
 pub fn shown(p: Pattern, share: f32) -> bool {
     let top_5_percent = match p {
-        Pattern::Trills => 0.13,
-        Pattern::Triplets => 0.087,
-        Pattern::Zigs => 0.077,
-        Pattern::Castles => 0.037,
-        Pattern::Quads => 0.037,
+        Pattern::Trills => 0.127,
+        Pattern::Triplets => 0.115,
+        Pattern::TripleZigs => 0.053,
+        Pattern::Castles => 0.039,
+        Pattern::QuadZigs => 0.041,
+        Pattern::Quads => 0.053,
         Pattern::Walls => 0.02,
-        Pattern::Sweeps => 0.194,
+        Pattern::Sweeps => 0.184,
         Pattern::StaminaStrumming => 0.28,
-        Pattern::Ladders | Pattern::Quints | Pattern::QuintZigs | Pattern::Chimneys | Pattern::ReverseChimneys => 0.0,
+        Pattern::Ladders | Pattern::Quints | Pattern::QuintZigs | Pattern::ModifiedZigs | Pattern::Chimneys | Pattern::ReverseChimneys | Pattern::ModifiedChimneys | Pattern::ModifiedSweeps => 0.0,
     };
     share >= f32::max(top_5_percent, 0.02)
 }
@@ -410,10 +521,10 @@ pub fn shown(p: Pattern, share: f32) -> bool {
 /// 85% of library charts have (measured on 31,700 Expert guitar charts), and at least 64.
 fn section_notes(p: Pattern) -> f32 {
     let p85 = match p {
-        Pattern::Trills => 110.0,
+        Pattern::Trills => 105.0,
         Pattern::StaminaStrumming => 141.0,
-        Pattern::Sweeps => 189.0,
-        Pattern::Triplets => 72.0,
+        Pattern::Sweeps => 179.0,
+        Pattern::Triplets => 104.0,
         _ => 0.0,
     };
     f32::max(p85, 64.0)
@@ -687,7 +798,7 @@ mod tests {
         assert_eq!(present(&s), [Pattern::Ladders, Pattern::Trills]);
         let mut want = [None; COUNT];
         want[0] = Some(true);
-        want[9] = Some(false);
+        want[Pattern::Castles as usize] = Some(false);
         assert!(Density(0).passes(&s, &want) && !Density(2).passes(&s, &want));
         // Not wanted: a little of it is fine once an amount is picked.
         want[0] = Some(false);
@@ -709,7 +820,32 @@ mod tests {
         assert_eq!(names("B-O-Y-B-R-Y-G-R-B-O-Y-B-R-Y-G-R"), ["Ladders"]);
         assert_eq!(names("R-G-B-Y-O-B-R-G-B-Y-O-B-R-G-B-Y"), ["Ladders"]);
         assert_eq!(names("B-O-R-Y-G-R-B-O-R-Y-G-R"), ["Ladders"]);
-        assert_eq!(names("R-Y-B-Y-R-Y-B-Y-R"), ["Zigs"]);
+        assert_eq!(names("R-Y-B-Y-R-Y-B-Y-R"), ["Triple zigs"]);
+        assert_eq!(names("G-R-Y-B-Y-R-G-R-Y-B-Y-R"), ["Quad zigs"]);
+        // With another top note each time they still are, and so are quads.
+        assert_eq!(names("R-Y-B-Y-R-Y-O-Y-R-Y-B-Y-R-Y-O-Y"), ["Triple zigs"]);
+        assert_eq!(names("G-R-Y-B-Y-R-G-R-Y-O-Y-R-G-R-Y-B"), ["Quad zigs"]);
+        assert_eq!(names("G-B-Y-R-G-O-Y-R-G-B-Y-R-G-O-Y-R"), ["Quads"]);
+        assert_eq!(names("B-Y-R-O-Y-R-B-Y-R-O-Y-R"), ["Triplets"]);
+        // Up through some frets and down through others.
+        assert_eq!(names("R-B-O-B-Y-R-B-O-B-Y-R-B-O-B-Y"), ["Modified zigs"]);
+        assert_eq!(names("G-R-Y-B-Y-G-R-Y-B-Y"), ["Modified zigs"]);
+        assert_eq!(names("G-B-R-Y-G-B-R-Y-G-B-R-Y"), ["Modified chimneys"]);
+        // A zig with a wiggle at its top or bottom; halfway it's a sweep and the way back.
+        assert_eq!(names("G-R-Y-R-Y-R-G-R-Y-R-Y-R"), ["Modified zigs"]);
+        assert_eq!(names("G-R-G-R-Y-R-G-R-G-R-Y-R-G-R-G-R-Y-R"), ["Modified zigs"]);
+        assert_eq!(names("G-R-Y-B-Y-B-Y-R-G-R-Y-B-Y-B-Y-R"), ["Modified zigs"]);
+        assert_eq!(names("G-R-Y-O-Y-R-Y-R-G-R-Y-O-Y-R-Y-R"), ["Modified sweeps"]);
+        assert_eq!(names("G-R-Y-R-Y-B-Y-R-G-R-Y-R-Y-B-Y-R"), ["Modified sweeps"]);
+        // Around one fret, mostly above it, or mostly below.
+        assert_eq!(names("G-R-O-R-B-R-G-R-O-R-B-R"), ["Castles", "Triple zigs"]);
+        assert_eq!(names("G-B-R-B-O-B-G-B-R-B-O-B"), ["Triple zigs", "Walls"]);
+        // No name for these.
+        assert!(names("O-B-O-B-Y-R-O-B-O-B-Y-R").is_empty());
+        assert!(names("G-B-Y-B-Y-G-B-Y-B-Y").is_empty());
+        // Triplets and quads moving down are a sweep.
+        assert_eq!(names("O-Y-R-Y-R-G-O-Y-R-Y-R-G"), ["Sweeps"]);
+        assert_eq!(names("O-B-Y-R-B-Y-R-G"), ["Sweeps"]);
         assert_eq!(names("G-R-Y-B-O-B-Y-R-G-R-Y-B-O-B-Y-R"), ["Quint zigs"]);
         assert_eq!(names("B-G-R-Y-R-G-B-G-R-Y-R-G"), ["Chimneys"]);
         assert_eq!(names("G-Y-R-G-R-Y-G-Y-R-G-R-Y"), ["Reverse chimneys"]);
@@ -739,6 +875,8 @@ mod tests {
         assert_eq!(names("R-G-O-B-Y-R-B-Y-R-G-O-B"), ["Sweeps"]);
         assert_eq!(names("R-G-Y-R-B-Y-O-B-R-G-Y-R-B-Y-O-B"), ["Ladders"]);
         assert_eq!(names("O-B-Y-R-O-B-Y-R-O-B-Y-R"), ["Quads"]);
+        assert_eq!(names("O-B-Y-R-G-O-B-Y-R-G-O-B-Y-R-G"), ["Quints"]);
+        assert_eq!(names("G-R-Y-B-O-G-R-Y-B-O-G-R-Y-B-O"), ["Quints"]);
         // A trill (or triplets) that runs into a sweep still is one.
         assert_eq!(names("B-Y-R-B-Y-R-B-Y-R-G-O-B-Y-R"), ["Sweeps", "Triplets"]);
         assert_eq!(names("G-R-G-R-G-R-G-R-Y-R-Y-B"), ["Sweeps", "Trills"]);
