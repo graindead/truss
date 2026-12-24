@@ -215,6 +215,19 @@ fn library_md5s(charts: &[Arc<LocalChart>], cache: Option<&Path>) -> HashMap<Str
     all
 }
 
+/// `library_md5s` with the ones kept in Truss's cache. One at a time, so a second caller finds
+/// what the first one read.
+fn kept_md5s(charts: &[Arc<LocalChart>]) -> HashMap<String, Md5Sum> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    library_md5s(charts, crate::settings::cache_dir().map(|d| d.join("notes-md5.msgpack")).as_deref())
+}
+
+/// The MD5 of each library chart's notes file, by `chart_hash`, as the game's results write them.
+pub fn library_notes(charts: &[Arc<LocalChart>]) -> HashMap<String, String> {
+    kept_md5s(charts).into_iter().map(|(h, id)| (h, text(id))).collect()
+}
+
 /// Your local plays of the library's charts. `last` is the files' stamp when these charts' were
 /// last read: None when nothing changed since, or a file can't be read right now.
 pub async fn read(charts: Vec<Arc<LocalChart>>, last: Option<Stamp>) -> Option<(Stamp, Arc<LocalScores>)> {
@@ -228,9 +241,8 @@ pub async fn read(charts: Vec<Arc<LocalChart>>, last: Option<Stamp>) -> Option<(
         if plays.is_empty() {
             return Some((now, Arc::default()));
         }
-        let cache = crate::settings::cache_dir().map(|d| d.join("notes-md5.msgpack"));
         let known = |id| Chart { notes: text(id), ..plays.get(&id).cloned().unwrap_or_default() };
-        let scores = library_md5s(&charts, cache.as_deref()).into_iter().map(|(h, id)| (h, known(id))).collect();
+        let scores = kept_md5s(&charts).into_iter().map(|(h, id)| (h, known(id))).collect();
         Some((now, Arc::new(scores)))
     })
     .await
