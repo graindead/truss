@@ -196,9 +196,11 @@ fn work_out_now(catalog: &[Arc<LocalChart>], plays: &Plays, picked: &[String]) -
         return Report::default();
     }
     let mut charts: HashMap<String, &Arc<LocalChart>> = HashMap::new();
+    // From the kept ones: reading a big library's files again takes minutes.
+    let notes = crate::local_scores::library_notes(catalog);
     for c in catalog {
-        if let Some(md5) = crate::local_scores::notes_md5_text(c).filter(|m| needed.contains(m.as_str())) {
-            charts.entry(md5).or_insert(c);
+        if let Some(md5) = c.chart_hash.as_ref().and_then(|h| notes.get(h)).filter(|m| needed.contains(m.as_str())) {
+            charts.entry(md5.clone()).or_insert(c);
         }
     }
     let mut names: Vec<(&str, usize, &str)> = Vec::new();
@@ -259,7 +261,7 @@ fn practice(spot: &Spot, catalog: &[Arc<LocalChart>], tiers: &Tiers, shares: &Pa
 pub enum Msg {
     /// Weak spots, or the player stats.
     Show(bool),
-    Done(u64, Arc<Report>),
+    Done(Arc<Report>),
     /// A name switched on or off.
     Name(String),
     Pick(Pattern),
@@ -271,8 +273,10 @@ pub enum Msg {
 pub struct Page {
     pub shown: bool,
     report: Option<Arc<Report>>,
-    /// The newest working out (older ones' answers are dropped).
-    number: u64,
+    /// The plays are being added up…
+    working: bool,
+    /// …and something changed meanwhile: once more after that.
+    again: bool,
     pick: Option<Pattern>,
 }
 
@@ -301,9 +305,11 @@ impl Page {
         if !self.shown || cx.catalog.is_empty() {
             return iced::Task::none();
         }
-        self.number += 1;
-        let n = self.number;
-        iced::Task::perform(work_out(cx.catalog.to_vec(), cx.plays.clone(), cx.names.to_vec()), move |r| Msg::Done(n, r))
+        if std::mem::replace(&mut self.working, true) {
+            self.again = true;
+            return iced::Task::none();
+        }
+        iced::Task::perform(work_out(cx.catalog.to_vec(), cx.plays.clone(), cx.names.to_vec()), Msg::Done)
     }
 
     /// The picked names, once `name` is switched on or off. (There's always one on.)
@@ -324,8 +330,14 @@ impl Page {
                 self.shown = s;
                 return self.refresh(cx);
             }
-            Msg::Done(n, r) if n == self.number => self.report = Some(r),
-            Msg::Done(..) | Msg::Open(_) | Msg::Name(_) => {}
+            Msg::Done(r) => {
+                self.report = Some(r);
+                self.working = false;
+                if std::mem::take(&mut self.again) {
+                    return self.refresh(cx);
+                }
+            }
+            Msg::Open(_) | Msg::Name(_) => {}
             Msg::Pick(p) => self.pick = Some(p),
         }
         iced::Task::none()
@@ -587,6 +599,23 @@ mod tests {
         assert_eq!(chosen(&names, &both), both);
         assert_eq!(page.switched(&both, "crab".into()), of(&["nick"]));
         assert_eq!(page.switched(&of(&["nick"]), "nick".into()), of(&["nick"]), "the last one stays on");
+    }
+
+    #[test]
+    fn a_change_while_working_doesnt_start_over() {
+        let (catalog, plays) = ([Arc::new(crate::library::test_chart("Artist", "Song", 0))], Arc::new(Plays::new()));
+        let cx = Ctx { catalog: &catalog, plays: &plays, names: &[], tiers: None, patterns: None, busy: false, narrow: false };
+        let mut p = Page::default();
+        let _ = p.update(Msg::Show(true), &cx);
+        assert!(p.working && !p.again);
+        let _ = p.refresh(&cx);
+        let _ = p.refresh(&cx);
+        assert!(p.working && p.again);
+        // The first answer shows, and the change is worked out after it: once.
+        let _ = p.update(Msg::Done(Arc::default()), &cx);
+        assert!(p.report.is_some() && p.working && !p.again);
+        let _ = p.update(Msg::Done(Arc::default()), &cx);
+        assert!(!p.working);
     }
 
     /// This computer's own replays, read only: RP_SONGS is the songs folder.

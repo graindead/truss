@@ -3,6 +3,11 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## Unreleased
+
+- Fixed: Weak spots could stay on "Reading your plays…" for minutes in a big library, and started
+  over with every play.
+
 ## v0.1.62
 
 - **Weak spots:** a new tab on Stats with the note patterns you miss most, next to your other notes
