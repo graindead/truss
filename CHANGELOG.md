@@ -12,8 +12,9 @@ Each release's notes on GitHub are taken from its section here (see
   chart with the pattern, or only those with at least a certain amount of it.
 - **Weak spots:** a chart opens at its Patterns tab, looping the pattern you picked, and patterns
   are always those at normal speed.
+- **Weak spots:** charts to practice on show right away, from the last time your library was rated.
 - Fewer wrong patterns: a trill is at least 5 notes, a trill with one more note isn't a wall or a
-  castle, and more sweeps are found: with one more step back (R-Y-B Y-B Y-B-O), or in two-note
+  castle, walls and castles aren't also chimneys, and more sweeps are found: with one more step back (R-Y-B Y-B Y-B-O), or in two-note
   steps that jump about (R-G O-B Y-R B-Y).
 
 ## v0.1.63

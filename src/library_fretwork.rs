@@ -15,7 +15,7 @@ use std::sync::Arc;
 pub type Tiers = HashMap<String, Option<u32>>;
 
 /// One Expert track's rating, as kept.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct TrackRating {
     pub instrument: String,
     /// Its leaderboard track hash (current layout, without padding).
@@ -72,6 +72,8 @@ const THREADS: usize = 4;
 pub enum Event {
     /// (rated so far, to rate).
     Progress(usize, usize),
+    /// As kept from the last time, to go by meanwhile.
+    Kept(Arc<Tiers>, Arc<Patterns>),
     Done(Arc<Tiers>, Arc<Patterns>),
 }
 
@@ -174,6 +176,16 @@ fn rate_batch(batch: &[(String, Arc<LocalChart>)], tiers: &mut Rated, save_now: 
     }
 }
 
+/// The ratings as last kept, if there are any.
+pub async fn kept() -> Option<Event> {
+    let r = tokio::task::spawn_blocking(load).await.unwrap_or_default();
+    kept_of(&r)
+}
+
+fn kept_of(r: &Rated) -> Option<Event> {
+    (!r.is_empty()).then(|| Event::Kept(Arc::new(tiers(r)), Arc::new(patterns(r))))
+}
+
 /// Rates the charts not rated yet (the rest come from the last time).
 pub fn rate(charts: Vec<Arc<LocalChart>>) -> impl futures::Stream<Item = Event> {
     iced::stream::channel(8, async move |mut tx: Sender<Event>| {
@@ -190,6 +202,9 @@ pub fn rate(charts: Vec<Arc<LocalChart>>) -> impl futures::Stream<Item = Event> 
             .filter(|(h, _)| !tiers.get(h).is_some_and(complete) && seen.insert(h.clone()))
             .collect();
         let total = todo.len();
+        if let Some(kept) = kept_of(&tiers).filter(|_| total > 0) {
+            let _ = tx.send(kept).await;
+        }
         let (one_by_one, rest): (Vec<_>, Vec<_>) = todo.into_iter().partition(|(h, _)| careful.contains(h));
         let batches: Vec<Vec<(String, Arc<LocalChart>)>> =
             one_by_one.into_iter().map(|c| vec![c]).chain(rest.chunks(BATCH).map(<[_]>::to_vec)).collect();
@@ -222,6 +237,17 @@ pub fn rate(charts: Vec<Arc<LocalChart>>) -> impl futures::Stream<Item = Event> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept_ratings_serve_until_read_again() {
+        let track = TrackRating { instrument: "guitar".into(), tier: 5, patterns: Some(vec![0.1; crate::patterns::COUNT + 1]), patterns_version: crate::patterns::VERSION - 1, ..Default::default() };
+        let r: Rated = [("a".to_string(), Some(vec![track]))].into();
+        // Its patterns were found the old way: it's read again, but known meanwhile.
+        assert!(!complete(&r["a"]));
+        let Some(Event::Kept(t, p)) = kept_of(&r) else { panic!() };
+        assert_eq!((t["a"], p["a"][0]), (Some(5), 0.1));
+        assert!(kept_of(&Rated::new()).is_none());
+    }
 
     #[test]
     fn finds_the_chart_that_crashed() {

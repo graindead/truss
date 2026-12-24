@@ -1564,6 +1564,18 @@ impl App {
         Task::run(library_fretwork::rate(self.catalog.clone()), Message::LibraryRating)
     }
 
+    /// The library's ratings for the Weak spots page: once a scan is done, or as last kept until
+    /// then.
+    fn rate_for_weak(&mut self) -> Task<Message> {
+        if !self.library_scanning {
+            return self.rate_library();
+        }
+        if self.library_tiers.is_some() {
+            return Task::none();
+        }
+        Task::perform(library_fretwork::kept(), |k| k).and_then(|k| Task::done(Message::LibraryRating(k)))
+    }
+
     fn scan_library(&mut self) -> Task<Message> {
         let folders = self.settings.scan_folders();
         if folders.is_empty() {
@@ -3481,7 +3493,8 @@ impl App {
                     let packs = std::mem::take(&mut self.pack_dup_check);
                     self.find_pack_duplicates(Some(packs))
                 };
-                let rate = if self.screen == Screen::Library || self.library_tiers.is_some() { self.rate_library() } else { Task::none() };
+                let weak = self.screen == Screen::Stats && self.weak_page.shown;
+                let rate = if self.screen == Screen::Library || weak || self.library_tiers.is_some() { self.rate_library() } else { Task::none() };
                 let local = if self.screen == Screen::Library || self.local_scores.is_some() { self.read_local_scores() } else { Task::none() };
                 self.replays_reading = true;
                 let replays = Task::perform(replays::import(self.catalog.clone()), Message::ReplaysRead);
@@ -3506,6 +3519,14 @@ impl App {
             Message::AccountName(_, Err(_)) => Task::none(),
             Message::LibraryRating(library_fretwork::Event::Progress(done, total)) => {
                 self.tiers_progress = Some((done, total));
+                Task::none()
+            }
+            Message::LibraryRating(library_fretwork::Event::Kept(t, p)) => {
+                if self.library_tiers.is_none() {
+                    self.library_tiers = Some(t);
+                    self.library_patterns = Some(p);
+                    self.refresh_pages();
+                }
                 Task::none()
             }
             Message::LibraryRating(library_fretwork::Event::Done(t, p)) => {
@@ -3671,7 +3692,7 @@ impl App {
                 Task::batch([self.save_settings(), self.refresh_weak()])
             }
             Message::Weak(m) => {
-                let rate = if matches!(m, weak::Msg::Show(true)) && !self.library_scanning { self.rate_library() } else { Task::none() };
+                let rate = if matches!(m, weak::Msg::Show(true)) { self.rate_for_weak() } else { Task::none() };
                 let mut page = std::mem::take(&mut self.weak_page);
                 let task = page.update(m, &self.weak_ctx());
                 self.weak_page = page;
@@ -4026,6 +4047,9 @@ impl App {
                     self.weak_page.shown &= self.has_fst();
                     tasks.push(self.tools_page.stats_shown(self.score_account()).map(Message::ToolsPage));
                     tasks.push(self.refresh_weak());
+                    if self.weak_page.shown {
+                        tasks.push(self.rate_for_weak());
+                    }
                 }
                 if s == Screen::Library {
                     tasks.push(self.fetch_scores());

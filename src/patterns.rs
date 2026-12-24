@@ -25,7 +25,7 @@ const TRILL: usize = 5;
 const STEP_NOTES: usize = 8;
 
 /// Goes up when the patterns are found differently, so that shares kept from before are redone.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 6;
 
 /// How many patterns there are.
 pub const COUNT: usize = 13;
@@ -330,9 +330,10 @@ fn in_run(r: &[i32]) -> Vec<(Pattern, usize)> {
             } else if p >= 4 && p % 2 == 0 && turns == 2 && ups == downs && distinct == p / 2 + 1 {
                 // Straight up then straight down.
                 out.push((if distinct >= 5 { Pattern::QuintZigs } else { Pattern::Zigs }, 2 * p));
-            } else if p >= 4 && p % 2 == 0 {
+            } else if p >= 6 && p % 2 == 0 {
                 // A top note, then a zig below it that goes up and back down (B-G-R-Y-R-G, or
                 // Y-G-R-Y-R-G peaking on the top note itself); reverse chimneys upside down.
+                // (Of four notes, every other one is the same: a castle or a wall.)
                 let mid = (p - 1) / 2;
                 for o in 0..p {
                     let q = |j: usize| c[(o + j) % p];
@@ -353,7 +354,9 @@ fn in_run(r: &[i32]) -> Vec<(Pattern, usize)> {
         let d = |j: usize| r[k - j] - r[k - j - 1]; // the j-th latest step
         // Ladders: two-note steps, R-G Y-R B-Y O-B (up 2, down 1), or the mirror.
         let lad = |a: i32, b: i32| (1..=5).all(|j| d(j) == if j % 2 == 1 { a } else { b });
-        if lad(-1, 2) || lad(2, -1) || lad(1, -2) || lad(-2, 1) {
+        // Or skipping a rung (R-G B-Y O-B): three steps back, each starting further on.
+        let skips = [1, -1].iter().any(|s| [5, 3, 1].iter().all(|j| d(*j) == -s) && (d(4) - s) * s > 0 && (d(2) - s) * s > 0);
+        if skips || lad(-1, 2) || lad(2, -1) || lad(1, -2) || lad(-2, 1) {
             out.push((Pattern::Ladders, 6));
         }
         // Sweeps: up, up, back one, up, up (G-R-Y then R-Y-B), looping or climbing on, or the
@@ -602,6 +605,36 @@ mod tests {
         println!("gap p10 {:.0} p25 {:.0} p50 {:.0} ms", gaps[gaps.len() / 10], gaps[gaps.len() / 4], gaps[gaps.len() / 2]);
     }
 
+    /// Not a check: one chart's sections (TRUSS_PATTERN_CHART), with their notes and patterns.
+    #[test]
+    #[ignore]
+    fn one_charts_sections() {
+        let path = std::path::PathBuf::from(std::env::var("TRUSS_PATTERN_CHART").unwrap());
+        let (files, ini) = crate::leaderboard::local_note_files(&path).unwrap();
+        let parsed = crate::trackhash::parse_files(&files, ini.as_deref()).unwrap();
+        let t = parsed.tracks.iter().find(|t| t.difficulty == "expert" && t.instrument == "guitar").unwrap();
+        let notes = by_note(t);
+        let masks: Vec<u8> = t.note_groups.iter().map(|g| mask(g)).filter(|m| *m != 0).collect();
+        for (i, name) in parsed.section_names.iter().enumerate() {
+            let start = parsed.sections[i].ms;
+            let end = parsed.sections.get(i + 1).map_or(f64::INFINITY, |s| s.ms);
+            let mut line = String::new();
+            let mut counts = [0; COUNT];
+            let mut last = f64::NEG_INFINITY;
+            for (n, m) in notes.iter().zip(&masks).filter(|(n, _)| n.ms >= start - 1.0 && n.ms < end - 1.0) {
+                if n.ms - last >= FAST_MS && last.is_finite() {
+                    line += "| ";
+                }
+                last = n.ms;
+                line.extend("GRYBO".chars().enumerate().filter(|(f, _)| m & (1 << f) != 0).map(|(_, c)| c));
+                line.push(' ');
+                (0..COUNT).for_each(|k| counts[k] += usize::from(n.patterns[k]));
+            }
+            let found: Vec<String> = Pattern::ALL.iter().zip(counts).filter(|(_, c)| *c > 0).map(|(p, c)| format!("{} {c}", p.name())).collect();
+            println!("SE {}:{:04.1} [{name}] => {}\nSE    {line}", (start / 60000.0) as u32, start / 1000.0 % 60.0, found.join(", "));
+        }
+    }
+
     /// Not a check: where one chart has a pattern, note by note (TRUSS_PATTERN_CHART,
     /// TRUSS_PATTERN as its name): the pattern's own in capitals.
     #[test]
@@ -672,6 +705,10 @@ mod tests {
         assert_eq!(names("G-R-G-R-G-Y-G-Y-G-B-G-B"), ["Trills"]);
         assert_eq!(names("Y-R-G-Y-R-G-Y-R-G"), ["Triplets"]);
         assert_eq!(names("R-G-Y-R-B-Y-O-B"), ["Ladders"]);
+        // Going down; and skipping a rung, either way (OG Pattern Practice).
+        assert_eq!(names("B-O-Y-B-R-Y-G-R-B-O-Y-B-R-Y-G-R"), ["Ladders"]);
+        assert_eq!(names("R-G-B-Y-O-B-R-G-B-Y-O-B-R-G-B-Y"), ["Ladders"]);
+        assert_eq!(names("B-O-R-Y-G-R-B-O-R-Y-G-R"), ["Ladders"]);
         assert_eq!(names("R-Y-B-Y-R-Y-B-Y-R"), ["Zigs"]);
         assert_eq!(names("G-R-Y-B-O-B-Y-R-G-R-Y-B-O-B-Y-R"), ["Quint zigs"]);
         assert_eq!(names("B-G-R-Y-R-G-B-G-R-Y-R-G"), ["Chimneys"]);
@@ -680,6 +717,9 @@ mod tests {
         assert_eq!(names("R-G-Y-G-B-G-O-G"), ["Castles"]);
         assert_eq!(names("G-R-G-Y-G-R-G-B"), ["Castles"]);
         assert_eq!(names("Y-O-R-O-G-O-B-O"), ["Walls"]);
+        // Going between two frets each time (Moonlight Sonata): not chimneys, which look alike.
+        assert_eq!(names("B-R-B-Y-B-R-B-Y-B-R-B-Y"), ["Walls"]);
+        assert_eq!(names("G-B-G-R-G-B-G-R-G-B-G-R"), ["Castles"]);
         // Trills after one another aren't walls or castles where they meet.
         assert_eq!(names("O-Y-O-Y-O-Y-B-R-B-R-B-R-Y-G-Y-G-Y-G"), ["Trills"]);
         assert_eq!(names("G-Y-G-Y-G-Y-G-B-Y-O"), ["Trills"]);
