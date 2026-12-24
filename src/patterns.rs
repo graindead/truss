@@ -94,30 +94,74 @@ impl Pattern {
     }
 }
 
+/// One note (or chord) of a track, with the patterns it's part of.
+pub struct Noted {
+    pub tick: i64,
+    /// When it's played (ms), at the speed asked for.
+    pub ms: f64,
+    pub chord: bool,
+    pub patterns: [bool; COUNT],
+}
+
+/// Every note of `t` played at `speed` percent, with its patterns.
+pub fn by_note(t: &Track, speed: u32) -> Vec<Noted> {
+    let (mut times, masks, strums) = notes(t);
+    for ms in &mut times {
+        *ms *= 100.0 / f64::from(speed.max(1));
+    }
+    let ticks = t.note_groups.iter().filter(|g| mask(g) != 0).map(|g| g[0].tick);
+    let found = found(&times, &masks, &strums);
+    ticks.zip(times).zip(masks).zip(found).map(|(((tick, ms), m), patterns)| Noted { tick, ms, chord: m.count_ones() > 1, patterns }).collect()
+}
+
 /// How much of `t`'s notes each pattern takes up (0 to 1), in `Pattern::ALL` order.
 pub fn shares(t: &Track) -> Shares {
+    let (times, masks, strums) = notes(t);
+    shares_of(&times, &masks, &strums)
+}
+
+/// A chord's frets: bit 0 green … bit 4 orange, bit 7 open.
+fn mask(g: &[crate::chart::Note]) -> u8 {
+    g.iter().fold(0, |m, n| {
+        m | match n.ty {
+            nt::OPEN => 1 << 7,
+            ty @ nt::GREEN..=nt::ORANGE => 1 << (ty - nt::GREEN),
+            _ => 0,
+        }
+    })
+}
+
+/// A track's notes as `found` takes them.
+fn notes(t: &Track) -> (Vec<f64>, Vec<u8>, Vec<bool>) {
     let (mut times, mut masks, mut strums) = (Vec::new(), Vec::new(), Vec::new());
     for g in &t.note_groups {
-        let mut m = 0u8;
-        for n in g {
-            m |= match n.ty {
-                nt::OPEN => 1 << 7,
-                ty @ nt::GREEN..=nt::ORANGE => 1 << (ty - nt::GREEN),
-                _ => 0,
-            };
-        }
+        let m = mask(g);
         if m != 0 {
             times.push(g[0].ms);
             masks.push(m);
             strums.push(g[0].flags & (nf::HOPO | nf::TAP) == 0 && m.count_ones() == 1);
         }
     }
-    shares_of(&times, &masks, &strums)
+    (times, masks, strums)
 }
 
-/// `shares` for notes given as times (ms), fret masks (bit 0 green … bit 4 orange, bit 7 open)
-/// and whether each is a strummed single note.
+/// `shares` for notes given as `found` takes them.
 fn shares_of(times: &[f64], masks: &[u8], strums: &[bool]) -> Shares {
+    let n = times.len();
+    let found = found(times, masks, strums);
+    let mut out = [0.0; COUNT + 1];
+    out[COUNT] = n as f32;
+    if n > 0 {
+        for (k, o) in out.iter_mut().enumerate().take(COUNT) {
+            *o = found.iter().filter(|f| f[k]).count() as f32 / n as f32;
+        }
+    }
+    out
+}
+
+/// The patterns each note is part of, for notes given as times (ms), fret masks (bit 0 green …
+/// bit 4 orange, bit 7 open) and whether each is a strummed single note.
+fn found(times: &[f64], masks: &[u8], strums: &[bool]) -> Vec<[bool; COUNT]> {
     let n = times.len();
     let mut found = vec![[false; COUNT]; n];
     let mut run: Vec<i32> = Vec::new();
@@ -178,14 +222,7 @@ fn shares_of(times: &[f64], masks: &[u8], strums: &[bool]) -> Shares {
             f[Pattern::Trills as usize] = false;
         }
     }
-    let mut out = [0.0; COUNT + 1];
-    out[COUNT] = n as f32;
-    if n > 0 {
-        for (k, o) in out.iter_mut().enumerate().take(COUNT) {
-            *o = found.iter().filter(|f| f[k]).count() as f32 / n as f32;
-        }
-    }
-    out
+    found
 }
 
 /// The patterns the latest note of a run of single notes (frets 0–4) completes, each with how

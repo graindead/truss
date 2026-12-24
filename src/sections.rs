@@ -97,6 +97,10 @@ pub struct Play {
     /// None for plays kept before Truss noted it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Outcome>,
+    /// Which notes were missed, as ticks in the chart: from FST, or worked out from the buttons in
+    /// a replay. None: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed_ticks: Option<Vec<i64>>,
 }
 
 impl Play {
@@ -155,6 +159,15 @@ fn parse(bytes: &[u8]) -> Option<Vec<Play>> {
         #[serde(default)]
         game_mode: String,
         players: Vec<Player>,
+        #[serde(default)]
+        fst_missed: Vec<Missed>,
+    }
+    /// What FST adds: each player's missed notes. Nothing says which player it was but the counts.
+    #[derive(Deserialize)]
+    struct Missed {
+        notes: u32,
+        hit: u32,
+        ticks: Vec<i64>,
     }
     #[derive(Deserialize)]
     struct Player {
@@ -242,6 +255,14 @@ fn parse(bytes: &[u8]) -> Option<Vec<Play>> {
     if f.game_mode.to_lowercase().contains("practice") {
         return Some(Vec::new());
     }
+    // None when two players with the same counts missed different notes.
+    let missed = |sections: &[Stat]| {
+        let sum = |n: fn(&Stat) -> u32| sections.iter().map(n).sum::<u32>();
+        let counts = (sum(|s| s.notes_count), sum(|s| s.notes_hit));
+        let mut like = f.fst_missed.iter().filter(|m| (m.notes, m.hit) == counts).map(|m| &m.ticks);
+        let first = like.next()?;
+        like.all(|t| t == first).then(|| first.clone())
+    };
     let plays = f.players.into_iter().enumerate().filter(|(_, p)| !p.remote_network_player && !p.is_bot);
     Some(
         plays
@@ -254,6 +275,7 @@ fn parse(bytes: &[u8]) -> Option<Vec<Play>> {
                 replay: false,
                 difficulty: p.difficulty,
                 speed: f.playback_speed,
+                missed_ticks: missed(&p.section_stats),
                 sections: p.section_stats.into_iter().map(|s| Section { name: s.section_name, hit: s.notes_hit, notes: s.notes_count }).collect(),
                 outcome: p.score.map(|score| Outcome { score, stars: p.stars, fc: p.is_fc || p.is_pfc, pfc: p.is_pfc, detail: Some(p.numbers.detail(&p.controller_type, &p.instrument, p.modifiers)) }),
                 instrument: p.instrument,
@@ -271,7 +293,7 @@ fn kept(file: &Path) -> Vec<Play> {
     let mut plays: Vec<Play> = Vec::new();
     for p in bytes.split(|c| *c == b'\n').filter_map(|l| serde_json::from_slice::<Play>(l).ok()) {
         match at.entry((p.chart.clone(), p.at.clone(), p.player)) {
-            Entry::Occupied(e) if p.outcome.is_some() => plays[*e.get()] = p,
+            Entry::Occupied(e) if p.outcome.is_some() || p.missed_ticks.is_some() => plays[*e.get()] = p,
             Entry::Occupied(_) => {}
             Entry::Vacant(e) => {
                 e.insert(plays.len());
@@ -325,19 +347,26 @@ impl Store {
         Store { plays: file.as_deref().map(kept).unwrap_or_default(), file }
     }
 
-    /// Keeps the plays that aren't kept yet, and the scores of those kept without one. Whether
-    /// there were some.
+    /// Keeps the plays that aren't kept yet, and the scores and missed notes of those kept without
+    /// them. Whether there were some.
     fn add(&mut self, found: Vec<Play>) -> bool {
         // How much is known about a play: nothing, its score, or all of it.
         let known = |p: &Play| p.outcome.as_ref().map_or(0, |o| 1 + u8::from(o.detail.is_some()));
         let mut new = Vec::new();
         for p in found {
             match self.plays.iter_mut().find(|h| h.same(&p)) {
-                Some(h) if known(&p) > known(h) => {
-                    h.outcome = p.outcome;
-                    new.push(h.clone());
+                Some(h) => {
+                    let (score, notes) = (known(&p) > known(h), p.missed_ticks.is_some() && h.missed_ticks.is_none());
+                    if score {
+                        h.outcome = p.outcome;
+                    }
+                    if notes {
+                        h.missed_ticks = p.missed_ticks;
+                    }
+                    if score || notes {
+                        new.push(h.clone());
+                    }
                 }
-                Some(_) => {}
                 None => {
                     self.plays.push(p.clone());
                     new.push(p);
@@ -692,6 +721,32 @@ mod tests {
         assert!(w.look());
         assert_eq!(locked(&w.store).plays.iter().map(|p| (p.at.as_str(), p.who.as_str())).collect::<Vec<_>>(), [("2026-12-01T10:00:00Z", "nick"), ("2026-12-02T10:00:00Z", "nick")]);
         assert!(!w.look());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn takes_the_missed_notes_fst_adds() {
+        let friend = r#",{"instrument":"Bass","difficulty":"Hard","section_stats":[{"section_name":"Intro","notes_hit":1,"notes_count":2}]}"#;
+        let with = |missed: &str| {
+            let mut line = String::from_utf8(results("2026-12-24T07:30:19Z", [10, 18], friend)).unwrap();
+            line.truncate(line.len() - 1);
+            parse((line + r#","fst_missed":["# + missed + "]}").as_bytes()).unwrap()
+        };
+        // By their counts, whichever order they come in.
+        let p = with(r#"{"notes":2,"hit":1,"ticks":[96]},{"notes":30,"hit":28,"ticks":[768,960]}"#);
+        assert_eq!((p[0].missed_ticks.as_deref(), p[1].missed_ticks.as_deref()), (Some(&[768, 960][..]), Some(&[96][..])));
+        // Nobody's, or either of two.
+        assert_eq!(with(r#"{"notes":30,"hit":27,"ticks":[1,2,3]}"#)[0].missed_ticks, None);
+        assert_eq!(with(r#"{"notes":30,"hit":28,"ticks":[1,2]},{"notes":30,"hit":28,"ticks":[1,3]}"#)[0].missed_ticks, None);
+        // A play kept without them gets them, for good.
+        let dir = crate::test_dir().join("sections-missed");
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("kept.jsonl");
+        let mut s = Store::open(Some(file.clone()));
+        assert!(s.add(parse(&results("2026-12-24T07:30:19Z", [10, 18], "")).unwrap()));
+        let known = with(r#"{"notes":30,"hit":28,"ticks":[768,960]}"#)[..1].to_vec();
+        assert!(s.add(known.clone()) && !s.add(known.clone()));
+        assert_eq!(Store::open(Some(file)).plays, known);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

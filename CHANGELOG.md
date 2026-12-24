@@ -3,6 +3,13 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## Unreleased
+
+- **Weak spots:** a new tab on Stats with the note patterns you miss most, next to your other notes
+  at the same speed. Pick a pattern for the songs you missed it in and charts in your library to
+  practice it on. It uses the replays older versions of Clone Hero saved, and new plays once
+  Faster Scanning Thing records missed notes.
+
 ## v0.1.61
 
 - **New score cards:** click a score on a leaderboard for its card, now built around the song's

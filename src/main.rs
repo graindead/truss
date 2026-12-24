@@ -86,6 +86,7 @@ mod pack_index;
 mod mega;
 mod variants;
 mod vlist;
+mod weak;
 
 use api::{Chart, DecodedImage, DIFFICULTIES, DRUM_TYPES, INSTRUMENTS, strip_tags};
 use iced::widget::{
@@ -581,6 +582,9 @@ struct App {
     pack_dup_check: Vec<PathBuf>,
     library_page: library_ui::Page,
     tools_page: tools_ui::Page,
+    weak_page: weak::Page,
+    /// The game's replays are being read.
+    replays_reading: bool,
     watch_page: players::watch::WatchPage,
     /// The Encore chart matching the watched score shown (by its key), once looked for: for its
     /// album art and details.
@@ -710,6 +714,7 @@ enum Message {
     SectionPlays(Arc<sections::Plays>),
     /// The replays were read; the plays kept, when some were new.
     ReplaysRead(Option<Arc<sections::Plays>>),
+    Weak(weak::Msg),
     LibraryTab(LibTab),
     LocalPart(local_board::Part),
     RunsLoaded((u64, String), Result<Arc<Vec<open_chl_api::Score>>, String>),
@@ -1172,6 +1177,8 @@ impl App {
             pack_dup_check: Vec::new(),
             library_page: library_ui::Page::with_sort(&settings.library_sort),
             tools_page: Default::default(),
+            weak_page: Default::default(),
+            replays_reading: false,
             watch_page: Default::default(),
             watch_chart: None,
             watch_local: None,
@@ -1505,6 +1512,29 @@ impl App {
     }
 
     /// Works out the Fretwork tiers of library charts that don't have one yet.
+    fn weak_ctx(&self) -> weak::Ctx<'_> {
+        weak::Ctx {
+            catalog: &self.catalog,
+            plays: &self.section_plays,
+            names: &self.settings.weak_names,
+            tiers: self.library_tiers.as_deref(),
+            patterns: self.library_patterns.as_deref(),
+            busy: self.library_scanning || self.replays_reading,
+            narrow: self.win.width < 1000.0,
+        }
+    }
+
+    /// Adds up the Weak spots page again, if it's showing.
+    fn refresh_weak(&mut self) -> Task<Message> {
+        if self.screen != Screen::Stats {
+            return Task::none();
+        }
+        let mut page = std::mem::take(&mut self.weak_page);
+        let task = page.refresh(&self.weak_ctx());
+        self.weak_page = page;
+        task.map(Message::Weak)
+    }
+
     fn rate_library(&mut self) -> Task<Message> {
         if self.tiers_progress.is_some() || self.catalog.is_empty() || self.tiers_for == self.catalog_rev {
             return Task::none();
@@ -3383,6 +3413,7 @@ impl App {
                 };
                 let rate = if self.screen == Screen::Library || self.library_tiers.is_some() { self.rate_library() } else { Task::none() };
                 let local = if self.screen == Screen::Library || self.local_scores.is_some() { self.read_local_scores() } else { Task::none() };
+                self.replays_reading = true;
                 let replays = Task::perform(replays::import(self.catalog.clone()), Message::ReplaysRead);
                 let dup_check = Task::batch([dup_check, rate, local, replays]);
                 if matches!(self.screen, Screen::Library | Screen::Tools) || !self.lyrics_map.is_empty() {
@@ -3542,12 +3573,34 @@ impl App {
                 self.lib_more = !self.lib_more;
                 Task::none()
             }
-            Message::ReplaysRead(None) => Task::none(),
-            Message::SectionPlays(p) | Message::ReplaysRead(Some(p)) => {
+            Message::ReplaysRead(None) => {
+                self.replays_reading = false;
+                self.refresh_weak()
+            }
+            Message::ReplaysRead(Some(p)) => {
+                self.replays_reading = false;
+                self.update(Message::SectionPlays(p))
+            }
+            Message::SectionPlays(p) => {
                 self.section_plays = p;
                 // (For what was played last.)
                 self.refresh_pages();
-                Task::none()
+                self.refresh_weak()
+            }
+            Message::Weak(weak::Msg::Open(path)) => {
+                let Some(i) = self.catalog.iter().position(|c| c.path == path) else { return Task::none() };
+                Task::batch([self.update(Message::ShowScreen(Screen::Library)), self.update(Message::LibraryPage(library_ui::Msg::Expand(i)))])
+            }
+            Message::Weak(weak::Msg::Name(name)) => {
+                self.settings.weak_names = self.weak_page.switched(&self.settings.weak_names, name);
+                Task::batch([self.save_settings(), self.refresh_weak()])
+            }
+            Message::Weak(m) => {
+                let rate = if matches!(m, weak::Msg::Show(true)) && !self.library_scanning { self.rate_library() } else { Task::none() };
+                let mut page = std::mem::take(&mut self.weak_page);
+                let task = page.update(m, &self.weak_ctx());
+                self.weak_page = page;
+                Task::batch([rate, task.map(Message::Weak)])
             }
             Message::Sections(m) => {
                 self.sections_view.update(m);
@@ -3894,6 +3947,7 @@ impl App {
                 }
                 if changed && s == Screen::Stats {
                     tasks.push(self.tools_page.stats_shown(self.score_account()).map(Message::ToolsPage));
+                    tasks.push(self.refresh_weak());
                 }
                 if s == Screen::Library {
                     tasks.push(self.fetch_scores());
@@ -4097,7 +4151,15 @@ impl App {
             Screen::Settings => self.view_settings(),
             Screen::Library => self.library_page.view(&self.library_ctx(), self.win.width, self.update_button(), self.library_details_view()),
             Screen::Tools => self.tools_page.view(&self.tools_ctx()).map(Message::ToolsPage),
-            Screen::Stats => self.tools_page.stats_view(&self.tools_ctx()).map(Message::ToolsPage),
+            Screen::Stats => {
+                let tab = |label: &'static str, weak: bool| style::tab(label, self.weak_page.shown == weak, 14, Message::Weak(weak::Msg::Show(weak)));
+                let page = if self.weak_page.shown {
+                    self.weak_page.view(&self.weak_ctx()).map(Message::Weak)
+                } else {
+                    self.tools_page.stats_view(&self.tools_ctx()).map(Message::ToolsPage)
+                };
+                column![container(row![tab("Players", false), tab("Weak spots", true)].spacing(6)).padding([8, 20]), page].into()
+            }
             Screen::Watched => {
                 let pane = container(self.watch_details_view()).width(self.sidebar_width()).height(Length::Fill).padding([18, 20]);
                 row![container(self.watch_page.view().map(Message::Watch)).width(Length::Fill), style::divider(true), pane].height(Length::Fill).into()
