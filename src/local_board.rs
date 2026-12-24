@@ -316,6 +316,7 @@ mod tests {
             speed: 100,
             sections: vec![Section { name: "Intro".into(), hit, notes: 1000 }],
             outcome: (score > 0).then_some(Outcome { score, stars: 6, fc: hit == 1000, pfc: false, detail: None }),
+            missed_ticks: None,
         }
     }
 
