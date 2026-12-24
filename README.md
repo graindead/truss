@@ -156,7 +156,8 @@ Some tests need the network or a real library, and are off unless you ask for th
 ### Releases and updates
 
 Truss checks this repo's latest GitHub release when it starts (Settings > Updates). It can
-download the new version, check its SHA-256 and restart into it.
+download the new version, check its SHA-256 and restart into it. If FST is installed, its releases
+are checked too, and the newest one for your Clone Hero build can be installed the same way.
 
 To publish a release, set `version` in `Cargo.toml`, add a section for it to `CHANGELOG.md`,
 commit, then push a matching tag:

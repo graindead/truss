@@ -251,6 +251,17 @@ pub async fn releases() -> Result<Vec<Release>, String> {
     if v.is_empty() { Err("FST has no releases yet".into()) } else { Ok(v) }
 }
 
+/// The update for the FST that's `installed`: the newest of `releases` (newest first) for the
+/// Clone Hero build `game`. None when it's as new, or when either build isn't known.
+pub fn update<'a>(releases: &'a [Release], installed: &Installed, game: Option<&str>) -> Option<&'a Release> {
+    let Installed::Fst { sha256, version } = installed else { return None };
+    // By its file, else as it last said (FST.status is from the last time the game ran with it).
+    let known = releases.iter().find(|r| r.sha256 == *sha256).map(|r| &r.release.version);
+    let have = known.or(version.as_ref())?;
+    let newest = releases.iter().find(|r| r.game.is_some() && r.game.as_deref() == game)?;
+    crate::updater::is_newer(&newest.release.version, have).then_some(newest)
+}
+
 /// The Clone Hero build a release's notes say it works with: "Only works with Clone Hero
 /// v1.1.0.6169" in its Install part (other builds may be named elsewhere, as one to stay on).
 fn game_in_notes(notes: &str) -> Option<String> {
@@ -307,6 +318,9 @@ fn running_in(ch: &Path) -> bool {
     running_game_folders().iter().any(|d| same(d))
 }
 
+/// Clone Hero has to be closed for its dll to be replaced.
+pub const CLOSE_FIRST: &str = "Close Clone Hero first (it holds FST's file while it runs).";
+
 /// Installs FST `chosen` in Clone Hero's folder `ch` (any version, newer or older than what's
 /// there): downloads the release's dll, checks it
 /// against its SHA-256, and swaps it in (the old one is kept as `winhttp.dll.old` until the new
@@ -316,7 +330,7 @@ pub async fn install(ch: PathBuf, chosen: Release) -> Result<String, String> {
         return Err("Clone Hero's folder has a winhttp.dll from another mod, so FST wasn't installed over it.".into());
     }
     if running_in(&ch) {
-        return Err("Close Clone Hero first (it holds FST's file while it runs).".into());
+        return Err(CLOSE_FIRST.into());
     }
     let bytes = crate::updater::download_checked(&chosen.release.file_url, &chosen.sha256, MAX_DLL).await?;
     if !is_fst(&bytes) {
@@ -350,7 +364,7 @@ pub async fn remove(ch: PathBuf) -> Result<String, String> {
         return Err("FST isn't installed there.".into());
     }
     if running_in(&ch) {
-        return Err("Close Clone Hero first (it holds FST's file while it runs).".into());
+        return Err(CLOSE_FIRST.into());
     }
     let files: Vec<PathBuf> = [DLL, "FST.log", "FST.status"].iter().map(|f| ch.join(f)).filter(|p| p.is_file()).collect();
     crate::library::recycle(files).await.map_err(|e| format!("Couldn't remove FST: {e}"))?;
@@ -360,6 +374,37 @@ pub async fn remove(ch: PathBuf) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updates_are_for_the_same_game_build() {
+        let release = |v: &str, game: &str| Release {
+            release: crate::updater::Latest {
+                version: v.into(),
+                page_url: String::new(),
+                file_url: String::new(),
+                sha: crate::updater::Checksum::Known(String::new()),
+                size: 0,
+            },
+            sha256: format!("sha {v}"),
+            game: Some(game.into()),
+        };
+        let all = [release("3.0.0", "1.2.0.7000"), release("2.2.0", "1.1.0.6169"), release("2.1.0", "1.1.0.6169"), release("1.9.0", "1.1.0.6161")];
+        let have = |sha: &str, v: Option<&str>| Installed::Fst { sha256: sha.into(), version: v.map(str::to_string) };
+        let to = |i: &Installed, game: Option<&str>| update(&all, i, game).map(|r| r.release.version.clone());
+        let game = Some("1.1.0.6169");
+        assert_eq!(to(&have("sha 2.1.0", None), game).as_deref(), Some("2.2.0"));
+        // The file counts, not what an older one said when the game last ran.
+        assert_eq!(to(&have("sha 2.2.0", Some("2.1.0")), game), None);
+        // Not a release: by what it says it is.
+        assert_eq!(to(&have("own build", Some("2.2.0")), game), None);
+        assert_eq!(to(&have("own build", Some("2.0.0")), game).as_deref(), Some("2.2.0"));
+        assert_eq!(to(&have("own build", None), game), None);
+        // The game was updated; or is on the older build; or its build isn't known.
+        assert_eq!(to(&have("sha 2.2.0", None), Some("1.2.0.7000")).as_deref(), Some("3.0.0"));
+        assert_eq!(to(&have("sha 1.9.0", None), Some("1.1.0.6161")), None);
+        assert_eq!(to(&have("sha 2.1.0", None), None), None);
+        assert_eq!((to(&Installed::None, game), to(&Installed::Other, game)), (None, None));
+    }
 
     #[test]
     fn game_builds() {

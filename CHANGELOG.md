@@ -7,8 +7,10 @@ Each release's notes on GitHub are taken from its section here (see
 
 - **Weak spots:** a new tab on Stats with the note patterns you miss most, next to your other notes
   at the same speed. Pick a pattern for the songs you missed it in and charts in your library to
-  practice it on. It uses the replays older versions of Clone Hero saved, and new plays once
-  Faster Scanning Thing records missed notes.
+  practice it on. It shows if you have Faster Scanning Thing, which records the notes you miss in
+  new plays, and also uses the replays older versions of Clone Hero saved.
+- **FST updates:** if you have Faster Scanning Thing, a button at the top now updates it when there's
+  a newer version for your Clone Hero, like Truss's own.
 
 ## v0.1.61
 

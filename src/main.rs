@@ -838,6 +838,8 @@ enum Message {
     FstPick(FstChoice),
     /// Settings > Directories: install the picked FST version in Clone Hero's folder.
     InstallFst,
+    /// "Update FST" in the top bar.
+    UpdateFst,
     /// Settings > Directories: remove FST (once to arm, again to remove).
     RemoveFst,
     FstInstalled(Result<String, String>),
@@ -1234,7 +1236,7 @@ impl App {
         updater::cleanup_old();
         let update_check = if app.settings.check_updates {
             app.update = UpdateState::Checking { manual: false };
-            Task::perform(updater::check(), Message::UpdateChecked)
+            Task::batch([Task::perform(updater::check(), Message::UpdateChecked), app.check_fst()])
         } else {
             Task::none()
         };
@@ -1522,6 +1524,11 @@ impl App {
             busy: self.library_scanning || self.replays_reading,
             narrow: self.win.width < 1000.0,
         }
+    }
+
+    /// Whether FST is in the Clone Hero folder Truss knows, or the Clone Hero that's running.
+    fn has_fst(&self) -> bool {
+        matches!(self.fst_installed, Some(fst::Installed::Fst { .. })) || self.fst_detected
     }
 
     /// Adds up the Weak spots page again, if it's showing.
@@ -2870,7 +2877,7 @@ impl App {
             }
             Message::CheckUpdates => {
                 self.update = UpdateState::Checking { manual: true };
-                Task::perform(updater::check(), Message::UpdateChecked)
+                Task::batch([Task::perform(updater::check(), Message::UpdateChecked), self.check_fst()])
             }
             Message::ChFont(faces) => Task::batch(faces.into_iter().map(|f| iced::font::load(f).map(Message::ChFontLoaded))),
             Message::ChFontLoaded(r) => {
@@ -3175,6 +3182,12 @@ impl App {
                 self.fst_installing = true;
                 self.fst_install_result = None;
                 Task::perform(fst::install(ch, chosen), Message::FstInstalled)
+            }
+            Message::UpdateFst => {
+                let (Some(ch), Some(update)) = (ch_sprites::find_install(), self.fst_update().cloned()) else { return Task::none() };
+                self.fst_installing = true;
+                self.fst_install_result = None;
+                Task::perform(fst::install(ch, update), Message::FstInstalled)
             }
             Message::RemoveFst => {
                 let Some(ch) = ch_sprites::find_install() else { return Task::none() };
@@ -3946,6 +3959,9 @@ impl App {
                     tasks.push(self.tools_page.shown().map(Message::ToolsPage));
                 }
                 if changed && s == Screen::Stats {
+                    self.read_fst_folder();
+                    self.fst_detected = self.settings.fst_connect && fst::detected();
+                    self.weak_page.shown &= self.has_fst();
                     tasks.push(self.tools_page.stats_shown(self.score_account()).map(Message::ToolsPage));
                     tasks.push(self.refresh_weak());
                 }
@@ -4151,6 +4167,8 @@ impl App {
             Screen::Settings => self.view_settings(),
             Screen::Library => self.library_page.view(&self.library_ctx(), self.win.width, self.update_button(), self.library_details_view()),
             Screen::Tools => self.tools_page.view(&self.tools_ctx()).map(Message::ToolsPage),
+            // Weak spots is for those with FST, which records the missed notes.
+            Screen::Stats if !self.has_fst() => self.tools_page.stats_view(&self.tools_ctx()).map(Message::ToolsPage),
             Screen::Stats => {
                 let tab = |label: &'static str, weak: bool| style::tab(label, self.weak_page.shown == weak, 14, Message::Weak(weak::Msg::Show(weak)));
                 let page = if self.weak_page.shown {
@@ -4849,6 +4867,20 @@ impl App {
         self.fst_game = ch.as_deref().and_then(fst::game_version);
     }
 
+    /// Looks for FST's releases, if it's installed.
+    fn check_fst(&mut self) -> Task<Message> {
+        self.read_fst_folder();
+        match self.fst_installed {
+            Some(fst::Installed::Fst { .. }) => Task::perform(fst::releases(), Message::FstReleases),
+            _ => Task::none(),
+        }
+    }
+
+    /// The newer FST waiting for this Clone Hero.
+    fn fst_update(&self) -> Option<&fst::Release> {
+        fst::update(self.fst_releases.as_ref()?.as_ref().ok()?, self.fst_installed.as_ref()?, self.fst_game.as_deref())
+    }
+
     /// The FST release that's installed, if it's one of the releases.
     fn fst_current(&self) -> Option<&fst::Release> {
         let Some(fst::Installed::Fst { sha256, .. }) = &self.fst_installed else { return None };
@@ -5384,8 +5416,36 @@ impl App {
         }
     }
 
-    /// "Update to vX" in the top bar while an update is waiting.
+    /// The top bar's buttons for the updates that are waiting: Truss's own and FST's.
     fn update_button(&self) -> Option<Element<'_, Message>> {
+        match (self.truss_update_button(), self.fst_update_button()) {
+            (Some(truss), Some(fst)) => Some(row![truss, fst].spacing(8).into()),
+            (truss, fst) => truss.or(fst),
+        }
+    }
+
+    /// "Update FST to vX" while there's a newer one for this Clone Hero.
+    fn fst_update_button(&self) -> Option<Element<'_, Message>> {
+        let new = self.fst_update()?;
+        let label = |s: String| button(text(s).size(12).wrapping(text::Wrapping::None)).padding([5, 10]);
+        if self.fst_installing {
+            return Some(label("Updating FST…".into()).into());
+        }
+        let failed = self.fst_install_result.as_ref().and_then(|r| r.as_ref().err());
+        let update = match failed {
+            Some(e) if e == fst::CLOSE_FIRST => label("Close Clone Hero to update FST".into()),
+            Some(_) => label("FST didn't update: try again".into()),
+            None => label(format!("Update FST to {}", new.release.version)),
+        };
+        let update = update.style(button::primary).on_press(Message::UpdateFst);
+        Some(match failed {
+            Some(e) => iced::widget::tooltip(update, container(text(e.as_str()).size(12)).padding([4, 8]).style(style::panel_solid), iced::widget::tooltip::Position::Bottom).into(),
+            None => update.into(),
+        })
+    }
+
+    /// "Update to vX" while an update of Truss is waiting.
+    fn truss_update_button(&self) -> Option<Element<'_, Message>> {
         match &self.update {
             UpdateState::Available(rel) => Some(
                 button(text(format!("Update to {}", rel.version)).size(12))
