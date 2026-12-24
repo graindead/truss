@@ -3,7 +3,7 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
-## Unreleased
+## v0.1.64
 
 - **Leaderboards** have a box to hide sped up runs, in Browse, Library and Watched.
 - **Patterns:** click one of a chart's patterns to loop the place that has the most of it in the
