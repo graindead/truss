@@ -3,10 +3,10 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
-## Unreleased
+## v0.1.63
 
 - Fixed: Weak spots could stay on "Reading your plays…" for minutes in a big library, and started
-  over with every play.
+  over with every play. A progress bar now shows how far the reading is.
 
 ## v0.1.62
 
