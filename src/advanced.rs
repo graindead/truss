@@ -728,9 +728,11 @@ mod tests {
 
     #[test]
     fn note_pattern_filter() {
+        const CASTLES: usize = crate::patterns::Pattern::Castles as usize;
+        const WALLS: usize = crate::patterns::Pattern::Walls as usize;
         let mut f = AdvancedForm::default();
-        // Castles must be there, trills mustn't (Pattern::ALL order).
-        f.update(Msg::CyclePattern(9));
+        // Castles must be there, trills mustn't.
+        f.update(Msg::CyclePattern(CASTLES));
         f.update(Msg::CyclePattern(0));
         f.update(Msg::CyclePattern(0));
         let fw = f.fretwork_filter().unwrap().unwrap();
@@ -738,22 +740,22 @@ mod tests {
         let mut s = [0.0; crate::patterns::COUNT + 1];
         s[crate::patterns::COUNT] = 100.0;
         assert!(!fw.accepts_patterns(Some(&s)) && !fw.accepts_patterns(None));
-        s[9] = 0.3;
+        s[CASTLES] = 0.3;
         assert!(fw.accepts_patterns(Some(&s)));
         s[0] = 0.5;
         assert!(!fw.accepts_patterns(Some(&s)));
         // Both picked: both needed.
         f.update(Msg::CyclePattern(0));
-        f.update(Msg::CyclePattern(10));
+        f.update(Msg::CyclePattern(WALLS));
         let fw = f.fretwork_filter().unwrap().unwrap();
         assert!(!fw.accepts_patterns(Some(&s)));
-        s[10] = 0.01;
+        s[WALLS] = 0.01;
         assert!(fw.accepts_patterns(Some(&s)));
         // And at least this much of them.
         f.update(Msg::PatternDensity(crate::patterns::Density(5)));
         let fw = f.fretwork_filter().unwrap().unwrap();
         assert!(!fw.accepts_patterns(Some(&s)) && fw.patterns_only());
-        s[10] = 0.05;
+        s[WALLS] = 0.05;
         assert!(fw.accepts_patterns(Some(&s)));
         // Not on drums.
         f.update(Msg::FwInstrument(FwInstrument(2)));
