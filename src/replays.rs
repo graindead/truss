@@ -434,6 +434,7 @@ fn read(folders: &[PathBuf], catalog: &[Arc<LocalChart>], tried: &mut Tried) -> 
         }
     }
     let mut plays = Vec::new();
+    let progress = crate::progress::REPLAYS.start(songs.len());
     for (song, replays) in songs {
         let charts: Vec<(String, Vec<Part>)> =
             by_song[&song].iter().filter_map(|c| Some((crate::local_scores::notes_md5_text(c)?, parts(&c.path)))).collect();
@@ -441,6 +442,7 @@ fn read(folders: &[PathBuf], catalog: &[Arc<LocalChart>], tried: &mut Tried) -> 
             r.missed_ticks = std::fs::metadata(&path).ok().filter(|m| m.len() < LARGEST).and_then(|_| missed(&std::fs::read(&path).ok()?, &r));
             play(&r, &charts)
         }));
+        progress.one();
     }
     plays
 }

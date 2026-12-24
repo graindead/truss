@@ -190,13 +190,19 @@ fn library_md5s(charts: &[Arc<LocalChart>], cache: Option<&Path>) -> HashMap<Str
     if todo.is_empty() && all.len() == had {
         return all;
     }
+    let progress = &crate::progress::LIBRARY.start(todo.len());
     let fresh: Vec<(String, Md5Sum)> = std::thread::scope(|s| {
         let threads: Vec<_> = todo
             .chunks(todo.len().div_ceil(4).max(1))
             .map(|part| {
                 s.spawn(move || {
                     lower_priority();
-                    part.iter().filter_map(|(h, c)| Some(((*h).clone(), notes_md5(c)?))).collect::<Vec<_>>()
+                    let md5 = |c: &LocalChart| {
+                        let id = notes_md5(c);
+                        progress.one();
+                        id
+                    };
+                    part.iter().filter_map(|(h, c)| Some(((*h).clone(), md5(c)?))).collect::<Vec<_>>()
                 })
             })
             .collect();
