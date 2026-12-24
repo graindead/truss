@@ -25,6 +25,7 @@ mod repair;
 mod library_ui;
 mod lyrics;
 mod preview;
+mod progress;
 mod preview_panel;
 #[cfg(feature = "rhythmverse")]
 mod rhythmverse;
@@ -1333,6 +1334,11 @@ impl App {
             // While Library's Delete warning shows: its button wakes after a moment, and it times out.
             if self.library_page.confirming() {
                 iced::time::every(std::time::Duration::from_millis(250)).map(|_| Message::LibraryPage(library_ui::Msg::Tick))
+            } else {
+                Subscription::none()
+            },
+            if self.screen == Screen::Stats && self.weak_page.reading(self.weak_ctx().busy) {
+                iced::time::every(std::time::Duration::from_millis(150)).map(|_| Message::Weak(weak::Msg::Tick))
             } else {
                 Subscription::none()
             },

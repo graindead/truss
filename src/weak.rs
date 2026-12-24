@@ -7,9 +7,10 @@
 use crate::library::LocalChart;
 use crate::library_fretwork::{Patterns, Tiers};
 use crate::patterns::{self, COUNT, Pattern};
+use crate::progress;
 use crate::sections::{Play, Plays};
 use crate::style;
-use iced::widget::{button, column, container, row, scrollable, space, text, tooltip};
+use iced::widget::{button, column, container, progress_bar, row, scrollable, space, text, tooltip};
 use iced::{Alignment, Element, Length, Theme};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -214,8 +215,10 @@ fn work_out_now(catalog: &[Arc<LocalChart>], plays: &Plays, picked: &[String]) -
     let names: Vec<(String, usize)> = names.into_iter().map(|n| (n.0.to_string(), n.1)).collect();
     let mut plays: Vec<&Play> = chosen(&names, picked).iter().flat_map(|n| by_player.remove(n.as_str()).unwrap_or_default()).collect();
     plays.sort_by(|a, b| b.at.cmp(&a.at));
+    let progress = progress::PLAYS.start(plays.len().min(LATEST));
     let with_charts = plays.into_iter().filter_map(|p| {
         let c = charts.get(&p.chart)?;
+        progress.one();
         Some((p, Arc::clone(c), tracks(&p.chart, c)?))
     });
     Report { player: add_up(&with_charts.take(LATEST).collect::<Vec<_>>()), names }
@@ -261,6 +264,8 @@ fn practice(spot: &Spot, catalog: &[Arc<LocalChart>], tiers: &Tiers, shares: &Pa
 pub enum Msg {
     /// Weak spots, or the player stats.
     Show(bool),
+    /// Draws how far the reading is again.
+    Tick,
     Done(Arc<Report>),
     /// A name switched on or off.
     Name(String),
@@ -323,6 +328,11 @@ impl Page {
         on
     }
 
+    /// Whether how far the reading is shows (and has to be drawn again as it goes).
+    pub fn reading(&self, busy: bool) -> bool {
+        self.shown && self.report.as_ref().is_none_or(|r| r.player.is_none() && busy)
+    }
+
     /// (`Msg::Open` and `Msg::Name` are the app's.)
     pub fn update(&mut self, m: Msg, cx: &Ctx) -> iced::Task<Msg> {
         match m {
@@ -337,7 +347,7 @@ impl Page {
                     return self.refresh(cx);
                 }
             }
-            Msg::Open(_) | Msg::Name(_) => {}
+            Msg::Open(_) | Msg::Name(_) | Msg::Tick => {}
             Msg::Pick(p) => self.pick = Some(p),
         }
         iced::Task::none()
@@ -347,7 +357,7 @@ impl Page {
         let names = self.report.as_ref().map_or(&[][..], |r| &r.names);
         let body: Element<'a, Msg> = match (self.report.as_ref().and_then(|r| r.player.as_ref()), &self.report) {
             (None, Some(_)) if !cx.busy => muted("No plays with known missed notes yet", 13),
-            (None, _) => muted("Reading your plays…", 13),
+            (None, _) => reading(),
             (Some(p), _) => {
                 let on = chosen(names, cx.names);
                 let pills = names.iter().map(|(n, plays)| style::pill(Some(plays.to_string()), label(n), on.contains(n), Msg::Name(n.clone())));
@@ -367,6 +377,22 @@ impl Page {
         };
         scrollable(container(container(body).max_width(1200)).padding(20).center_x(Length::Fill)).height(Length::Fill).into()
     }
+}
+
+/// What's being read, and how far it is.
+fn reading<'a>() -> Element<'a, Msg> {
+    let steps = [(&progress::LIBRARY, "Reading your library"), (&progress::PLAYS, "Reading your plays"), (&progress::REPLAYS, "Reading your replays")];
+    let now = steps.into_iter().find_map(|(p, label)| Some((label, p.now()?)));
+    let Some((label, (done, total))) = now else { return muted("Reading your library…", 13) };
+    let count = |n: usize| crate::leaderboard_ui::thousands(n as i64);
+    let f = done as f32 / total as f32;
+    column![
+        row![text(label).size(14).width(Length::Fill), muted(format!("{} of {}", count(done), count(total)), 13)].align_y(Alignment::Center),
+        progress_bar(0.0..=1.0, f).girth(8),
+    ]
+    .spacing(8)
+    .max_width(420)
+    .into()
 }
 
 fn muted<'a>(s: impl Into<String>, size: u32) -> Element<'a, Msg> {
@@ -607,7 +633,7 @@ mod tests {
         let cx = Ctx { catalog: &catalog, plays: &plays, names: &[], tiers: None, patterns: None, busy: false, narrow: false };
         let mut p = Page::default();
         let _ = p.update(Msg::Show(true), &cx);
-        assert!(p.working && !p.again);
+        assert!(p.working && !p.again && p.reading(false));
         let _ = p.refresh(&cx);
         let _ = p.refresh(&cx);
         assert!(p.working && p.again);
@@ -615,7 +641,7 @@ mod tests {
         let _ = p.update(Msg::Done(Arc::default()), &cx);
         assert!(p.report.is_some() && p.working && !p.again);
         let _ = p.update(Msg::Done(Arc::default()), &cx);
-        assert!(!p.working);
+        assert!(!p.working && !p.reading(false) && p.reading(true));
     }
 
     /// This computer's own replays, read only: RP_SONGS is the songs folder.
