@@ -875,7 +875,7 @@ impl WatchPage {
         button(line)
             .padding([6, 8])
             .width(Length::Fill)
-            .style(move |t: &Theme, st| pick_style(t, st, selected))
+            .style(move |t: &Theme, st| pick_style(t, st, selected, 0.0))
             .on_press(Msg::Select(key(s)))
             .into()
     }
@@ -982,7 +982,7 @@ impl WatchPage {
                         // Clicking the run shows its details; Watch inside still only adds it.
                         .padding([5, 12])
                         .width(Length::Fill)
-                        .style(move |t: &Theme, st| pick_style(t, st, selected))
+                        .style(move |t: &Theme, st| pick_style(t, st, selected, 6.0))
                         .on_press(Msg::Select(pick_key)),
                     );
                 }
@@ -1008,15 +1008,12 @@ impl WatchPage {
     }
 }
 
-/// A run in the list to pick from: plain, raised on hover, outlined when its details show.
-fn pick_style(t: &Theme, st: button::Status, selected: bool) -> button::Style {
+/// A run's row: plain, raised on hover, tinted while its details show. `radius`: 0 between
+/// dividing lines, so it meets them.
+fn pick_style(t: &Theme, st: button::Status, selected: bool, radius: f32) -> button::Style {
     let hover = matches!(st, button::Status::Hovered | button::Status::Pressed);
-    button::Style {
-        background: (hover || selected).then(|| style::raised(t).into()),
-        text_color: style::fg(t),
-        border: Border { color: if selected { style::accent(t) } else { Color::TRANSPARENT }, width: 1.0, radius: 6.0.into() },
-        ..Default::default()
-    }
+    let tint = if selected { Some(style::accent(t).scale_alpha(0.2)) } else { hover.then(|| style::raised(t)) };
+    button::Style { background: tint.map(Into::into), text_color: style::fg(t), border: Border::default().rounded(radius), ..Default::default() }
 }
 
 fn rule<'a>() -> Element<'a, Msg> {
