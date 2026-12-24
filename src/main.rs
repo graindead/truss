@@ -463,7 +463,7 @@ struct App {
     /// The Fretwork tier filter of Advanced search and its rating queue.
     fw: fretwork_filter::FwSearch,
     /// Leaderboards fetched this session, by track.
-    boards: HashMap<leaderboard::Track, Result<leaderboard::Board, String>>,
+    boards: HashMap<leaderboard::Which, Result<leaderboard::Board, String>>,
     /// The leaderboard score whose card is open.
     score_card: Option<leaderboard_ui::ScoreCard>,
     /// The optimal scores worked out so far.
@@ -498,6 +498,8 @@ struct App {
     scan_full: bool,
     /// The library chart whose details are open on the Library page.
     lib_details: Option<LibDetails>,
+    /// A pattern to show in a library chart, once its details are read.
+    lib_pattern: Option<(PathBuf, patterns::Pattern)>,
     lib_tab: LibTab,
     /// The open library chart's "more" menu is open.
     lib_more: bool,
@@ -653,7 +655,11 @@ enum Message {
     ToggleLeaderboard,
     /// (instrument, difficulty)
     PickLeaderboard(String, String),
-    LeaderboardLoaded(leaderboard::Track, Result<leaderboard::Board, String>),
+    LeaderboardLoaded(leaderboard::Which, Result<leaderboard::Board, String>),
+    /// Leave sped up runs out of every leaderboard, or don't.
+    HideSpedUp(bool),
+    /// Loop a note pattern of the open chart in its preview (or stop looping it).
+    ShowPattern(patterns::Pattern),
     /// Read this chart (md5) to work out its leaderboard hashes.
     FindScores(String),
     /// A leaderboard score was clicked: show its card. Then its picture (with its score id).
@@ -1135,6 +1141,7 @@ impl App {
             lib_tab: if settings.show_leaderboard { LibTab::Leaderboard } else { LibTab::Missed },
             lib_more: false,
             lib_details: None,
+            lib_pattern: None,
             lib_graph_inst: None,
             lib_confirm_delete: None,
             delete_armed: 0,
@@ -1655,6 +1662,18 @@ impl App {
         self.selected.and_then(|i| self.results.get(i)).map(|c| &**c)
     }
 
+    /// Loops the pattern a library chart was opened for, if it's read by now and has it (patterns
+    /// are of Expert guitar; it may have been played on another part).
+    fn show_lib_pattern(&mut self) -> Task<Message> {
+        let Some(d) = self.lib_details.as_ref().filter(|d| d.chart.is_some() && self.screen == Screen::Library) else { return Task::none() };
+        let Some((_, p)) = self.lib_pattern.take_if(|(path, _)| *path == d.path) else { return Task::none() };
+        let looped = d.chart.as_ref().and_then(|c| self.looped_pattern(c));
+        if looped == Some(p) || d.patterns.is_none_or(|s| s[p as usize] == 0.0) {
+            return Task::none();
+        }
+        self.update(Message::ShowPattern(p))
+    }
+
     /// Opens (or with `None` closes) a library chart's details: reads its song.ini and art.
     fn open_library_details(&mut self, c: Option<Arc<library::LocalChart>>) -> Task<Message> {
         let close = match &self.preview {
@@ -1721,7 +1740,7 @@ impl App {
                     LibTab::Missed => self
                         .sections_view(d.notes_md5.as_ref(), &d.starts)
                         .unwrap_or_else(|| text("No plays recorded yet").size(12).style(style::muted_text).into()),
-                    LibTab::Patterns => pattern_table(d.patterns.as_ref()),
+                    LibTab::Patterns => pattern_tags(d.patterns.as_ref(), true, self.looped_pattern(c)).unwrap_or_else(|| text("No patterns found").size(12).style(style::muted_text).into()),
                 };
                 column![]
                     .push(back)
@@ -1848,10 +1867,11 @@ impl App {
     fn open_watch_details(&mut self, k: String) -> Task<Message> {
         let Some(s) = self.watch_page.selected().cloned() else { return Task::none() };
         let track = leaderboard::Track { instrument: s.instrument.clone(), difficulty: s.difficulty.clone(), hashes: vec![s.track_hash.clone()] };
-        let board = if self.boards.contains_key(&track) {
+        let which = (track, self.settings.hide_sped_up);
+        let board = if self.boards.contains_key(&which) {
             Task::none()
         } else {
-            Task::perform(leaderboard::top(track.clone()), move |r| Message::LeaderboardLoaded(track.clone(), r))
+            Task::perform(leaderboard::top(which.clone()), move |r| Message::LeaderboardLoaded(which.clone(), r))
         };
         if self.watch_chart.as_ref().is_some_and(|(have, _)| *have == k) {
             return board;
@@ -1931,7 +1951,7 @@ impl App {
             button(text("Open in Browse").size(13)).padding([6, 12]).style(style::secondary).on_press(Message::SearchFor(c.md5.clone()))
         });
         let track = leaderboard::Track { instrument: s.instrument.clone(), difficulty: s.difficulty.clone(), hashes: vec![s.track_hash.clone()] };
-        let board: Element<'_, Message> = match self.boards.get(&track) {
+        let board: Element<'_, Message> = match self.boards.get(&(track, self.settings.hide_sped_up)) {
             None => text("Loading scores…").size(12).style(muted).into(),
             Some(Err(e)) => text(e.clone()).size(12).style(muted).into(),
             Some(Ok(b)) if b.scores.is_empty() => text("No scores on this board.").size(12).style(muted).into(),
@@ -1950,6 +1970,7 @@ impl App {
                 .push(open)
                 .push(rule::horizontal(1).style(crate::style::rule))
                 .push(heading)
+                .push(self.sped_up_box())
                 .push(board)
                 .spacing(10),
         )
@@ -3291,9 +3312,39 @@ impl App {
                 self.board_pick = Some((inst, diff));
                 self.load_board()
             }
-            Message::LeaderboardLoaded(track, result) => {
-                self.boards.insert(track, result);
+            Message::LeaderboardLoaded(which, result) => {
+                self.boards.insert(which, result);
                 Task::none()
+            }
+            Message::HideSpedUp(b) => {
+                self.settings.hide_sped_up = b;
+                let watched = self.watch_page.selected().map(players::watch::key).filter(|_| self.screen == Screen::Watched);
+                let board = match watched {
+                    Some(k) => self.open_watch_details(k),
+                    None => self.load_board(),
+                };
+                Task::batch([self.save_settings(), board])
+            }
+            Message::ShowPattern(p) => {
+                let Some(md5) = self.current_chart().map(|c| c.md5.clone()) else { return Task::none() };
+                let open = |app: &Self| app.preview.as_ref().is_some_and(|p| p.md5 == md5);
+                if open(self) && self.preview.as_ref().is_some_and(|v| v.pattern() == Some(p)) {
+                    return self.update(Message::Preview(preview_panel::Msg::ToggleLoop));
+                }
+                let library = self.screen == Screen::Library;
+                let opening = match self.selected {
+                    _ if open(self) => Task::none(),
+                    _ if library => self.update(Message::OpenLocalPreview),
+                    Some(i) => self.update(Message::OpenPreview(i)),
+                    None => Task::none(),
+                };
+                if !open(self) {
+                    return opening;
+                }
+                let show = self.preview.as_mut().map_or_else(Task::none, |v| v.show_pattern(p)).map(Message::Preview);
+                // The preview is at the top, out of sight from the Patterns tab.
+                let top = if library { iced::widget::operation::snap_to(LIB_DETAILS_ID, scrollable::RelativeOffset::START) } else { Task::none() };
+                Task::batch([opening, show, top])
             }
             Message::FindScores(md5) => self.find_scores(md5),
             Message::OpenScore(s) => self.open_score(*s),
@@ -3606,9 +3657,14 @@ impl App {
                 self.refresh_pages();
                 self.refresh_weak()
             }
-            Message::Weak(weak::Msg::Open(path)) => {
+            Message::Weak(weak::Msg::Open(path, pattern)) => {
                 let Some(i) = self.catalog.iter().position(|c| c.path == path) else { return Task::none() };
-                Task::batch([self.update(Message::ShowScreen(Screen::Library)), self.update(Message::LibraryPage(library_ui::Msg::Expand(i)))])
+                self.lib_pattern = Some((path, pattern));
+                let screen = self.update(Message::ShowScreen(Screen::Library));
+                let open = self.update(Message::LibraryPage(library_ui::Msg::Expand(i)));
+                let tab = self.update(Message::LibraryTab(LibTab::Patterns));
+                // It may be open already.
+                Task::batch([screen, open, tab, self.show_lib_pattern()])
             }
             Message::Weak(weak::Msg::Name(name)) => {
                 self.settings.weak_names = self.weak_page.switched(&self.settings.weak_names, name);
@@ -3631,7 +3687,7 @@ impl App {
                 d.art = art;
                 (d.patterns, d.starts) = found;
                 d.notes_md5 = md5;
-                Task::batch([self.load_runs(), self.load_board()])
+                Task::batch([self.load_runs(), self.load_board(), self.show_lib_pattern()])
             }
             Message::LibraryGraphInstrument(i) => {
                 self.lib_graph_inst = Some(i);
@@ -4633,6 +4689,11 @@ impl App {
         diffs.into()
     }
 
+    /// The pattern a chart's preview is looping.
+    fn looped_pattern(&self, c: &Chart) -> Option<patterns::Pattern> {
+        self.preview.as_ref().filter(|p| p.md5 == c.md5).and_then(|p| p.pattern())
+    }
+
     /// A Browse chart's pattern shares, once its notes are read: for the instrument picked in
     /// Browse when it's a 5-fret one, else guitar, else its first 5-fret part.
     fn browse_patterns(&self, c: &Chart) -> Option<&patterns::Shares> {
@@ -4771,7 +4832,7 @@ impl App {
                 dl_button,
                 diffs,
                 tag_row,
-                pattern_tags(self.browse_patterns(c)),
+                pattern_tags(self.browse_patterns(c), self.can_preview(c), self.looped_pattern(c)),
                 self.chart_extras(i, c),
                 rule::horizontal(1).style(crate::style::rule),
                 self.leaderboard_section(c),
@@ -5803,56 +5864,23 @@ fn chart_meta<'a>(c: &Chart) -> Element<'a, Message> {
     col.into()
 }
 
-/// The named patterns a chart has a lot of, as tags ("Castles 16%"), most first; the
-/// tooltip shows what the pattern looks like.
-fn pattern_tags<'a>(shares: Option<&patterns::Shares>) -> Option<Element<'a, Message>> {
-    let s = shares?;
-    let mut found: Vec<(patterns::Pattern, f32)> =
-        patterns::Pattern::ALL.into_iter().enumerate().filter(|&(k, _)| patterns::tagged(s, k)).map(|(k, p)| (p, s[k])).collect();
+/// The named patterns in a chart, as tags, most first; the tooltip shows what the pattern looks
+/// like, and a click loops it in the preview (`looped` is).
+fn pattern_tags<'a>(shares: Option<&patterns::Shares>, clickable: bool, looped: Option<patterns::Pattern>) -> Option<Element<'a, Message>> {
+    let found = patterns::present(shares?);
     if found.is_empty() {
         return None;
     }
-    found.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let mut tags = row![].spacing(6);
-    for (p, share) in found {
-        let tag = container(text(format!("{} {:.0}%", p.name(), share * 100.0)).size(11).wrapping(text::Wrapping::None))
-            .padding([2, 8])
-            .style(crate::style::outline_tag);
-        let tip = container(text(p.example()).size(12)).padding([4, 8]).style(crate::style::panel_solid);
-        tags = tags.push(iced::widget::tooltip(tag, tip, iced::widget::tooltip::Position::Top));
-    }
-    Some(tags.wrap().vertical_spacing(6).into())
-}
-
-/// How much of a chart's Expert guitar each named pattern is, most first; the ones it's tagged
-/// with stand out.
-fn pattern_table<'a>(shares: Option<&patterns::Shares>) -> Element<'a, Message> {
-    const BAR: f32 = 140.0;
-    let mut found: Vec<(patterns::Pattern, f32, bool)> = shares
-        .into_iter()
-        .flat_map(|s| patterns::Pattern::ALL.into_iter().enumerate().map(|(k, p)| (p, s[k], patterns::tagged(s, k))))
-        .filter(|(_, share, _)| *share >= 0.005)
-        .collect();
-    if found.is_empty() {
-        return text("No patterns found").size(12).style(style::muted_text).into();
-    }
-    found.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let rows = found.into_iter().map(|(p, share, tagged)| {
-        let quiet = move |t: &Theme| if tagged { text::Style::default() } else { style::muted_text(t) };
-        let fill = container(space()).width((share.min(1.0) * BAR).max(2.0)).height(5).style(move |t: &Theme| {
-            container::background(if tagged { style::accent(t) } else { style::muted(t) })
-        });
-        row![
-            text(p.name()).size(12).style(quiet).width(130),
-            text(p.example()).size(12).style(style::muted_text).width(Length::Fill),
-            container(fill).width(BAR).height(5).style(|t: &Theme| container::background(style::hairline(t))),
-            text(format!("{:.0}%", share * 100.0)).size(12).style(quiet).width(40).align_x(Alignment::End),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into()
+    let tags = found.into_iter().map(|p| {
+        let tag: Element<'a, Message> = if clickable {
+            style::pill_state(None, p.name(), (looped == Some(p)).then_some(true), Some(Message::ShowPattern(p)))
+        } else {
+            container(text(p.name()).size(11).wrapping(text::Wrapping::None)).padding([2, 8]).style(style::outline_tag).into()
+        };
+        let tip = container(text(p.example()).size(12)).padding([4, 8]).style(style::panel_solid);
+        iced::widget::tooltip(tag, tip, iced::widget::tooltip::Position::Top).into()
     });
-    column(rows).spacing(8).into()
+    Some(iced::widget::Row::with_children(tags).spacing(6).wrap().vertical_spacing(6).into())
 }
 
 /// One of `chart_meta`'s lines: what it is, then the value.

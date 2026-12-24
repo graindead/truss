@@ -69,6 +69,8 @@ pub struct Settings {
     pub check_updates: bool,
     /// The Leaderboard section in the details is open.
     pub show_leaderboard: bool,
+    /// Leaderboards leave out runs faster than normal speed.
+    pub hide_sped_up: bool,
     /// The Library page's sort order (see `library_ui::SortBy::key`); empty for the default.
     pub library_sort: String,
     /// Show Fretwork tiers beside the difficulties (they're always on hover).
@@ -126,6 +128,7 @@ impl Default for Settings {
             weak_names: Vec::new(),
             check_updates: true,
             show_leaderboard: false,
+            hide_sped_up: false,
             library_sort: String::new(),
             show_fretwork: true,
             fretwork_tiers: false,

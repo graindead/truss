@@ -3,6 +3,19 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## Unreleased
+
+- **Leaderboards** have a box to hide sped up runs, in Browse, Library and Watched.
+- **Patterns:** click one of a chart's patterns to loop the place that has the most of it in the
+  preview, then step through everywhere else it is.
+- Charts are tagged with every pattern in them, without percentages. The pattern filters find any
+  chart with the pattern, or only those with at least a certain amount of it.
+- **Weak spots:** a chart opens at its Patterns tab, looping the pattern you picked, and patterns
+  are always those at normal speed.
+- Fewer wrong patterns: a trill is at least 5 notes, a trill with one more note isn't a wall or a
+  castle, and more sweeps are found: with one more step back (R-Y-B Y-B Y-B-O), or in two-note
+  steps that jump about (R-G O-B Y-R B-Y).
+
 ## v0.1.63
 
 - Fixed: Weak spots could stay on "Reading your plays…" for minutes in a big library, and started

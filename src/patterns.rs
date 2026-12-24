@@ -17,6 +17,16 @@ const STAMINA_RUN: usize = 16;
 const STAMINA_PIECE: usize = 4;
 const STAMINA_BREAK_MS: f64 = 500.0;
 
+/// Notes back and forth between two frets that make a trill. Four are only the same step twice,
+/// as ladders and other runs often have (R-G Y-R B-Y O-B O-B).
+const TRILL: usize = 5;
+
+/// How many notes `jumping_steps` looks at.
+const STEP_NOTES: usize = 8;
+
+/// Goes up when the patterns are found differently, so that shares kept from before are redone.
+pub const VERSION: u32 = 4;
+
 /// How many patterns there are.
 pub const COUNT: usize = 13;
 /// A track's shares of each pattern (0 to 1, in `Pattern::ALL` order), then its number of notes.
@@ -97,21 +107,41 @@ impl Pattern {
 /// One note (or chord) of a track, with the patterns it's part of.
 pub struct Noted {
     pub tick: i64,
-    /// When it's played (ms), at the speed asked for.
+    /// When it's played (ms), at normal speed.
     pub ms: f64,
     pub chord: bool,
     pub patterns: [bool; COUNT],
 }
 
-/// Every note of `t` played at `speed` percent, with its patterns.
-pub fn by_note(t: &Track, speed: u32) -> Vec<Noted> {
-    let (mut times, masks, strums) = notes(t);
-    for ms in &mut times {
-        *ms *= 100.0 / f64::from(speed.max(1));
-    }
+/// Every note of `t`, with its patterns. They're always those at normal speed, however fast the
+/// chart was played: a chart has the same ones everywhere in Truss.
+pub fn by_note(t: &Track) -> Vec<Noted> {
+    let (times, masks, strums) = notes(t);
     let ticks = t.note_groups.iter().filter(|g| mask(g) != 0).map(|g| g[0].tick);
     let found = found(&times, &masks, &strums);
     ticks.zip(times).zip(masks).zip(found).map(|(((tick, ms), m), patterns)| Noted { tick, ms, chord: m.count_ones() > 1, patterns }).collect()
+}
+
+/// A stretch of a track with a pattern in it (ms).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stretch {
+    pub start: f64,
+    pub end: f64,
+    /// How many of its notes are the pattern's.
+    pub notes: usize,
+}
+
+/// Where in `t` the pattern is, in order. Runs of it less than a second apart are one stretch.
+pub fn stretches(t: &Track, p: Pattern) -> Vec<Stretch> {
+    const APART_MS: f64 = 1000.0;
+    let mut out: Vec<Stretch> = Vec::new();
+    for n in by_note(t).into_iter().filter(|n| n.patterns[p as usize]) {
+        match out.last_mut() {
+            Some(s) if n.ms - s.end < APART_MS => (s.end, s.notes) = (n.ms, s.notes + 1),
+            _ => out.push(Stretch { start: n.ms, end: n.ms, notes: 1 }),
+        }
+    }
+    out
 }
 
 /// How much of `t`'s notes each pattern takes up (0 to 1), in `Pattern::ALL` order.
@@ -166,6 +196,8 @@ fn found(times: &[f64], masks: &[u8], strums: &[bool]) -> Vec<[bool; COUNT]> {
     let mut found = vec![[false; COUNT]; n];
     let mut run: Vec<i32> = Vec::new();
     let mut idx: Vec<usize> = Vec::new();
+    // The last note of each stretch of `jumping_steps`.
+    let mut jumps: Vec<usize> = Vec::new();
     for i in 0..n {
         let m = masks[i];
         let single = m.count_ones() == 1 && m & 0x80 == 0;
@@ -178,9 +210,44 @@ fn found(times: &[f64], masks: &[u8], strums: &[bool]) -> Vec<[bool; COUNT]> {
         }
         run.push(m.trailing_zeros() as i32);
         idx.push(i);
+        if jumping_steps(&run) {
+            jumps.push(i);
+        }
         for (p, len) in in_run(&run) {
             for &j in &idx[idx.len() - len..] {
                 found[j][p as usize] = true;
+            }
+            // Back and forth in the middle of a sweep (R-Y-B Y-B Y-B-O) isn't a trill: it comes
+            // from the fret before and goes on to the one after.
+            if p == Pattern::Sweeps {
+                for &j in &idx[idx.len() - len + 1..idx.len() - 1] {
+                    found[j][Pattern::Trills as usize] = false;
+                }
+            }
+        }
+    }
+    // A ladder starting over isn't jumping steps. Short triplets inside of those (O-B Y-R B-Y
+    // R-G) aren't triplets, unless they began before.
+    for last in jumps {
+        let steps = last + 1 - STEP_NOTES..=last;
+        if steps.clone().any(|j| found[j][Pattern::Ladders as usize]) {
+            continue;
+        }
+        let began = *steps.start() > 0 && found[*steps.start() - 1][Pattern::Triplets as usize];
+        for f in &mut found[steps] {
+            f[Pattern::Triplets as usize] &= began;
+            f[Pattern::Sweeps as usize] = true;
+        }
+    }
+    // Where a trill starts or ends on another fret (B-O-B-O-B-O-G-O-B) looks like a wall or a
+    // castle. Those have to be one without the trill's notes, bar the one they can share.
+    for p in [Pattern::Castles as usize, Pattern::Walls as usize] {
+        for f in &mut found {
+            f[p] &= !f[Pattern::Trills as usize];
+        }
+        for part in found.chunk_by_mut(|a, b| a[p] == b[p]).filter(|part| part.len() < 5) {
+            for f in part {
+                f[p] = false;
             }
         }
     }
@@ -216,13 +283,22 @@ fn found(times: &[f64], masks: &[u8], strums: &[bool]) -> Vec<[bool; COUNT]> {
         }
         k += 1;
     }
-    // The middle of a sweep (R-Y-R-Y in G-R-Y-R-Y-B) looks like a short trill; it isn't one.
-    for f in &mut found {
-        if f[Pattern::Sweeps as usize] {
-            f[Pattern::Trills as usize] = false;
-        }
-    }
     found
+}
+
+/// Whether a run's last notes are two-note steps, all up or all down, that jump about (R-G O-B Y-R
+/// B-Y), which is a sweep too: three different steps of four, so it's not quads (O-B-Y-R again and
+/// again), and not climbing evenly, which is a ladder.
+fn jumping_steps(r: &[i32]) -> bool {
+    let Some(last) = r.len().checked_sub(STEP_NOTES).map(|a| &r[a..]) else { return false };
+    let steps: Vec<(i32, i32)> = last.chunks(2).map(|s| (s[0], s[1] - s[0])).collect();
+    let moves: Vec<i32> = steps.windows(2).map(|w| w[1].0 - w[0].0).collect();
+    let same_way = steps[0].1.abs() == 1 && steps.iter().all(|s| s.1 == steps[0].1);
+    let ladder = moves.windows(2).any(|m| m[0] == m[1] && m[0].abs() == 1);
+    let mut different: Vec<i32> = steps.iter().map(|s| s.0).collect();
+    different.sort_unstable();
+    different.dedup();
+    same_way && !moves.contains(&0) && !ladder && different.len() >= 3
 }
 
 /// The patterns the latest note of a run of single notes (frets 0–4) completes, each with how
@@ -244,7 +320,9 @@ fn in_run(r: &[i32]) -> Vec<(Pattern, usize)> {
             v.dedup();
             let distinct = v.len();
             if p == 2 {
-                out.push((Pattern::Trills, 4));
+                if k >= TRILL && (0..TRILL - 2).all(|j| r[k - 1 - j] == r[k - 3 - j]) {
+                    out.push((Pattern::Trills, TRILL));
+                }
             } else if (3..=5).contains(&p) && distinct == p && turns == 2 && (ups == p - 1 || downs == p - 1) {
                 // One way, then the jump back.
                 let kind = [Pattern::Triplets, Pattern::Quads, Pattern::Quints][p - 3];
@@ -279,20 +357,22 @@ fn in_run(r: &[i32]) -> Vec<(Pattern, usize)> {
             out.push((Pattern::Ladders, 6));
         }
         // Sweeps: up, up, back one, up, up (G-R-Y then R-Y-B), looping or climbing on, or the
-        // same going down.
-        let sweep = |s: i32| [s, s, -s, s, s].iter().enumerate().all(|(j, x)| d(5 - j) == *x);
-        if sweep(1) || sweep(-1) {
+        // same going down. Or with one more step back on the way (R-Y-B Y-B Y-B-O).
+        let sweep = |steps: &[i32]| k > steps.len() && [1, -1].iter().any(|s| steps.iter().rev().enumerate().all(|(j, x)| d(j + 1) == s * x));
+        if sweep(&[1, 1, -1, 1, 1]) {
             out.push((Pattern::Sweeps, 6));
+        } else if sweep(&[1, 1, -1, 1, -1, 1, 1]) {
+            out.push((Pattern::Sweeps, 8));
         }
         // Castles: every other note goes back to the same fret, the lowest around it (it can be
         // anchored). Walls: the same around the highest (it can't, so it's tapped each time).
-        // The notes in between have to differ, or it's a trill.
+        // The notes in between have to differ each time, or it's (partly) a trill.
         for start in [k - 1, k - 2] {
             let pedal = r[start];
             let held = (0..3).all(|j| start >= 2 * j && r[start - 2 * j] == pedal);
             let alternating = (0..5).all(|j| (r[k - 1 - j] == pedal) != (r[k - 2 - j] == pedal));
             let others: Vec<i32> = r[k - 6..].iter().copied().filter(|x| *x != pedal).collect();
-            if held && alternating && others.len() == 3 && others.iter().any(|x| *x != others[0]) {
+            if held && alternating && others.len() == 3 && others.windows(2).all(|w| w[0] != w[1]) {
                 if others.iter().all(|x| *x > pedal) {
                     out.push((Pattern::Castles, 6));
                 }
@@ -305,18 +385,18 @@ fn in_run(r: &[i32]) -> Vec<(Pattern, usize)> {
     out
 }
 
-/// Whether a chart has enough of a pattern (`share` of its notes, 0 to 1) to show its tag: about
+/// Whether a chart is full of a pattern (`share` of its notes, 0 to 1): about
 /// the top 5% of charts for each (measured on 24,000 library charts), and at least 2% of the
 /// notes, so a rare pattern needs a real section of it rather than one passing run.
 pub fn shown(p: Pattern, share: f32) -> bool {
     let top_5_percent = match p {
-        Pattern::Trills => 0.22,
-        Pattern::Triplets => 0.10,
-        Pattern::Zigs => 0.055,
-        Pattern::Castles => 0.05,
-        Pattern::Quads => 0.025,
-        Pattern::Walls => 0.022,
-        Pattern::Sweeps => 0.134,
+        Pattern::Trills => 0.13,
+        Pattern::Triplets => 0.087,
+        Pattern::Zigs => 0.077,
+        Pattern::Castles => 0.037,
+        Pattern::Quads => 0.037,
+        Pattern::Walls => 0.02,
+        Pattern::Sweeps => 0.194,
         Pattern::StaminaStrumming => 0.28,
         Pattern::Ladders | Pattern::Quints | Pattern::QuintZigs | Pattern::Chimneys | Pattern::ReverseChimneys => 0.0,
     };
@@ -327,19 +407,51 @@ pub fn shown(p: Pattern, share: f32) -> bool {
 /// 85% of library charts have (measured on 31,700 Expert guitar charts), and at least 64.
 fn section_notes(p: Pattern) -> f32 {
     let p85 = match p {
-        Pattern::Trills => 161.0,
+        Pattern::Trills => 110.0,
         Pattern::StaminaStrumming => 141.0,
-        Pattern::Sweeps => 125.0,
-        Pattern::Triplets => 102.0,
+        Pattern::Sweeps => 189.0,
+        Pattern::Triplets => 72.0,
         _ => 0.0,
     };
     f32::max(p85, 64.0)
 }
 
-/// Whether a track gets pattern `k`'s tag: it's full of it (`shown`), or has a real section of it.
+/// Whether a track is good practice for pattern `k`: it's full of it (`shown`), or has a real section of it.
 pub fn tagged(s: &Shares, k: usize) -> bool {
     let p = Pattern::ALL[k];
     shown(p, s[k]) || s[k] * s[COUNT] >= section_notes(p)
+}
+
+/// How much of a track's notes a pattern has to be for the pattern filters, in percent (0: it's
+/// in there at all).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Density(pub u8);
+
+impl Density {
+    pub const ALL: [Density; 6] = [Density(0), Density(2), Density(5), Density(10), Density(25), Density(50)];
+
+    /// Whether a track passes: each pattern asked for is in it, this much; the ones not to be
+    /// aren't.
+    pub fn passes(self, s: &Shares, wanted: &[Option<bool>; COUNT]) -> bool {
+        let has = |k: usize| s[k] > 0.0 && s[k] >= f32::from(self.0) / 100.0;
+        wanted.iter().enumerate().all(|(k, want)| want.is_none_or(|w| has(k) == w))
+    }
+}
+
+impl std::fmt::Display for Density {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("Any amount"),
+            n => write!(f, "{n}%+ of the notes"),
+        }
+    }
+}
+
+/// The patterns in a track, most first.
+pub fn present(s: &Shares) -> Vec<Pattern> {
+    let mut found: Vec<(Pattern, f32)> = Pattern::ALL.into_iter().zip(s.iter().copied()).filter(|(_, share)| *share > 0.0).collect();
+    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+    found.into_iter().map(|(p, _)| p).collect()
 }
 
 /// The patterns of a library chart's Expert guitar track, with their shares, if it has one.
@@ -354,6 +466,33 @@ pub fn for_local_chart(path: &std::path::Path) -> (Option<Shares>, crate::sectio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_where_a_pattern_is() {
+        use crate::chart::{Note, nf};
+        // Trills at 1 s and 1.9 s (a rest of under a second), then a longer one at 10 s.
+        let run = |start: f64, frets: &'static str| {
+            frets.chars().enumerate().map(move |(i, c)| {
+                let ms = start + i as f64 * 60.0;
+                vec![Note { tick: ms as i64, length: 0, ms, ms_length: 0.0, ty: nt::GREEN + "GRYBO".find(c).unwrap() as u8, flags: nf::HOPO }]
+            })
+        };
+        let t = Track {
+            instrument: "guitar",
+            difficulty: "expert",
+            star_power: vec![],
+            solo: vec![],
+            flex: vec![],
+            freestyle: vec![],
+            rejected_star_power: vec![],
+            note_groups: run(1000.0, "GRGRGRGR").chain(run(1900.0, "GRGRGRGR")).chain(run(10000.0, "YBYBYBYBYBYBYBYBYBYB")).collect(),
+        };
+        let found = stretches(&t, Pattern::Trills);
+        let [a, b] = found.as_slice() else { panic!("{found:?}") };
+        assert_eq!((a.start, a.end, a.notes), (1000.0, 1900.0 + 7.0 * 60.0, 16));
+        assert_eq!((b.start, b.end, b.notes), (10000.0, 10000.0 + 19.0 * 60.0, 20));
+        assert!(stretches(&t, Pattern::Quints).is_empty());
+    }
 
     /// Which patterns cover the last note of a run written as fret letters.
     fn names(frets: &str) -> Vec<&'static str> {
@@ -407,7 +546,13 @@ mod tests {
         }
         let mut charts = Vec::new();
         walk(std::path::Path::new(&std::env::var("TRUSS_PATTERN_LIB").unwrap()), &mut charts);
-        let all: Vec<Shares> = charts.iter().filter_map(|c| for_local_chart(c).0).collect();
+        // Spread over the threads evenly: a pack's charts are next to each other.
+        let charts = &charts;
+        let all: Vec<Shares> = std::thread::scope(|s| {
+            let read = |t: usize| move || charts.iter().skip(t).step_by(6).filter_map(|c| for_local_chart(c).0).collect::<Vec<_>>();
+            let threads: Vec<_> = (0..6).map(|t| s.spawn(read(t))).collect();
+            threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
         println!("{} charts with Expert guitar", all.len());
         for (k, p) in Pattern::ALL.iter().enumerate() {
             let mut v: Vec<f32> = all.iter().map(|s| s[k]).collect();
@@ -457,6 +602,31 @@ mod tests {
         println!("gap p10 {:.0} p25 {:.0} p50 {:.0} ms", gaps[gaps.len() / 10], gaps[gaps.len() / 4], gaps[gaps.len() / 2]);
     }
 
+    /// Not a check: where one chart has a pattern, note by note (TRUSS_PATTERN_CHART,
+    /// TRUSS_PATTERN as its name): the pattern's own in capitals.
+    #[test]
+    #[ignore]
+    fn one_charts_stretches() {
+        let path = std::path::PathBuf::from(std::env::var("TRUSS_PATTERN_CHART").unwrap());
+        let want = std::env::var("TRUSS_PATTERN").unwrap();
+        let (files, ini) = crate::leaderboard::local_note_files(&path).unwrap();
+        let parsed = crate::trackhash::parse_files(&files, ini.as_deref()).unwrap();
+        let t = parsed.tracks.iter().find(|t| t.difficulty == "expert" && t.instrument == "guitar").unwrap();
+        let p = Pattern::ALL.into_iter().find(|p| p.name() == want).unwrap();
+        let notes = by_note(t);
+        let all = stretches(t, p);
+        for (i, s) in all.iter().enumerate() {
+            let mut line = String::new();
+            for (n, g) in notes.iter().zip(t.note_groups.iter().filter(|g| mask(g) != 0)).filter(|(n, _)| n.ms >= s.start - 600.0 && n.ms <= s.end + 600.0) {
+                let m = mask(g);
+                let frets: String = "grybo".chars().enumerate().filter(|(f, _)| m & (1 << f) != 0).map(|(_, c)| c).collect();
+                line += &if n.patterns[p as usize] { frets.to_uppercase() } else { frets };
+                line.push(' ');
+            }
+            println!("ST {} of {} {}:{:05.2} {} notes: {line}", i + 1, all.len(), (s.start / 60000.0) as u32, s.start / 1000.0 % 60.0, s.notes);
+        }
+    }
+
     #[test]
     fn finds_stamina_strumming() {
         let run = "R-R-R-R-Y-Y-Y-Y-B-B-B-B-O-O-O-O";
@@ -478,8 +648,28 @@ mod tests {
     }
 
     #[test]
+    fn density() {
+        let mut s = [0.0; COUNT + 1];
+        (s[0], s[4], s[COUNT]) = (0.01, 0.3, 1000.0);
+        assert_eq!(present(&s), [Pattern::Ladders, Pattern::Trills]);
+        let mut want = [None; COUNT];
+        want[0] = Some(true);
+        want[9] = Some(false);
+        assert!(Density(0).passes(&s, &want) && !Density(2).passes(&s, &want));
+        // Not wanted: a little of it is fine once an amount is picked.
+        want[0] = Some(false);
+        assert!(!Density(0).passes(&s, &want) && Density(2).passes(&s, &want));
+    }
+
+    #[test]
     fn names_the_wiki_examples() {
         assert_eq!(names("G-R-G-R-G-R"), ["Trills"]);
+        // The same step twice among ladders (Prevail), or in passing, isn't a trill.
+        assert_eq!(names("R-G-O-B-Y-R-B-Y-R-G-R-G-Y-R-B-Y-O-B-O-B-Y-R-B-Y-R-G"), ["Ladders", "Sweeps"]);
+        assert!(names("O-Y-R-Y-R-O").is_empty());
+        // Five notes are, and one that moves up is trills, not a castle.
+        assert_eq!(names("Y-R-Y-R-Y"), ["Trills"]);
+        assert_eq!(names("G-R-G-R-G-Y-G-Y-G-B-G-B"), ["Trills"]);
         assert_eq!(names("Y-R-G-Y-R-G-Y-R-G"), ["Triplets"]);
         assert_eq!(names("R-G-Y-R-B-Y-O-B"), ["Ladders"]);
         assert_eq!(names("R-Y-B-Y-R-Y-B-Y-R"), ["Zigs"]);
@@ -490,9 +680,27 @@ mod tests {
         assert_eq!(names("R-G-Y-G-B-G-O-G"), ["Castles"]);
         assert_eq!(names("G-R-G-Y-G-R-G-B"), ["Castles"]);
         assert_eq!(names("Y-O-R-O-G-O-B-O"), ["Walls"]);
+        // Trills after one another aren't walls or castles where they meet.
+        assert_eq!(names("O-Y-O-Y-O-Y-B-R-B-R-B-R-Y-G-Y-G-Y-G"), ["Trills"]);
+        assert_eq!(names("G-Y-G-Y-G-Y-G-B-Y-O"), ["Trills"]);
+        // Nor where one ends on another fret (Arpeggios From Hell), or starts on one.
+        assert_eq!(names("B-O-B-O-B-O-B-O-G-O-B"), ["Trills"]);
+        assert_eq!(names("R-G-Y-G-R-G-R-G-R-G"), ["Trills"]);
+        // A trill into a whole castle is both.
+        assert_eq!(names("G-R-G-R-G-R-G-Y-G-B-G-O"), ["Castles", "Trills"]);
         // Sweeps looping, climbing on, and going down.
         assert_eq!(names("G-R-Y-R-Y-B-G-R-Y-R-Y-B"), ["Sweeps"]);
         assert_eq!(names("G-R-Y-R-Y-B-Y-B-O"), ["Sweeps"]);
         assert_eq!(names("O-B-Y-B-Y-R-Y-R-G"), ["Sweeps"]);
+        // A step more in the middle (The Drug in Me Is You); any longer and it's a trill.
+        assert_eq!(names("R-Y-B-Y-B-Y-B-O"), ["Sweeps"]);
+        assert_eq!(names("R-Y-B-Y-B-Y-B-Y-B-O"), ["Trills"]);
+        // Two-note steps that jump about; not when they climb evenly, nor as quads.
+        assert_eq!(names("R-G-O-B-Y-R-B-Y-R-G-O-B"), ["Sweeps"]);
+        assert_eq!(names("R-G-Y-R-B-Y-O-B-R-G-Y-R-B-Y-O-B"), ["Ladders"]);
+        assert_eq!(names("O-B-Y-R-O-B-Y-R-O-B-Y-R"), ["Quads"]);
+        // A trill (or triplets) that runs into a sweep still is one.
+        assert_eq!(names("B-Y-R-B-Y-R-B-Y-R-G-O-B-Y-R"), ["Sweeps", "Triplets"]);
+        assert_eq!(names("G-R-G-R-G-R-G-R-Y-R-Y-B"), ["Sweeps", "Trills"]);
     }
 }

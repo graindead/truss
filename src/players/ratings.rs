@@ -392,6 +392,7 @@ mod tests {
             spread: 0.25,
             length_ms: 200_000,
             patterns: None,
+            patterns_version: 0,
         };
         let find = |name: &str, d: f64| {
             let rs = Ratings::new(vec![Rating { shift: 0.5, ..rating("Song", 200_000, 9.0) }]).with_local([(HASH.to_string(), track(d))].into());

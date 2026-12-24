@@ -28,6 +28,9 @@ pub struct Track {
     pub hashes: Vec<String>,
 }
 
+/// A board Truss reads: whose, and whether runs faster than normal are left out.
+pub type Which = (Track, bool);
+
 /// Where a chart's hashes stand.
 #[derive(Debug, Clone)]
 pub enum Hashes {
@@ -187,13 +190,13 @@ pub fn tracks(c: &Chart, computed: Option<&Computed>) -> Vec<Track> {
     out
 }
 
-/// The top 50 scores at any speed, from the first of the track's hashes that has any. The server
+/// The top 50 scores at any speed (or, with `no_sped_up`, at normal speed or slower), from the first of the track's hashes that has any. The server
 /// lists a player once for each speed, but not for a run they've beaten at that speed or a faster
 /// one.
-pub async fn top(track: Track) -> Result<Board, String> {
+pub async fn top((track, no_sped_up): Which) -> Result<Board, String> {
     let mut last = Ok(Board::default());
     for hash in &track.hashes {
-        last = top_for(hash, &track).await;
+        last = top_for(hash, &track, no_sped_up).await;
         if last.as_ref().is_ok_and(|b| !b.scores.is_empty()) {
             break;
         }
@@ -201,9 +204,12 @@ pub async fn top(track: Track) -> Result<Board, String> {
     last
 }
 
-async fn top_for(hash: &str, track: &Track) -> Result<Board, String> {
+async fn top_for(hash: &str, track: &Track, no_sped_up: bool) -> Result<Board, String> {
     let mut q = open_chl_api::ScoresQuery::track(hash, &track.instrument, &track.difficulty).top(TOP).sort("score");
     (q.min_speed, q.max_speed) = ANY_SPEED;
+    if no_sped_up {
+        q.max_speed = Some(100);
+    }
     let r = ch_api().scores(&q).await?;
     let page = r
         .top
@@ -240,17 +246,21 @@ mod tests {
     #[tokio::test]
     #[ignore = "network"]
     async fn live_top() {
-        let b = top(Track {
+        let track = Track {
             instrument: "guitar".into(),
             difficulty: "expert".into(),
             hashes: vec!["-Nku724NgARbyAgbfSHvqhPBeskhr5rF-m_FTuv9B5s".into()],
-        })
-        .await
-        .unwrap();
+        };
+        let b = top((track.clone(), false)).await.unwrap();
         assert!(!b.scores.is_empty());
         assert_eq!(b.scores[0].placement, Some(1));
         assert!(b.scores.windows(2).all(|w| w[0].total_score >= w[1].total_score));
         assert!(b.page.unwrap().contains("/scores/"));
+        // Without the sped up ones: others in their places, numbered from 1 again.
+        let normal = top((track, true)).await.unwrap();
+        println!("TOP sped up: {} of {}, then {} of {}", b.scores.iter().filter(|s| s.speed > 100).count(), b.scores.len(), normal.scores.iter().filter(|s| s.speed > 100).count(), normal.scores.len());
+        assert!(!normal.scores.is_empty() && normal.scores.iter().all(|s| s.speed <= 100));
+        assert_eq!(normal.scores[0].placement, Some(1));
     }
 
     #[test]
@@ -310,7 +320,7 @@ mod tests {
         let cp = found.expect("couldn't read the .sng");
         let (_, _, h) = cp.tracks.iter().find(|(i, d, _)| i == "guitar" && d == "expert").unwrap();
         assert_eq!(h, "t7PGaIlqeeI0vrzQWVRTS77VVvRS1UDF3vBPGfBXiTM");
-        let b = top(Track { instrument: "guitar".into(), difficulty: "expert".into(), hashes: vec![h.clone()] }).await.unwrap();
+        let b = top((Track { instrument: "guitar".into(), difficulty: "expert".into(), hashes: vec![h.clone()] }, false)).await.unwrap();
         assert!(!b.scores.is_empty());
     }
 }

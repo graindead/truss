@@ -170,7 +170,7 @@ fn cache_file() -> Option<std::path::PathBuf> {
 }
 
 fn patterns_file() -> Option<std::path::PathBuf> {
-    crate::settings::cache_dir().map(|d| d.join("note-patterns.json"))
+    crate::settings::cache_dir().map(|d| d.join(format!("note-patterns-v{}.json", crate::patterns::VERSION)))
 }
 
 impl App {

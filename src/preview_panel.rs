@@ -3,6 +3,7 @@
 use crate::api::Chart;
 use crate::audio::Player;
 use crate::chart::{self, InstrumentType, instrument_type};
+use crate::patterns::{Pattern, Stretch};
 use crate::preview::{Highway, LoadEvent, Loaded, RenderTrack, load, prepare_track};
 use crate::textures::TextureSet;
 use iced::widget::{button, canvas, center, column, container, pick_list, progress_bar, row, slider, text};
@@ -56,6 +57,8 @@ pub enum Msg {
     /// Opens or closes the section list.
     ToggleSections,
     ToggleLoop,
+    /// The next (or the previous) place the pattern being looped is at.
+    NextStretch(bool),
     Speed(SpeedChoice),
 }
 
@@ -89,6 +92,15 @@ const SPEEDS: [u32; 11] = [100, 95, 90, 85, 80, 75, 70, 65, 60, 55, 50];
 /// How long before a section it starts when gone to (or looped back to), so its first notes
 /// come in from up the highway.
 const SECTION_LEAD_MS: f64 = 1000.0;
+/// How long a looped pattern plays on for after its last note.
+const PATTERN_TAIL_MS: f64 = 300.0;
+
+/// A note pattern being looped: everywhere it is in the chart, and which of those is playing.
+struct Looped {
+    pattern: Pattern,
+    stretches: Vec<Stretch>,
+    at: usize,
+}
 
 pub struct Panel {
     pub md5: String,
@@ -109,6 +121,10 @@ pub struct Panel {
     load_handle: iced::task::Handle,
     /// The section being looped: (start, end) in chart ms.
     looping: Option<(f64, f64)>,
+    /// When that's a note pattern instead.
+    pattern: Option<Looped>,
+    /// A pattern to loop once the chart is loaded.
+    wanted: Option<Pattern>,
     /// The section list is open (a drop-down from its button).
     sections_open: bool,
 }
@@ -154,9 +170,43 @@ impl Panel {
             pref_difficulty,
             load_handle,
             looping: None,
+            pattern: None,
+            wanted: None,
             sections_open: false,
         };
         (panel, Task::batch([load_task, tex]))
+    }
+
+    /// Goes to where the chart (its Expert guitar, which patterns are of) has the most of `p` in
+    /// one place, and loops that. Before the chart is loaded: as soon as it is.
+    pub fn show_pattern(&mut self, p: Pattern) -> Task<Msg> {
+        let Some(l) = &self.loaded else {
+            self.wanted = Some(p);
+            return Task::none();
+        };
+        let track = l.parsed.tracks.iter().find(|t| (t.instrument, t.difficulty) == ("guitar", "expert"));
+        let stretches = track.map(|t| crate::patterns::stretches(t, p)).unwrap_or_default();
+        // The first of the longest.
+        let Some(at) = (0..stretches.len()).rev().max_by_key(|i| stretches[*i].notes) else { return Task::none() };
+        self.pattern = Some(Looped { pattern: p, stretches, at });
+        let task = self.select("guitar", "expert");
+        self.loop_stretch();
+        task
+    }
+
+    /// The pattern being looped (or about to be).
+    pub fn pattern(&self) -> Option<Pattern> {
+        self.pattern.as_ref().map(|l| l.pattern).or(self.wanted)
+    }
+
+    fn loop_stretch(&mut self) {
+        let Some(s) = self.pattern.as_ref().and_then(|l| l.stretches.get(l.at)).copied() else { return };
+        self.looping = Some((s.start, s.end + PATTERN_TAIL_MS));
+        self.scrub = None;
+        if let Some(p) = self.player() {
+            p.seek((s.start - SECTION_LEAD_MS).max(0.0));
+            p.play();
+        }
     }
 
     fn player(&self) -> Option<&Player> {
@@ -229,12 +279,15 @@ impl Panel {
                     })
                     .map(|(_, d)| *d)
                     .unwrap_or("expert");
-                let task = self.select(instr, diff);
+                let mut task = self.select(instr, diff);
                 self.status = Status::Ready;
                 self.anim_origin = Instant::now();
                 self.apply_volume();
                 if let Some(p) = self.player() {
                     p.play();
+                }
+                if let Some(p) = self.wanted.take() {
+                    task = Task::batch([task, self.show_pattern(p)]);
                 }
                 return (task, false);
             }
@@ -316,9 +369,19 @@ impl Panel {
                     if self.looping.is_some() {
                         self.looping = Some((start, end));
                     }
+                    self.pattern = None;
+                }
+            }
+            Msg::NextStretch(next) => {
+                if let Some(l) = &mut self.pattern {
+                    let n = l.stretches.len();
+                    l.at = (l.at + if next { 1 } else { n - 1 }) % n;
+                    self.loop_stretch();
                 }
             }
             Msg::ToggleLoop => {
+                self.pattern = None;
+                self.wanted = None;
                 self.looping = match self.looping {
                     Some(_) => None,
                     None => self.current_section().map(|i| self.sections()[i]),
@@ -393,6 +456,17 @@ impl Panel {
         container(list).width(Length::Fill).padding(4).style(crate::style::panel_solid).into()
     }
 
+    /// The pattern being looped, and which place in the chart this is of all it's in.
+    fn pattern_row(&self) -> Option<Element<'_, Msg>> {
+        let l = self.pattern.as_ref()?;
+        let step = |label: &'static str, next: bool| {
+            button(text(label).size(12)).padding([4, 10]).style(crate::style::secondary).on_press_maybe((l.stretches.len() > 1).then_some(Msg::NextStretch(next)))
+        };
+        let name = text(l.pattern.name()).size(13).font(crate::BOLD).width(Length::Fill);
+        let place = text(format!("{} of {}", l.at + 1, l.stretches.len())).size(12).style(crate::style::muted_text);
+        Some(row![name, place, step("‹", false), step("›", true)].spacing(8).align_y(Alignment::Center).into())
+    }
+
     /// The practice row: sections, loop, and speed.
     fn practice_row(&self) -> Option<Element<'_, Msg>> {
         let player = self.player()?;
@@ -427,6 +501,9 @@ impl Panel {
                     .style(if looping { button::primary } else { crate::style::secondary })
                     .on_press(Msg::ToggleLoop),
             );
+        } else if self.pattern.is_some() {
+            r = r.push(iced::widget::space().width(Length::Fill));
+            r = r.push(button(text("Looping").size(12)).padding([4, 8]).style(button::primary).on_press(Msg::ToggleLoop));
         } else {
             r = r.push(text("No sections").size(12).width(Length::Fill));
         }
@@ -529,6 +606,7 @@ impl Panel {
                     .spacing(8)
                     .align_y(Alignment::Center),
                 ]
+                .extend(self.pattern_row())
                 .extend(self.practice_row())
                 .spacing(6)
                 .into()

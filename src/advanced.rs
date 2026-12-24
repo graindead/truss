@@ -83,14 +83,15 @@ pub struct FwFilter {
     /// Drums: kick speed (0 any, 1 light, 2 medium, 3 heavy), and the double-kick tier.
     pub kicks: usize,
     pub tier_2x: (Option<u32>, Option<u32>),
-    /// 5-fret: note patterns the chart must be full of (enough to show the tag), or must not
-    /// be, in `Pattern::ALL` order.
+    /// 5-fret: note patterns the chart must have, or must not, in `Pattern::ALL` order.
     pub patterns: [Option<bool>; crate::patterns::COUNT],
+    /// …and how much of them.
+    pub density: crate::patterns::Density,
 }
 
 impl FwFilter {
     pub fn tier_only(instrument: &'static str, min: Option<u32>, max: Option<u32>) -> Self {
-        Self { instrument, min, max, vs_listed: 0, margin: 1, moves: 0, shape: 0, kicks: 0, tier_2x: (None, None), patterns: [None; crate::patterns::COUNT] }
+        Self { instrument, min, max, vs_listed: 0, margin: 1, moves: 0, shape: 0, kicks: 0, tier_2x: (None, None), patterns: [None; crate::patterns::COUNT], density: Default::default() }
     }
 
     /// Whether a chart's pattern shares for `instrument` (None: it has no such track) pass.
@@ -99,12 +100,12 @@ impl FwFilter {
             return true;
         }
         let Some(s) = shares else { return false };
-        self.patterns.iter().enumerate().all(|(k, want)| want.is_none_or(|w| crate::patterns::tagged(s, k) == w))
+        self.density.passes(s, &self.patterns)
     }
 
     /// Only patterns are picked (a chart's Fretwork rating isn't needed).
     pub fn patterns_only(&self) -> bool {
-        self.has_patterns() && *self == Self { patterns: self.patterns, ..Self::tier_only(self.instrument, None, None) }
+        self.has_patterns() && *self == Self { patterns: self.patterns, density: self.density, ..Self::tier_only(self.instrument, None, None) }
     }
 
     /// Any pattern is picked.
@@ -185,6 +186,7 @@ pub struct AdvancedForm {
     fw_kicks: usize,
     fw_2x: (String, String),
     fw_patterns: [Option<bool>; crate::patterns::COUNT],
+    fw_density: crate::patterns::Density,
     pub error: Option<String>,
     /// Your level (a Fretwork tier, guitar), once Truss knows it from your scores and library;
     /// the "my level" pill sets the tier range to it.
@@ -209,6 +211,7 @@ pub enum Msg {
     FwShape(Choice),
     FwKicks(Choice),
     CyclePattern(usize),
+    PatternDensity(crate::patterns::Density),
     /// Double-kick tier: (is it the max, text)
     Fw2x(bool, String),
     /// The "my level" pill: the tier range set to your level (again: cleared).
@@ -236,6 +239,7 @@ impl AdvancedForm {
             Msg::FwShape(c) => self.fw_shape = c.1,
             Msg::FwKicks(c) => self.fw_kicks = c.1,
             Msg::CyclePattern(i) => self.fw_patterns[i] = cycle(self.fw_patterns[i]),
+            Msg::PatternDensity(d) => self.fw_density = d,
             Msg::Fw2x(is_max, v) => {
                 if is_max { self.fw_2x.1 = v } else { self.fw_2x.0 = v }
             }
@@ -333,6 +337,8 @@ impl AdvancedForm {
             kicks,
             tier_2x,
             patterns,
+            // Alone it asks for nothing.
+            density: if patterns.iter().any(Option::is_some) { self.fw_density } else { Default::default() },
         };
         let any = f != FwFilter::tier_only(f.instrument, None, None);
         Ok(any.then_some(f))
@@ -573,7 +579,7 @@ impl AdvancedForm {
             iced::widget::tooltip::Position::Top,
         );
         let flags = flags.push(no_fc);
-        // Note patterns (5-fret): the same pills, for the charts that get a pattern's tag.
+        // Note patterns (5-fret): the same pills, and how much of the picked ones.
         let pattern_pills = (!drums).then(|| {
             let pills = crate::patterns::Pattern::ALL.iter().enumerate().fold(row![].spacing(6), |r, (i, p)| {
                 let state = self.fw_patterns[i];
@@ -587,7 +593,7 @@ impl AdvancedForm {
             row![
                 iced::widget::tooltip(
                     row![heading("Patterns"), hint("ⓘ")].spacing(4).align_y(Alignment::Center),
-                    container(text("Charts full of a note pattern: the ones that get its tag. Click to cycle: any → must have → must not have. Fretwork instrument.").size(12))
+                    container(text("Charts with a note pattern in them. Click to cycle: any → must have → must not have. Fretwork instrument.").size(12))
                         .padding([6, 10])
                         .max_width(300)
                         .style(crate::style::panel_solid),
@@ -595,6 +601,9 @@ impl AdvancedForm {
                 ),
                 pills.width(Length::Fill).wrap().vertical_spacing(6),
             ]
+            .push(self.fw_patterns.iter().any(Option::is_some).then(|| {
+                pick_list(crate::patterns::Density::ALL, Some(self.fw_density), Msg::PatternDensity).text_size(12).padding([4, 10])
+            }))
             .spacing(12)
             .align_y(Alignment::Center)
         });
@@ -737,9 +746,14 @@ mod tests {
         f.update(Msg::CyclePattern(0));
         f.update(Msg::CyclePattern(10));
         let fw = f.fretwork_filter().unwrap().unwrap();
-        s[10] = 0.01;
         assert!(!fw.accepts_patterns(Some(&s)));
-        s[10] = 0.1;
+        s[10] = 0.01;
+        assert!(fw.accepts_patterns(Some(&s)));
+        // And at least this much of them.
+        f.update(Msg::PatternDensity(crate::patterns::Density(5)));
+        let fw = f.fretwork_filter().unwrap().unwrap();
+        assert!(!fw.accepts_patterns(Some(&s)) && fw.patterns_only());
+        s[10] = 0.05;
         assert!(fw.accepts_patterns(Some(&s)));
         // Not on drums.
         f.update(Msg::FwInstrument(FwInstrument(2)));
