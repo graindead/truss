@@ -188,6 +188,7 @@ pub enum Msg {
     Filter(Filter),
     /// A pattern pill: any → must have → must not have.
     CyclePattern(usize),
+    PatternDensity(crate::patterns::Density),
     Kind(KindOpt),
     SortPicked(SortBy),
     Toggle(usize),
@@ -291,9 +292,10 @@ pub struct Page {
     /// tracks are only read again when the search changes.
     hash_hits: Option<(String, std::collections::HashSet<String>)>,
     filter: Option<Filter>,
-    /// Note patterns a chart's lead guitar must (or mustn't) get the tag of, in `Pattern::ALL`
-    /// order; on top of `filter`.
+    /// Note patterns a chart's lead guitar must (or mustn't) have, in `Pattern::ALL` order, and
+    /// how much of them; on top of `filter`.
     patterns: [Option<bool>; crate::patterns::COUNT],
+    density: crate::patterns::Density,
     kind: Option<ChartType>,
     sort: Option<SortBy>,
     selected: BTreeSet<PathBuf>,
@@ -447,7 +449,7 @@ impl Page {
         if self.patterns.iter().any(Option::is_some) {
             let s = cx.patterns.zip(c.chart_hash.as_deref()).and_then(|(p, h)| p.get(h));
             let Some(s) = s else { return false };
-            if !self.patterns.iter().enumerate().all(|(k, want)| want.is_none_or(|w| crate::patterns::tagged(s, k) == w)) {
+            if !self.density.passes(s, &self.patterns) {
                 return false;
             }
         }
@@ -571,6 +573,10 @@ impl Page {
             }
             Msg::CyclePattern(k) => {
                 self.patterns[k] = crate::advanced::cycle(self.patterns[k]);
+                self.apply(cx);
+            }
+            Msg::PatternDensity(d) => {
+                self.density = d;
                 self.apply(cx);
             }
             Msg::Kind(k) => {
@@ -857,7 +863,7 @@ impl Page {
         .wrap()
         .vertical_spacing(12);
         // Note patterns (lead guitar), like Browse's: each pill cycles any → must → must not.
-        let patterns = crate::patterns::Pattern::ALL
+        let mut patterns: Vec<Element<'a, Msg>> = crate::patterns::Pattern::ALL
             .iter()
             .enumerate()
             .map(|(k, p)| {
@@ -869,6 +875,15 @@ impl Page {
                 .into()
             })
             .collect();
+        if self.patterns.iter().any(Option::is_some) {
+            patterns.push(
+                pick_list(crate::patterns::Density::ALL, Some(self.density), Msg::PatternDensity)
+                    .padding([3, 10])
+                    .text_size(12)
+                    .style(crate::style::quiet_pick_list)
+                    .into(),
+            );
+        }
         // While charts are being read for their patterns (the pills only find charts read so far).
         let reading = cx.rating.filter(|(_, total)| *total > 0).map(|(done, total)| {
             let f = done as f32 / total as f32;
@@ -897,7 +912,8 @@ impl Page {
         }
         for (k, want) in self.patterns.iter().enumerate() {
             if let Some(w) = want {
-                chips.push(chip(crate::patterns::Pattern::ALL[k].name().to_lowercase(), *w, Msg::ClearPattern(k)));
+                let amount = if self.density.0 > 0 { format!(" {}%+", self.density.0) } else { String::new() };
+                chips.push(chip(crate::patterns::Pattern::ALL[k].name().to_lowercase() + &amount, *w, Msg::ClearPattern(k)));
             }
         }
         if filter == Some(Filter::AlmostFc) {

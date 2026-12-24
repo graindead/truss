@@ -30,6 +30,9 @@ pub struct TrackRating {
     /// patterns were, which are read again for them.
     #[serde(default)]
     pub patterns: Option<Vec<f32>>,
+    /// The `patterns::VERSION` they were found with; charts kept with another are read again.
+    #[serde(default)]
+    pub patterns_version: u32,
 }
 
 /// Chart file hash -> its rated Expert tracks, or none if it can't be read.
@@ -56,7 +59,7 @@ fn patterns(r: &Rated) -> Patterns {
 
 /// Whether a chart's kept reading is complete: unreadable, or every 5-fret track has its patterns.
 fn complete(t: &Option<Vec<TrackRating>>) -> bool {
-    t.as_ref().is_none_or(|v| v.iter().all(|x| x.instrument == "drums" || x.patterns.as_ref().is_some_and(|p| p.len() == crate::patterns::COUNT + 1)))
+    t.as_ref().is_none_or(|v| v.iter().all(|x| x.instrument == "drums" || (x.patterns_version == crate::patterns::VERSION && x.patterns.as_ref().is_some_and(|p| p.len() == crate::patterns::COUNT + 1))))
 }
 
 /// Charts rated between progress updates…
@@ -121,6 +124,7 @@ fn rated(c: &LocalChart) -> Option<Vec<TrackRating>> {
                 spread: r.spread,
                 length_ms: last.max(0.0) as u32,
                 patterns: patterns.map(|p| p.to_vec()),
+                patterns_version: crate::patterns::VERSION,
             })
             .collect(),
     )

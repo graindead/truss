@@ -274,15 +274,28 @@ impl App {
             return Task::none();
         }
         let Some(track) = self.board_track(c) else { return Task::none() };
-        match self.boards.get(&track) {
+        let which = (track, self.settings.hide_sped_up);
+        match self.boards.get(&which) {
             Some(Ok(_)) => return Task::none(),
             // Failed before: try again.
             Some(Err(_)) => {
-                self.boards.remove(&track);
+                self.boards.remove(&which);
             }
             None => {}
         }
-        Task::perform(leaderboard::top(track.clone()), move |r| Message::LeaderboardLoaded(track.clone(), r))
+        Task::perform(leaderboard::top(which.clone()), move |r| Message::LeaderboardLoaded(which.clone(), r))
+    }
+
+    /// Leaves sped up runs out of the leaderboards, or puts them back.
+    pub fn sped_up_box(&self) -> Element<'_, Message> {
+        iced::widget::checkbox(self.settings.hide_sped_up)
+            .label("Hide sped up runs")
+            .size(14)
+            .spacing(6)
+            .text_size(12)
+            .style(style::visible_checkbox)
+            .on_toggle(Message::HideSpedUp)
+            .into()
     }
 
     pub fn leaderboard_section(&self, c: &Chart) -> Element<'_, Message> {
@@ -362,7 +375,9 @@ impl App {
             .spacing(6),
         );
 
-        let board = match self.boards.get(&current) {
+        col = col.push(self.sped_up_box());
+
+        let board = match self.boards.get(&(current.clone(), self.settings.hide_sped_up)) {
             None => return col.push(text("Loading scores…").size(12).style(muted)).into(),
             Some(Err(e)) => {
                 return col
@@ -378,7 +393,8 @@ impl App {
             Some(Ok(b)) => b,
         };
         if board.scores.is_empty() {
-            return col.push(text("No scores yet for this chart version.").size(12).style(muted)).into();
+            let none = if self.settings.hide_sped_up { "No scores at normal speed yet." } else { "No scores yet for this chart version." };
+            return col.push(text(none).size(12).style(muted)).into();
         }
 
         col.push(self.board_body(board, None, boxed)).into()

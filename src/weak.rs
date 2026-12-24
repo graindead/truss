@@ -118,7 +118,11 @@ fn notes_of(p: &Play, tracks: &[crate::chart::Track]) -> Option<Vec<(patterns::N
     let (instrument, difficulty) = part(p)?;
     let t = tracks.iter().find(|t| t.instrument == instrument && t.difficulty == difficulty)?;
     let missed: HashSet<i64> = p.missed_ticks.as_ref()?.iter().copied().collect();
-    let mut notes = patterns::by_note(t, p.speed);
+    let mut notes = patterns::by_note(t);
+    // As fast as they came by.
+    for n in &mut notes {
+        n.ms *= 100.0 / f64::from(p.speed.max(1));
+    }
     let known = notes.iter().filter(|n| missed.contains(&n.tick)).count();
     if notes.len() != p.notes() as usize || known != missed.len() {
         return None;
@@ -270,8 +274,8 @@ pub enum Msg {
     /// A name switched on or off.
     Name(String),
     Pick(Pattern),
-    /// Open a chart in the Library.
-    Open(PathBuf),
+    /// Open a chart in the Library, at the pattern.
+    Open(PathBuf, Pattern),
 }
 
 #[derive(Default)]
@@ -347,7 +351,7 @@ impl Page {
                     return self.refresh(cx);
                 }
             }
-            Msg::Open(_) | Msg::Name(_) | Msg::Tick => {}
+            Msg::Open(..) | Msg::Name(_) | Msg::Tick => {}
             Msg::Pick(p) => self.pick = Some(p),
         }
         iced::Task::none()
@@ -496,25 +500,25 @@ fn speed_table<'a>(p: &'a Player) -> Element<'a, Msg> {
     column![heading("Single notes by speed"), panel(container(rows).padding([4, 8]))].spacing(8).into()
 }
 
-/// A chart to click, with a number beside it.
-fn chart_row<'a>(c: &LocalChart, note: String) -> Element<'a, Msg> {
+/// A chart to click (for where `p` is in it), with a number beside it.
+fn chart_row<'a>(c: &LocalChart, p: Pattern, note: String) -> Element<'a, Msg> {
     let line = |s: &str, size: u32| text(crate::api::strip_tags(s)).size(size).wrapping(text::Wrapping::None);
     let about = column![line(&c.name, 14), line(&c.artist, 11).style(style::muted_text)].spacing(1);
     let r = row![container(about).width(Length::Fill).clip(true), text(note).size(12).wrapping(text::Wrapping::None).style(style::muted_text)]
         .spacing(10)
         .align_y(Alignment::Center);
-    button(r).padding([5, 8]).width(Length::Fill).style(style::row_button(false, false)).on_press(Msg::Open(c.path.clone())).into()
+    button(r).padding([5, 8]).width(Length::Fill).style(style::row_button(false, false)).on_press(Msg::Open(c.path.clone(), p)).into()
 }
 
 /// Where the picked pattern was missed most, and charts to practice it on.
 fn charts_of<'a>(s: &Spot, cx: &Ctx<'a>) -> Element<'a, Msg> {
     let name = s.pattern.name();
-    let missed = s.charts.iter().filter(|c| c.missed > 0).take(LISTED).map(|c| chart_row(&c.chart, format!("{} of {}", c.missed, c.notes)));
+    let missed = s.charts.iter().filter(|c| c.missed > 0).take(LISTED).map(|c| chart_row(&c.chart, s.pattern, format!("{} of {}", c.missed, c.notes)));
     let missed = column![heading(format!("{name} missed in")), panel(column(missed))].spacing(8);
     let practice: Option<Element<'a, Msg>> = match cx.tiers.zip(cx.patterns) {
         Some((tiers, shares)) => {
             let found = practice(s, cx.catalog, tiers, shares);
-            let rows = found.iter().map(|&(i, tier, share)| chart_row(&cx.catalog[i], format!("Tier {tier}  ·  {:.0}%", share * 100.0)));
+            let rows = found.iter().map(|&(i, tier, share)| chart_row(&cx.catalog[i], s.pattern, format!("Tier {tier}  ·  {:.0}%", share * 100.0)));
             (!found.is_empty()).then(|| panel(column(rows)))
         }
         None => Some(muted("Rating your library…", 13)),
@@ -577,6 +581,9 @@ mod tests {
         // Played faster, the notes are closer together.
         let faster = Play { speed: 200, ..play(12, &[]) };
         assert_eq!(notes_of(&faster, &t).unwrap()[1].0.ms, 50.0);
+        // Their patterns are still those at normal speed.
+        let patterns = |p: &Play| notes_of(p, &t).unwrap().iter().map(|n| n.0.patterns).collect::<Vec<_>>();
+        assert_eq!(patterns(&faster), patterns(&play(12, &[])));
     }
 
     #[test]
