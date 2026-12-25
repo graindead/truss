@@ -1,7 +1,8 @@
 //! Where you miss notes: how many you hit in each section of a song, from the results Clone Hero
 //! writes after every play (scorestats.json). It only holds the last play, so each is copied
 //! into Truss's own data as it appears. The FST mod keeps the ones Truss wasn't open for, in
-//! `FST.plays` next to the game. Both files are only read.
+//! `FST.plays`, in its `FST` folder next to the game (up to v2.3.0, right next to the game). These
+//! files are only read.
 
 use crate::{App, Message, style};
 use iced::widget::{column, container, pick_list, row, space, text};
@@ -413,7 +414,7 @@ impl Watch {
         }
         self.looks = self.looks.wrapping_add(1);
         let mut new = Vec::new();
-        let files = |d: &PathBuf| [(d.join("FST.plays"), true), (d.join("scorestats.json"), false)];
+        let files = |d: &PathBuf| [(d.join(crate::fst::FOLDER).join("FST.plays"), true), (d.join("FST.plays"), true), (d.join("scorestats.json"), false)];
         for (p, many) in self.folders.iter().flat_map(files) {
             let Ok(m) = std::fs::metadata(&p) else { continue };
             let stamp = (m.len(), m.modified().ok());
@@ -721,6 +722,14 @@ mod tests {
         assert!(w.look());
         assert_eq!(locked(&w.store).plays.iter().map(|p| (p.at.as_str(), p.who.as_str())).collect::<Vec<_>>(), [("2026-12-01T10:00:00Z", "nick"), ("2026-12-02T10:00:00Z", "nick")]);
         assert!(!w.look());
+        // FST moves them into its own folder: the same plays aren't new, the next one is.
+        let own = dir.join(crate::fst::FOLDER);
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::rename(dir.join("FST.plays"), own.join("FST.plays")).unwrap();
+        assert!(!w.look());
+        std::fs::write(own.join("FST.plays"), format!("{a}\n{b}\n{}\n", line("2026-12-03T10:00:00Z"))).unwrap();
+        assert!(w.look());
+        assert_eq!(locked(&w.store).plays.len(), 3);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -3,7 +3,8 @@
 //! FST makes a named event, `Local\FST.Rescan`, while Clone Hero is running with it. Setting
 //! that event asks for a rescan, which FST treats like an F9 press (with all of F9's rules:
 //! main menu or song select offline, the lobby screen online, no scan already running).
-//! FST writes how it went to `FST.status` next to its dll, in Clone Hero's folder:
+//! FST writes how it went to `FST.status`, in the `FST` folder next to its dll (up to v2.3.0,
+//! right next to the dll), in Clone Hero's folder:
 //! `{"state": "idle|scanning|done|refused", "reason", "seconds", "at", "source", "version"}`.
 //! Nothing here goes over the network; the event only reaches programs in this Windows session.
 
@@ -149,15 +150,25 @@ fn running_game_folders() -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// `FST.status`: beside the running Clone Hero that has FST, else in the Clone Hero folder
+/// The folder FST keeps its files in, next to its dll. Up to v2.3.0 they were next to the dll.
+pub const FOLDER: &str = "FST";
+
+/// `FST.status` for the Clone Hero folder `ch`: the newer one, if an older FST has left one too.
+fn status_in(ch: &Path) -> PathBuf {
+    let written = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let (own, beside) = (ch.join(FOLDER).join("FST.status"), ch.join("FST.status"));
+    if written(&beside) > written(&own) { beside } else { own }
+}
+
+/// `FST.status`: from the running Clone Hero that has FST, else in the Clone Hero folder
 /// Truss knows (Settings > Clone Hero folder, or found automatically).
 pub fn status_path() -> Option<PathBuf> {
-    let has_fst = |d: &Path| d.join("winhttp.dll").is_file() || d.join("FST.status").is_file();
+    let has_fst = |d: &Path| d.join("winhttp.dll").is_file() || status_in(d).is_file();
     running_game_folders()
         .into_iter()
         .find(|d| has_fst(d))
         .or_else(crate::ch_sprites::find_install)
-        .map(|d| d.join("FST.status"))
+        .map(|d| status_in(&d))
 }
 
 /// Reads `FST.status`, if it was written after `since`.
@@ -222,7 +233,7 @@ pub fn installed(ch: &Path) -> Installed {
     if !is_fst(&bytes) {
         return Installed::Other;
     }
-    let version = std::fs::read_to_string(ch.join("FST.status"))
+    let version = std::fs::read_to_string(status_in(ch))
         .ok()
         .and_then(|t| serde_json::from_str::<Status>(t.trim_start_matches('\u{feff}')).ok())
         .map(|s| s.version)
@@ -357,8 +368,17 @@ pub async fn install(ch: PathBuf, chosen: Release) -> Result<String, String> {
     Ok(format!("{} FST v{}. It starts with Clone Hero.", if had { "Switched to" } else { "Installed" }, chosen.release.version))
 }
 
-/// Removes FST from Clone Hero's folder `ch`: its dll (only if it is FST's), and its log and
-/// status files, to the Recycle Bin.
+/// What removing FST takes out of Clone Hero's folder `ch`. The play history stays.
+fn own_files(ch: &Path) -> Vec<PathBuf> {
+    let written = ["FST.log", "FST.status", "FST.midcheck"];
+    std::iter::once(ch.join(DLL))
+        .chain([ch.join(FOLDER), ch.to_path_buf()].iter().flat_map(|d| written.map(|f| d.join(f))))
+        .filter(|p| p.is_file())
+        .collect()
+}
+
+/// Removes FST from Clone Hero's folder `ch`: its dll (only if it is FST's), and its log, status
+/// and self-check files, to the Recycle Bin.
 pub async fn remove(ch: PathBuf) -> Result<String, String> {
     if !matches!(installed(&ch), Installed::Fst { .. }) {
         return Err("FST isn't installed there.".into());
@@ -366,8 +386,9 @@ pub async fn remove(ch: PathBuf) -> Result<String, String> {
     if running_in(&ch) {
         return Err(CLOSE_FIRST.into());
     }
-    let files: Vec<PathBuf> = [DLL, "FST.log", "FST.status"].iter().map(|f| ch.join(f)).filter(|p| p.is_file()).collect();
-    crate::library::recycle(files).await.map_err(|e| format!("Couldn't remove FST: {e}"))?;
+    crate::library::recycle(own_files(&ch)).await.map_err(|e| format!("Couldn't remove FST: {e}"))?;
+    // Only goes if it's empty.
+    let _ = std::fs::remove_dir(ch.join(FOLDER));
     Ok("Removed FST (its files are in the Recycle Bin).".into())
 }
 
@@ -435,6 +456,30 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_fst_files_in_both_places() {
+        let dir = crate::test_dir().join("fst-folder");
+        let _ = std::fs::remove_dir_all(&dir);
+        let own = dir.join(FOLDER);
+        std::fs::create_dir_all(&own).unwrap();
+        assert_eq!(status_in(&dir), own.join("FST.status"), "neither yet");
+        let put = |p: PathBuf, ago: u64| {
+            let f = std::fs::File::create(p).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(ago)).unwrap();
+        };
+        put(dir.join("FST.status"), 20);
+        assert_eq!(status_in(&dir), dir.join("FST.status"), "FST up to v2.3.0");
+        put(own.join("FST.status"), 10);
+        assert_eq!(status_in(&dir), own.join("FST.status"));
+        put(dir.join("FST.status"), 5);
+        assert_eq!(status_in(&dir), dir.join("FST.status"), "went back to an older FST");
+        for p in [dir.join(DLL), dir.join("FST.ini"), dir.join("FST.plays"), own.join("FST.plays"), own.join("FST.log")] {
+            put(p, 0);
+        }
+        assert_eq!(own_files(&dir), [dir.join(DLL), own.join("FST.log"), own.join("FST.status"), dir.join("FST.status")]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
