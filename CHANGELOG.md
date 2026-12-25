@@ -3,6 +3,13 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.65
+
+- **FST:** the next FST version keeps its files in a folder of its own, `FST`, in Clone Hero's folder.
+  Truss reads the play history and rescan answers from there, and from the old place for FST v2.3.0
+  and older.
+- Removing FST also clears its files out of that folder. The play history stays.
+
 ## v0.1.64
 
 - **Leaderboards** have a box to hide sped up runs, in Browse, Library and Watched.
