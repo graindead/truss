@@ -302,8 +302,8 @@ pub struct PathTool {
     fst: bool,
     /// What the plays call the open chart (`Play::chart`), once it's been read.
     chart_id: Option<String>,
-    /// The picked play, or none (None in it). None: the latest.
-    pick: Option<Option<(String, usize)>>,
+    /// The picked play, if any.
+    pick: Option<(String, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -486,23 +486,22 @@ impl PathTool {
 
     /// The one to draw on it.
     fn wanted(&self, o: &Options) -> Option<&Play> {
-        match &self.pick {
-            Some(None) => None,
-            Some(Some((at, player))) => self.fitting(o).find(|p| p.at == *at && p.player == *player),
-            None => self.fitting(o).next(),
-        }
+        let (at, player) = self.pick.as_ref()?;
+        self.fitting(o).find(|p| p.at == *at && p.player == *player)
     }
 
     /// The plays kept, again after each new one. A new one of the path showing is drawn on it.
     pub fn plays(&mut self, plays: Arc<Plays>, fst: bool) -> Task<Msg> {
         let newest = |t: &Self| match &t.result {
-            Some(Ok(r)) => t.fitting(&r.opts).next().map(|p| p.at.clone()),
+            Some(Ok(r)) => t.fitting(&r.opts).next().map(|p| (p.at.clone(), p.player)),
             _ => None,
         };
         let before = newest(self);
         (self.plays, self.fst) = (plays, fst);
-        if newest(self) != before && self.pick != Some(None) {
-            self.pick = None;
+        let now = newest(self);
+        // With one picked, a new play takes its place.
+        if now.is_some() && now != before && self.pick.is_some() {
+            self.pick = now;
         }
         self.redraw()
     }
@@ -587,7 +586,7 @@ impl PathTool {
                 }
             }
             Msg::Play(c) => {
-                self.pick = Some(c.key);
+                self.pick = c.key;
                 return self.redraw();
             }
             Msg::Pick(c) => {
@@ -1029,23 +1028,20 @@ impl PathTool {
     fn play_view<'a>(&'a self, res: &'a Result_) -> Option<Element<'a, Msg>> {
         use crate::leaderboard_ui::thousands;
         let who: std::collections::HashSet<&str> = self.fitting(&res.opts).map(|p| p.who.as_str()).collect();
-        let mut choices: Vec<Choice> = self
-            .fitting(&res.opts)
-            .map(|p| {
-                let mut label = p.when();
-                if let Some(o) = &p.outcome {
-                    label += &format!("  ·  {}", thousands(o.score));
-                }
-                if who.len() > 1 && !p.who.is_empty() {
-                    label += &format!("  ·  {}", p.who);
-                }
-                Choice { key: Some((p.at.clone(), p.player)), label }
-            })
-            .collect();
-        if choices.is_empty() {
+        let mut choices = vec![Choice { key: None, label: "None".into() }];
+        choices.extend(self.fitting(&res.opts).map(|p| {
+            let mut label = p.when();
+            if let Some(o) = &p.outcome {
+                label += &format!("  ·  {}", thousands(o.score));
+            }
+            if who.len() > 1 && !p.who.is_empty() {
+                label += &format!("  ·  {}", p.who);
+            }
+            Choice { key: Some((p.at.clone(), p.player)), label }
+        }));
+        if choices.len() == 1 {
             return None;
         }
-        choices.push(Choice { key: None, label: "None".into() });
         let key = self.wanted(&res.opts).map(|p| (p.at.clone(), p.player));
         let now = choices.iter().find(|c| c.key == key).cloned();
         let muted = crate::style::muted_text;
@@ -1306,6 +1302,9 @@ mod tests {
         let _ = tool.update(Msg::Identified(Arc::new(crate::library::test_chart("Me", "Other", 0)), Some("AB".into())), &s);
         assert_eq!(wanted(&tool), None, "that was another chart");
         let _ = tool.update(Msg::Identified(chart, Some("AB".into())), &s);
+        assert_eq!(wanted(&tool), None, "none until one is picked");
+        let pick = |at: &str| Msg::Play(Choice { key: Some((at.into(), 0)), label: String::new() });
+        let _ = tool.update(pick("1"), &s);
         assert_eq!(wanted(&tool).as_deref(), Some("1"));
         // Drawn, unless it's no longer the one to draw.
         let drawn = |p: &Play| Arc::new(Result_::new(output(), Options::default(), Some(p), 1.0));
@@ -1321,7 +1320,7 @@ mod tests {
         assert!(tool.play_view(&r).is_some());
         // An older one picked, then a new play: the new one. With none picked, it stays none.
         let _ = tool.plays(plays(vec![play("2", None, &[]), first.clone()]), true);
-        let _ = tool.update(Msg::Play(Choice { key: Some(("1".into(), 0)), label: String::new() }), &s);
+        let _ = tool.update(pick("1"), &s);
         assert_eq!(wanted(&tool).as_deref(), Some("1"));
         let _ = tool.plays(plays(vec![play("3", None, &[]), play("2", None, &[]), first.clone()]), true);
         assert_eq!(wanted(&tool).as_deref(), Some("3"));
@@ -1362,6 +1361,7 @@ mod tests {
         tool.opts = opts.clone();
         tool.reset_inputs();
         let _ = tool.plays(Arc::new(Plays::from([("AB".to_string(), vec![play.clone()])])), true);
+        tool.pick = Some((play.at.clone(), play.player));
         tool.result = Some(Ok(Arc::new(Result_::new(output, opts, Some(&play), 0.4))));
         let s = Settings { chopt_tr: true, ..Default::default() };
         let theme = crate::themes::bridge_dark();

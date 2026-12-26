@@ -66,7 +66,7 @@ CHOpt-TR, Truss's own version with timing closer to Clone Hero v1.1's.
 CHOpt-TR also lists easier paths and what they cost, and where to activate after a missed phrase or
 activation. Early releases counts whammy twice where Star Power sustains overlap, and marks on the
 path where to let go (off by default).
-With FST, your latest solo play of the chart is drawn next to it.
+With FST, a solo play of the chart you pick is drawn next to it.
 
 **Library.** Shows which charts are missing album art, backgrounds, video or lyrics, finds
 duplicates and exact copies, and moves charts you don't want to the Recycle Bin.
