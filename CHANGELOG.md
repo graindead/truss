@@ -9,6 +9,8 @@ Each release's notes on GitHub are taken from its section here (see
   whammy still for a quarter of a second, letting go of one just before its end and then whammying
   again counts the rest of it twice. The path image marks when to stop, let go and start again, only
   where the path needs it.
+- **CHOpt-TR** counts a very short sustain as soon as its note is hit early, as the game does. A few
+  paths score a little more.
 
 ## v0.1.67
 

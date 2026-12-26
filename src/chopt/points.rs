@@ -152,12 +152,28 @@ fn append_note_points(
         is_sp_granting_note: is_sp_ender,
         is_unison_sp_granting_note: is_unison_sp_ender,
     });
+    let first_hold = out.len();
     let (min, max) = min_max_lengths(note);
     if min == max {
         append_sustain_points(out, note.position, min, resolution, time_map, engine);
     } else {
         for &l in note.lengths.iter().filter(|l| **l != ABSENT) {
             append_sustain_points(out, note.position, l, resolution, time_map, engine);
+        }
+    }
+    if engine.is_tr() {
+        // A sustain scores all that's left in its last quarter of a beat, so one shorter than that does
+        // as soon as its note is hit, or once it's that close to its end.
+        let hit = out[first_hold - 1];
+        let mut holds = out[first_hold..].iter_mut();
+        for &l in note.lengths.iter().filter(|l| **l > 0 && time_map.tick_to_beats(**l) <= engine.burst_size(resolution)) {
+            let Some(p) = holds.next() else { break };
+            let soonest = time_map.tick_to_beats(note.position + l) - engine.burst_size(resolution);
+            let from = |start: SpPosition| if start.beat < soonest { time_map.pos(soonest) } else { start };
+            (p.hit_window_start, p.max_sqz_hit_window_start, p.hit_window_end) = (from(hit.hit_window_start), from(hit.max_sqz_hit_window_start), hit.hit_window_end);
+            if min == max {
+                break;
+            }
         }
     }
 }

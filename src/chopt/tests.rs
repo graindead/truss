@@ -645,6 +645,23 @@ fn holding_the_whammy_still_counts_the_rest_twice() {
 }
 
 #[test]
+fn short_sustains_score_on_an_early_hit() {
+    // At 120 BPM a note can be hit 26.88 ticks early or late. The start and end of when the sustain scores, in ticks from the note.
+    let window = |version, length| {
+        let t = NoteTrack::new(vec![note(0), make_note(960, length, 0)], 192, false, false, 65, version);
+        let tm = SpTimeMap::new(TempoMap::default(), SpMode::Measure);
+        let points = super::points::PointSet::new(&t, &tm, &[], &PathingSettings::new(Engine::clone_hero(false, version))).points;
+        let hold = points.iter().find(|p| p.is_hold_point).unwrap();
+        [hold.hit_window_start, hold.hit_window_end].map(|p| (p.beat * 192.0 - 960.0).round() as i32)
+    };
+    // Not before its last quarter of a beat, 48 ticks from its end.
+    assert_eq!([10, 24, 40, 48].map(|l| window(Version::Tr, l)), [[-27, 27], [-24, 27], [-8, 27], [0, 27]]);
+    // A longer one scores a bit at a time.
+    assert_eq!(window(Version::Tr, 96), [7, 7]);
+    assert_eq!(window(Version::V1_19, 24), [0, 0]);
+}
+
+#[test]
 fn chopt_tr_leaves_short_sustains_out_of_the_base_score() {
     let base = |v| NoteTrack::new(vec![sus(0, 63), sus(192, 64)], 192, false, false, 65, v).base_score();
     assert_eq!((base(Version::V1_19), base(Version::Tr)), (100 + 17, 100 + 9));
