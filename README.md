@@ -63,6 +63,8 @@ charts in your library, the Library tab also graphs how hard each part of the so
 **Star Power paths.** CHOpt is built in (Tools > Pathing). Pick a chart and Truss draws the best Star
 Power path, matching CHOpt 1.19 (Clone Hero v1.1) or 1.13.2 (v1.0, and the 4080 tournament version), or with
 CHOpt-TR, Truss's own version with timing closer to Clone Hero v1.1's.
+CHOpt-TR also lists easier paths and what they cost, and where to activate after a missed phrase or
+activation.
 With FST, your latest solo play of the chart is drawn next to it.
 
 **Library.** Shows which charts are missing album art, backgrounds, video or lyrics, finds

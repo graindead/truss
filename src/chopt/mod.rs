@@ -15,6 +15,7 @@
 mod builder;
 pub mod draw;
 mod engine;
+mod more;
 mod optimiser;
 mod plan;
 mod points;
@@ -26,6 +27,7 @@ mod time;
 
 pub use builder::PathImage;
 pub use engine::Version;
+pub use more::{More, Slip, more};
 pub use plan::Plan;
 pub use song::{Difficulty, Instrument, Song};
 
@@ -91,38 +93,74 @@ pub fn load(notes: &[u8], is_midi: bool, ini: &[u8], version: Version) -> Result
     if is_midi { song::parse_midi(notes, &meta, version) } else { song::parse_chart(notes, &meta, version) }
 }
 
+/// A song made ready to look for paths in, with these options.
+struct Search {
+    song: Song,
+    tm: time::TempoMap,
+    time_map: time::SpTimeMap,
+    settings: points::PathingSettings,
+}
+
+impl Search {
+    fn new(mut song: Song, opts: &Options) -> Self {
+        let speed = (opts.speed.clamp(5, 5000) / 5 * 5) as i32;
+        song.speedup(speed);
+        let engine = engine::Engine { speed, ..engine::Engine::clone_hero(opts.precision, song.version) };
+        let mut settings = points::PathingSettings::new(engine);
+        settings.squeeze = squeeze(opts.squeeze);
+        // Independent of squeeze, as in CHOpt.
+        settings.early_whammy = opts.early_whammy.min(100) as f64 / 100.0;
+        settings.lazy_whammy = opts.lazy_whammy_ms as f64 / 1000.0;
+        settings.whammy_delay = opts.whammy_delay_ms as f64 / 1000.0;
+        settings.video_lag = opts.video_lag_ms.clamp(-200, 200) as f64 / 1000.0;
+        let tm = song.tempo_map.clone();
+        let time_map = time::SpTimeMap::new(tm.clone(), engine.sp_mode());
+        Search { song, tm, time_map, settings }
+    }
+
+    fn with_squeeze(&self, percent: u32) -> Self {
+        let mut settings = self.settings.clone();
+        settings.squeeze = squeeze(percent);
+        Search { song: self.song.clone(), tm: self.tm.clone(), time_map: self.time_map.clone(), settings }
+    }
+
+    fn process(&self, track: &song::NoteTrack) -> processed::ProcessedSong {
+        processed::ProcessedSong::new(track, &self.time_map, &[], &self.settings)
+    }
+
+    /// The best path that activates on each of `done`, and otherwise not before `from`.
+    fn path(&self, song: &processed::ProcessedSong, cancel: &AtomicBool, done: &[usize], from: usize) -> Option<processed::Path> {
+        let mut optimiser = optimiser::Optimiser::new(song, cancel, &self.settings);
+        (optimiser.done, optimiser.from) = (done.to_vec(), from);
+        optimiser.optimal_path()
+    }
+}
+
+fn squeeze(percent: u32) -> f64 {
+    (percent.min(100) as f64 / 100.0).max(0.001)
+}
+
 /// Finds the best path, by the rules the song was read for. `cancel` stops it early (returning an error).
-pub fn run(mut song: Song, opts: &Options, cancel: &AtomicBool) -> Result<Output, String> {
+pub fn run(song: Song, opts: &Options, cancel: &AtomicBool) -> Result<Output, String> {
     let Some(track) = song.tracks.get(&(opts.instrument, opts.difficulty)).cloned() else {
         return Err(format!("This chart has no {} {} part.", opts.difficulty, opts.instrument));
     };
-    let speed = (opts.speed.clamp(5, 5000) / 5 * 5) as i32;
-    song.speedup(speed);
-    let engine = engine::Engine { speed, ..engine::Engine::clone_hero(opts.precision, song.version) };
-    let mut settings = points::PathingSettings::new(engine);
-    settings.squeeze = (opts.squeeze.min(100) as f64 / 100.0).max(0.001);
-    // Independent of squeeze, as in CHOpt.
-    settings.early_whammy = opts.early_whammy.min(100) as f64 / 100.0;
-    settings.lazy_whammy = opts.lazy_whammy_ms as f64 / 1000.0;
-    settings.whammy_delay = opts.whammy_delay_ms as f64 / 1000.0;
-    settings.video_lag = opts.video_lag_ms.clamp(-200, 200) as f64 / 1000.0;
-
-    let tm = song.tempo_map.clone();
-    let time_map = time::SpTimeMap::new(tm.clone(), engine.sp_mode());
-    let mut image = PathImage::new(&song, &track, &format!("{} {}", opts.difficulty, opts.instrument), opts.lefty);
+    let search = Search::new(song, opts);
+    let Search { song, tm, time_map, .. } = &search;
+    let mut image = PathImage::new(song, &track, &format!("{} {}", opts.difficulty, opts.instrument), opts.lefty);
     image.set_activation_opacity(opts.activation_opacity);
-    let processed = processed::ProcessedSong::new(&track, &time_map, &[], &settings);
-    let optimiser = optimiser::Optimiser::new(&processed, cancel, &settings);
+    let processed = search.process(&track);
+    let optimiser = optimiser::Optimiser::new(&processed, cancel, &search.settings);
     let Some(path) = optimiser.optimal_path() else {
         return Err(if optimiser.gave_up() { "This chart has too many possible paths to look through." } else { "Cancelled" }.into());
     };
     let summary = processed.path_summary(&path);
-    image.add_sp_phrases(&track, &tm, &[]);
-    image.add_sp_acts(&processed.points, &tm, &path);
-    image.add_measure_values(&processed.points, &tm, &path);
-    image.add_sp_percent_values(&processed.sp_data, &time_map, &processed.points, &path, &processed);
+    image.add_sp_phrases(&track, tm, &[]);
+    image.add_sp_acts(&processed.points, tm, &path);
+    image.add_measure_values(&processed.points, tm, &path);
+    image.add_sp_percent_values(&processed.sp_data, time_map, &processed.points, &path, &processed);
     image.set_total_score(&processed, &path);
-    let plan = Plan::new(&processed.points, &tm, &path, &image.blue_ranges).into();
+    let plan = Plan::new(&processed.points, tm, &path, &image.blue_ranges).into();
     Ok(Output { summary, image, plan })
 }
 

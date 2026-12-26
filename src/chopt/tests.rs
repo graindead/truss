@@ -590,6 +590,73 @@ fn chopt_tr_leaves_short_sustains_out_of_the_base_score() {
     assert_eq!((base(Version::V1_19), base(Version::Tr)), (100 + 17, 100 + 9));
 }
 
+/// The path that keeps the best one's first activations is the best one, and never better after a slip.
+fn check_more(song: &super::Song, o: &super::Options) -> super::More {
+    let no = AtomicBool::new(false);
+    let search = super::Search::new(song.clone(), o);
+    let track = song.tracks[&(o.instrument, o.difficulty)].clone();
+    let whole = search.process(&track);
+    let best = search.path(&whole, &no, &[], 0).unwrap();
+    let starts: Vec<usize> = best.activations.iter().map(|a| a.act_start).collect();
+    for k in 0..=starts.len() {
+        let from = if k == 0 { 0 } else { starts[k - 1] + 1 };
+        let p = search.path(&whole, &no, &starts[..k], from).unwrap();
+        assert_eq!(p.score_boost, best.score_boost, "keeping {k}");
+        assert!(p.activations.iter().take(k).map(|a| a.act_start).eq(starts[..k].iter().copied()));
+    }
+    let m = super::more(song.clone(), o, &no).unwrap();
+    assert!(m.easier.iter().all(|e| e.lost >= 0) && m.easier.windows(2).all(|w| w[0].lost < w[1].lost && w[0].squeeze > w[1].squeeze));
+    assert!(m.backups.iter().all(|b| b.lost >= 0 && (b.same || b.next.iter().all(|n| *n > b.at - 16.0))), "{:?}", m.backups);
+    // Each slip has a plan.
+    assert_eq!(m.backups.len(), starts.len() + track.sp_phrases().len(), "{starts:?} {:?}", m.backups);
+    m
+}
+
+#[test]
+fn a_missed_phrase_or_activation_has_a_plan() {
+    use super::Slip;
+    // Two phrases, a dense run, then two more and a denser one.
+    let mut notes = vec![note(0), note(192)];
+    notes.extend((0..16).map(|i| note(768 + 192 * i)));
+    notes.extend([note(6144), note(6336)]);
+    notes.extend((0..32).map(|i| note(7680 + 96 * i)));
+    let mut song = super::load(b"[Song]\n{\n  Resolution = 192\n}\n[SyncTrack]\n{\n  0 = TS 4\n  0 = B 120000\n}\n[ExpertSingle]\n{\n  0 = N 0 0\n}\n", false, b"", Version::Tr).unwrap();
+    let mut t = NoteTrack::new(notes, 192, false, false, 65, Version::Tr);
+    t.set_sp_phrases(vec![sp(0, 10), sp(192, 10), sp(6144, 10), sp(6336, 10)]);
+    *song.tracks.get_mut(&(Instrument::Guitar, Difficulty::Expert)).unwrap() = t;
+    let m = check_more(&song, &super::Options { version: Version::Tr, ..Default::default() });
+    let find = |s| m.backups.iter().find(|b| b.slip == s).unwrap();
+    // Without the first, nothing until the third has made up for it.
+    let b = find(Slip::Phrase(1));
+    assert!(!b.same && b.next.len() == 1 && b.next[0] >= 6144.0 / 192.0 && b.lost > 0, "{b:?}");
+    // The first activation has been made by the last phrase; there's no second without it.
+    let b = find(Slip::Phrase(4));
+    assert!(b.next.is_empty() && b.lost > 0, "{b:?}");
+    // Late is worse than on time, and still in the first run.
+    let b = find(Slip::Activation(1));
+    assert!(b.next.len() == 2 && b.next[0] >= b.at + 4.0 && b.lost > 0, "{b:?}");
+}
+
+/// The same for the "file|speed|precision" lines in CHOPT_ACTS, with how long each took.
+#[test]
+fn more_of_list() {
+    let Some(list) = std::env::var_os("CHOPT_MORE") else { return };
+    for line in std::fs::read_to_string(list).unwrap().lines().filter(|l| !l.is_empty()) {
+        let p: Vec<&str> = line.split('|').collect();
+        let file = std::path::Path::new(p[0]);
+        let ini = std::fs::read(file.parent().unwrap().join("song.ini")).unwrap_or_default();
+        let song = super::load(&std::fs::read(file).unwrap(), p[0].to_lowercase().ends_with(".mid"), &ini, Version::Tr).unwrap();
+        let o = super::Options { version: Version::Tr, speed: p[1].parse().unwrap(), precision: p[2] == "1", ..Default::default() };
+        if !song.tracks.contains_key(&(o.instrument, o.difficulty)) {
+            continue;
+        }
+        check_more(&song, &o);
+        let t = std::time::Instant::now();
+        let m = super::more(song, &o, &AtomicBool::new(false)).unwrap();
+        println!("{:.2}s {} | {:?} | {} plans, {} change, worst {:?}", t.elapsed().as_secs_f64(), p[0].rsplit('\\').nth(1).unwrap_or(p[0]), m.easier.iter().map(|e| (e.squeeze, e.lost)).collect::<Vec<_>>(), m.backups.len(), m.backups.iter().filter(|b| !b.same).count(), m.backups.iter().map(|b| b.lost).max());
+    }
+}
+
 /// For the "file|speed|precision" lines in CHOPT_ACTS, writes what's read from each chart, its best
 /// path and how far activations from a spread of places reach, for checking with something else.
 #[test]

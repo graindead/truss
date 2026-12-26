@@ -1,7 +1,7 @@
 //! Tools > Star Power paths: finds the best Star Power path for a library chart with the
 //! CHOpt port (`crate::chopt`) and shows CHOpt's summary and path image.
 
-use crate::chopt::{self, Difficulty, Instrument, Options, Output, Song, Version};
+use crate::chopt::{self, More, Slip, Difficulty, Instrument, Options, Output, Song, Version};
 use crate::library::LocalChart;
 use crate::path_play::Comparison;
 use crate::sections::{Play, Plays};
@@ -285,6 +285,11 @@ pub struct PathTool {
     /// The gauge (slider or box) under the mouse.
     hovered: Option<Gauge>,
     running: Option<Arc<AtomicBool>>,
+    /// The easier paths and backup plans being worked out, and those of the path showing (CHOpt-TR only).
+    looking: Option<Arc<AtomicBool>>,
+    more: Option<Arc<More>>,
+    /// The backup plans are open.
+    backups: bool,
     run_id: u64,
     result: Option<Result<Arc<Result_>, String>>,
     saved: Option<Result<PathBuf, String>>,
@@ -336,6 +341,11 @@ pub enum Msg {
     Run,
     Stop,
     Done(u64, Result<Arc<Result_>, String>),
+    /// This run's easier paths and backup plans.
+    More(u64, Option<Arc<More>>),
+    /// Find the path again with this much squeeze.
+    Easier(u32),
+    Backups,
     Save,
     Saved(Option<Result<PathBuf, String>>),
     /// Opens the full image in the system's image viewer.
@@ -445,9 +455,24 @@ impl PathTool {
     }
 
     fn stop(&mut self) {
-        if let Some(c) = self.running.take() {
+        for c in [self.running.take(), self.looking.take()].into_iter().flatten() {
             c.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Works out the easier paths and backup plans of the path showing.
+    fn look(&mut self) -> Task<Msg> {
+        let (Some(Ok(res)), Some(Ok(song))) = (&self.result, &self.song) else { return Task::none() };
+        if res.opts.version != Version::Tr {
+            return Task::none();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.looking = Some(cancel.clone());
+        let (id, song, opts) = (self.run_id, song.clone(), res.opts.clone());
+        Task::perform(
+            async move { tokio::task::spawn_blocking(move || chopt::more((*song).clone(), &opts, &cancel).map(Arc::new)).await.ok().flatten() },
+            move |m| Msg::More(id, m),
+        )
     }
 
     /// The plays a path with these options can be compared with, newest first.
@@ -690,6 +715,7 @@ impl PathTool {
                 self.opts = self.typed_options();
                 self.reset_inputs();
                 self.stop();
+                self.more = None;
                 let cancel = Arc::new(AtomicBool::new(false));
                 self.running = Some(cancel.clone());
                 self.result = None;
@@ -726,8 +752,19 @@ impl PathTool {
                 self.result = Some(r);
                 self.opened = None;
                 // The slider may have moved, or a song been played, while the path was being found.
-                return self.redraw();
+                return Task::batch([self.redraw(), self.look()]);
             }
+            Msg::More(id, m) => {
+                if id == self.run_id {
+                    self.looking = None;
+                    self.more = m;
+                }
+            }
+            Msg::Easier(squeeze) => {
+                self.set_gauge(Gauge::Squeeze, squeeze, false);
+                return self.update_inner(Msg::Run, s);
+            }
+            Msg::Backups => self.backups = !self.backups,
             Msg::Save => {
                 let Some(Ok(res)) = &self.result else { return Task::none() };
                 let res = res.clone();
@@ -896,6 +933,7 @@ impl PathTool {
                     container(text(res.output.summary.clone()).size(13).font(iced::Font::MONOSPACE)).padding(10).width(Length::Fill).style(crate::style::panel),
                 ]
                 .spacing(10);
+                top = top.push(self.more.as_ref().and_then(|m| self.more_view(res, m)));
                 top = top.push(self.play_view(res));
                 match &self.saved {
                     Some(Ok(p)) => top = top.push(text(format!("Saved to {}", p.display())).size(12).style(text::success)),
@@ -912,6 +950,74 @@ impl PathTool {
         row![container(left).padding(16).height(Length::Fill), rule::vertical(1).style(crate::style::rule), container(right).width(Length::Fill).height(Length::Fill)]
             .height(Length::Fill)
             .into()
+    }
+
+    /// Easier paths, and what to do after a slip.
+    fn more_view<'a>(&'a self, res: &'a Result_, m: &'a More) -> Option<Element<'a, Msg>> {
+        use crate::leaderboard_ui::thousands;
+        if res.output.plan.activations.is_empty() {
+            return None;
+        }
+        let muted = crate::style::muted_text;
+        let less = |lost: i32| if lost == 0 { "Same score".to_string() } else { thousands(-i64::from(lost)) };
+        let mut col = column![].spacing(6);
+        if !m.easier.is_empty() {
+            col = col.push(text("Easier paths").size(13).font(crate::BOLD));
+            for e in &m.easier {
+                col = col.push(
+                    row![
+                        text(format!("Squeeze {}%", e.squeeze)).size(12).width(150),
+                        text(thousands(i64::from(res.output.image.total_score - e.lost))).size(12).width(90),
+                        text(less(e.lost)).size(12).style(muted).width(Length::Fill),
+                        button(text("Show").size(12)).padding([2, 10]).style(crate::style::secondary).on_press(Msg::Easier(e.squeeze)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+        if !m.backups.is_empty() {
+            col = col.push(
+                row![
+                    text("Backup plans").size(13).font(crate::BOLD).width(Length::Fill),
+                    button(text(if self.backups { "Hide" } else { "Show" }).size(12)).padding([2, 10]).style(crate::style::secondary).on_press(Msg::Backups),
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+        if self.backups && !m.backups.is_empty() {
+            let measure = |b: f64| res.output.image.measure(b).to_string();
+            col = col.push(row![
+                text("Missed").size(12).style(muted).width(150),
+                text("Measure").size(12).style(muted).width(90),
+                text("Then activate at measure").size(12).style(muted).width(Length::Fill),
+                text("Points").size(12).style(muted).width(70).align_x(Alignment::End),
+            ]
+            .spacing(8));
+            for b in &m.backups {
+                let slip = match b.slip {
+                    Slip::Phrase(n) => format!("Phrase {n}"),
+                    Slip::Activation(n) => format!("Activation {n}"),
+                };
+                let next = match &b.next[..] {
+                    [] => "None left".into(),
+                    _ if b.same => "Same as the path".into(),
+                    n => n.iter().map(|b| measure(*b)).collect::<Vec<_>>().join(", "),
+                };
+                let quiet = b.same;
+                let style = move |t: &iced::Theme| if quiet { crate::style::muted_text(t) } else { text::Style::default() };
+                col = col.push(
+                    row![
+                        text(slip).size(12).width(150),
+                        text(measure(b.at)).size(12).width(90),
+                        text(next).size(12).style(style).width(Length::Fill),
+                        text(thousands(-i64::from(b.lost))).size(12).style(style).width(70).align_x(Alignment::End),
+                    ]
+                    .spacing(8),
+                );
+            }
+        }
+        Some(container(col).padding(10).width(Length::Fill).style(crate::style::panel).into())
     }
 
     /// The play drawn on the path, and how it went. None: there isn't one of this part.
@@ -1233,8 +1339,9 @@ mod tests {
     fn play_page() {
         use iced::advanced::{Layout, Renderer as _, layout, renderer, renderer::Headless, widget::Tree};
         let (Some(chart), Some(dir)) = (std::env::var_os("TRUSS_TEST_CHART"), std::env::var_os("TRUSS_PLAY_OUT")) else { return };
-        let song = chopt::load(&std::fs::read(chart).unwrap(), false, b"", Version::default()).unwrap();
-        let output = chopt::run(song.clone(), &Options::default(), &AtomicBool::new(false)).unwrap();
+        let song = chopt::load(&std::fs::read(chart).unwrap(), false, b"", Version::Tr).unwrap();
+        let opts = Options { version: Version::Tr, ..Default::default() };
+        let output = chopt::run(song.clone(), &opts, &AtomicBool::new(false)).unwrap();
         let res = song.resolution as f64;
         // The first on path, the second three beats late, the fourth not used, and one of its own.
         let acts = output.plan.activations.iter().enumerate().filter(|(i, _)| *i != 3);
@@ -1243,11 +1350,12 @@ mod tests {
         let mut play = crate::path_play::tests::play("2026-12-26T09:33:49Z", Some(sp), &[]);
         let detail = crate::sections::Detail { sp: i64::from(output.plan.boost) - 9000, phrases: (7, 8), ..Default::default() };
         play.outcome = Some(crate::sections::Outcome { score: i64::from(output.image.total_score) - 12345, stars: 6, fc: false, pfc: false, detail: Some(detail) });
-        let mut tool = PathTool { chart: Some(Arc::new(crate::library::test_chart("Me", "Test", 0))), song: Some(Ok(Arc::new(song))), chart_id: Some("AB".into()), ..Default::default() };
+        let more = chopt::more(song.clone(), &opts, &AtomicBool::new(false)).map(Arc::new);
+        let mut tool = PathTool { more, backups: true, chart: Some(Arc::new(crate::library::test_chart("Me", "Test", 0))), song: Some(Ok(Arc::new(song))), chart_id: Some("AB".into()), ..Default::default() };
         tool.reset_inputs();
         let _ = tool.plays(Arc::new(Plays::from([("AB".to_string(), vec![play.clone()])])), true);
-        tool.result = Some(Ok(Arc::new(Result_::new(output, Options::default(), Some(&play), 0.4))));
-        let s = Settings::default();
+        tool.result = Some(Ok(Arc::new(Result_::new(output, opts, Some(&play), 0.4))));
+        let s = Settings { chopt_tr: true, ..Default::default() };
         let theme = crate::themes::bridge_dark();
         let size = iced::Size::new(1150.0, 1000.0);
         let mut r = futures::executor::block_on(<iced::Renderer as Headless>::new(iced::Font::DEFAULT, iced::Pixels(16.0), Some("tiny-skia"))).unwrap();
@@ -1259,6 +1367,27 @@ mod tests {
         page.as_widget().draw(&tree, &mut r, &theme, &renderer::Style { text_color: theme.palette().text }, Layout::new(&node), iced::mouse::Cursor::Unavailable, &all);
         let pixels = r.screenshot(iced::Size::new(1150, 1000), 1.0, theme.palette().background);
         ::image::save_buffer(PathBuf::from(dir).join("page.png"), &pixels, 1150, 1000, ::image::ColorType::Rgba8).unwrap();
+    }
+
+    #[test]
+    fn easier_paths_are_only_for_chopt_tr() {
+        let s = Settings::default();
+        for version in Version::ALL {
+            let song = chopt::load(b"[Song]\n{\n  Resolution = 192\n}\n[SyncTrack]\n{\n  0 = B 120000\n}\n[ExpertSingle]\n{\n  0 = N 0 0\n}\n", false, b"", version).unwrap();
+            let opts = Options { version, ..Default::default() };
+            let output = chopt::run(song.clone(), &opts, &AtomicBool::new(false)).unwrap();
+            let mut tool = PathTool { song: Some(Ok(Arc::new(song))), run_id: 2, ..Default::default() };
+            let _ = tool.update(Msg::Done(2, Ok(Arc::new(Result_::new(output, opts, None, 1.0)))), &s);
+            assert_eq!(tool.looking.is_some(), version == Version::Tr);
+            // Those of an earlier path are dropped.
+            let _ = tool.update(Msg::More(1, Some(Arc::default())), &s);
+            assert!(tool.more.is_none());
+            let _ = tool.update(Msg::More(2, Some(Arc::default())), &s);
+            assert!(tool.more.is_some() && tool.looking.is_none());
+            // Another path: with that squeeze, and without these.
+            let _ = tool.update(Msg::Easier(50), &s);
+            assert!(tool.opts.squeeze == 50 && tool.more.is_none() && tool.running.is_some());
+        }
     }
 
     #[test]

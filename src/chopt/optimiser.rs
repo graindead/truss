@@ -266,6 +266,9 @@ pub struct Optimiser<'a> {
     kept: AtomicIsize,
     /// `MOST_KEPT`, or less in tests.
     pub(super) most: isize,
+    /// Activations already made, which the path has to have, and the first point another can start on.
+    pub(super) done: Vec<usize>,
+    pub(super) from: usize,
 }
 
 /// Threads for the search: half the cores (at least one), so games, OBS and the rest of Truss
@@ -296,7 +299,7 @@ impl<'a> Optimiser<'a> {
             }
             next[i] = cand;
         }
-        Optimiser { song, cancel, whammy_delay: s.whammy_delay, next_candidate_points: next, old_search: s.engine.version.is_old(), kept: AtomicIsize::new(0), most: MOST_KEPT }
+        Optimiser { song, cancel, whammy_delay: s.whammy_delay, next_candidate_points: next, old_search: s.engine.version.is_old(), kept: AtomicIsize::new(0), most: MOST_KEPT, done: Vec::new(), from: 0 }
     }
 
     fn n(&self) -> usize {
@@ -429,7 +432,11 @@ impl<'a> Optimiser<'a> {
         let mut attained = ActivationEndSet::new(v.point, n, scratch);
         let mut lower_bound_set = false;
         let mut out = OutEdgeAggregate::default();
+        let must = self.done.iter().copied().find(|d| *d >= v.point);
         for p in v.point..n {
+            if must.is_some_and(|m| p > m) {
+                break;
+            }
             let mut bar = SpBar::new(1.0, 1.0, song.values);
             let mut starting_pos = SpPosition::NEG_INF;
             if p != 0 {
@@ -447,6 +454,9 @@ impl<'a> Optimiser<'a> {
                 let full = Vertex { point: p, position: song.points.get(p - 1).hit_window_start, is_max_sp_vertex: true };
                 out.add_activation(full, None, 0);
                 break;
+            }
+            if must.map_or(p < self.from, |m| p < m) {
+                continue;
             }
             // Skip ends too early for even the earliest activation.
             if !lower_bound_set {
@@ -509,6 +519,11 @@ impl<'a> Optimiser<'a> {
                 position: result.ending_position,
                 is_max_sp_vertex: false,
             });
+            // Not past an activation that has to be made.
+            if self.done.iter().any(|d| *d > start && *d < dest.point) {
+                q = attained.next_absent_element(q);
+                continue;
+            }
             out.add_activation(dest, Some(ProtoActivation { act_start: start, act_end: q }), score);
             if out.untold >= KEPT_STEP && !self.keep(std::mem::take(&mut out.untold)) {
                 return false;
