@@ -35,6 +35,8 @@ const LIGHT_GREY: Rgb = [224, 224, 224];
 /// Where Star Power was on in a real play, and the notes it missed.
 pub const PLAYED: Rgb = [225, 0, 150];
 const MISSED: Rgb = [220, 0, 0];
+/// Where a sustain is let go of early.
+const LET_GO: Rgb = [120, 0, 200];
 
 pub fn image_height(img: &PathImage) -> u32 {
     (TOP_MARGIN + MARGIN + DIST_BETWEEN_MEASURES * img.rows.len() as i32) as u32
@@ -272,6 +274,37 @@ fn draw_score_totals(cv: &mut Canvas, img: &PathImage) {
     }
 }
 
+/// A small arrowhead pointing down at (x, y).
+fn draw_arrow(cv: &mut Canvas, x: i32, y: i32) {
+    for i in 0..7 {
+        cv.rect(x - i, y - 1 - i, x + i, y - i, LET_GO, 1.0);
+    }
+}
+
+/// Where to let go of a sustain early, and how many ms late to hit the next note.
+fn draw_let_go(cv: &mut Canvas, img: &PathImage) {
+    // Above the section names, in a row that has one where these go.
+    let names: Vec<_> = img.practice_sections.iter().map(|(pos, name)| (get_xy(img, *pos), 8 * name.len() as i32)).collect();
+    let marks: Vec<_> = img.let_go.iter().map(|m| get_xy(img, m.0)).collect();
+    let named = |row: i32| names.iter().any(|((nx, ny), w)| *ny == row && marks.iter().any(|(x, y)| y == ny && x + 15 > *nx && x - 15 < nx + w));
+    for &(pos, late, frets) in &img.let_go {
+        let (x, y) = get_xy(img, pos);
+        // A line down to a block on each sustain let go of.
+        for i in (0..6).filter(|i| frets & 1 << i != 0) {
+            let (top, bottom) = SUSTAIN_COLOURS[i].2;
+            let middle = if img.lefty { MEASURE_HEIGHT - 1 - (top + bottom) / 2 } else { (top + bottom) / 2 };
+            let half = (bottom - top) / 2 + 3;
+            cv.rect(x, y, x, y + middle, LET_GO, 1.0);
+            cv.rect(x - 3, y + middle - half, x + 3, y + middle + half, LET_GO, 1.0);
+        }
+        draw_arrow(cv, x, y - 2);
+        if late > 0 {
+            let text = format!("+{late}");
+            cv.text(x - 4 * text.len() as i32, if named(y) { y - 44 } else { y - 31 }, &text, LET_GO, FONT_HEIGHT);
+        }
+    }
+}
+
 /// Draws rows [y0, y1) of the image as RGBA pixels.
 pub fn render(img: &PathImage, y0: u32, y1: u32) -> Option<(u32, u32, Vec<u8>)> {
     let h = y1.min(image_height(img)).saturating_sub(y0);
@@ -332,6 +365,12 @@ pub fn render(img: &PathImage, y0: u32, y1: u32) -> Option<(u32, u32, Vec<u8>)> 
     }
     for r in &img.played {
         colour_beat_range(&mut cv, img, PLAYED, *r, (MEASURE_HEIGHT + 3, MEASURE_HEIGHT + 6), 1.0);
+    }
+    draw_let_go(&mut cv, img);
+    if !img.let_go.is_empty() {
+        let y = LEFT_MARGIN + 23 * 5 - 8;
+        draw_arrow(&mut cv, LEFT_MARGIN + 6, y + 14);
+        cv.text(LEFT_MARGIN + 18, y, "Early release    +ms: hit the next note this late", LET_GO, 16.0);
     }
     for pos in &img.missed {
         let (x, y) = get_xy(img, *pos);

@@ -415,6 +415,9 @@ fn render_one_chart() {
     let (Some(dir), Some(out)) = (std::env::var_os("CHOPT_RENDER"), std::env::var_os("CHOPT_OUT")) else { return };
     let song = load_dir(std::path::Path::new(&dir));
     let mut opts = super::Options::default();
+    if std::env::var_os("CHOPT_OVERLAPS").is_some() {
+        (opts.version, opts.overlaps) = (Version::Tr, true);
+    }
     if std::env::var_os("CHOPT_MEDIUM").is_some() {
         opts.difficulty = Difficulty::Medium;
     }
@@ -594,15 +597,15 @@ fn letting_go_early_counts_the_overlap_twice() {
         let s = PathingSettings { overlaps, squeeze, ..PathingSettings::new(Engine::clone_hero(false, version)) };
         let d = super::sp::SpData::new(&t, &tm, &s);
         // In ticks.
-        ((d.available_whammy_all(0.0, 12.0) * 30.0 * 192.0).round() as i32, d.let_go.len())
+        ((d.available_whammy_all(0.0, 12.0) * 30.0 * 192.0).round() as i32, d.let_go.len(), d.let_go.first().map_or(0, |l| (l.late * 1000.0).round() as i32))
     };
     let once = 27 + 96 * 7 + 158;
-    assert_eq!(whammy(Version::Tr, false, 158, 1.0), (once, 0));
+    assert_eq!(whammy(Version::Tr, false, 158, 1.0), (once, 0, 0));
     // Let go 14 ticks after each of the other seven: 48 more each time.
-    assert_eq!(whammy(Version::Tr, true, 158, 1.0), (once + 48 * 7, 7));
+    assert_eq!(whammy(Version::Tr, true, 158, 1.0), (once + 48 * 7, 7, 36));
     // Too late to wait for: the last quarter starts 32 after the next note, or 14 with no squeezing.
-    assert_eq!(whammy(Version::Tr, true, 176, 1.0), (once + 18, 0));
-    assert_eq!(whammy(Version::Tr, true, 158, 0.001), (once, 0));
+    assert_eq!(whammy(Version::Tr, true, 176, 1.0), (once + 18, 0, 0));
+    assert_eq!(whammy(Version::Tr, true, 158, 0.001), (once, 0, 0));
     // Only CHOpt-TR.
     for v in [Version::V1_19, Version::V1_13] {
         assert_eq!(whammy(v, true, 158, 1.0), whammy(v, false, 158, 1.0));

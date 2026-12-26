@@ -145,6 +145,12 @@ fn squeeze(percent: u32) -> f64 {
     (percent.min(100) as f64 / 100.0).max(0.001)
 }
 
+/// The frets still held from earlier notes at an early release, a bit each.
+fn held_at(track: &song::NoteTrack, tm: &time::TempoMap, l: &sp::LetGo) -> u8 {
+    let before = track.notes.iter().take_while(|n| n.position < l.next);
+    before.fold(0, |held, n| (0..6).filter(|&i| n.lengths[i] > 0 && tm.tick_to_beats(n.position + n.lengths[i]) > l.beat).fold(held, |h, i| h | 1 << i))
+}
+
 /// Finds the best path, by the rules the song was read for. `cancel` stops it early (returning an error).
 pub fn run(song: Song, opts: &Options, cancel: &AtomicBool) -> Result<Output, String> {
     let Some(track) = song.tracks.get(&(opts.instrument, opts.difficulty)).cloned() else {
@@ -168,11 +174,12 @@ pub fn run(song: Song, opts: &Options, cancel: &AtomicBool) -> Result<Output, St
     if let Some(last) = path.activations.last() {
         // Where sustains are let go of early, up to the end of the last activation.
         let end = processed.points.get(last.act_end).position.beat;
-        let mut measures: Vec<usize> = processed.sp_data.let_go.iter().map(|t| tm.tick_to_beats(*t)).filter(|b| *b <= end).map(|b| image.measure(b)).collect();
+        image.let_go = processed.sp_data.let_go.iter().filter(|l| l.beat <= end).map(|l| (l.beat, (l.late * 1000.0).round() as i32, held_at(&track, tm, l))).collect();
+        let mut measures: Vec<usize> = image.let_go.iter().map(|(b, ..)| image.measure(*b)).collect();
         measures.dedup();
         if !measures.is_empty() {
             let runs = measures.chunk_by(|a, b| b - a == 1).map(|r| if r.len() == 1 { r[0].to_string() } else { format!("{}-{}", r[0], r[r.len() - 1]) });
-            summary += &format!("\nLet go early: measure{} {}", if measures.len() == 1 { "" } else { "s" }, runs.collect::<Vec<_>>().join(", "));
+            summary += &format!("\nEarly releases: measure{} {}", if measures.len() == 1 { "" } else { "s" }, runs.collect::<Vec<_>>().join(", "));
         }
     }
     let plan = Plan::new(&processed.points, tm, &path, &image.blue_ranges).into();

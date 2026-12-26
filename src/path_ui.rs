@@ -95,7 +95,7 @@ fn image_name(template: &str, c: &Named, o: &Options) -> String {
     let lazy = format!("{} ms lazy whammy", o.lazy_whammy_ms);
     let delay = format!("{} ms whammy delay", o.whammy_delay_ms);
     let speed = format!("{}% speed", o.speed);
-    let overlaps = "whammy overlaps twice".to_string();
+    let overlaps = "early releases".to_string();
     let chopt = o.version.name().to_string();
     // The name says the speed itself, unless the template does.
     let suffix = format!(" ({}%)", o.speed);
@@ -1205,7 +1205,7 @@ impl PathTool {
             row![label("Instrument"), pick_list(insts, Some(o.instrument), Msg::Instrument).width(Length::Fill)].spacing(8).align_y(Alignment::Center),
             row![label("Difficulty"), pick_list(diffs, Some(o.difficulty), Msg::Difficulty).width(Length::Fill)].spacing(8).align_y(Alignment::Center),
             column![toggler(o.precision).label("Precision mode").text_size(13).on_toggle(Msg::Precision)]
-                .push((o.version == Version::Tr).then(|| toggler(o.overlaps).label("Whammy overlaps twice").text_size(13).on_toggle(Msg::Overlaps)))
+                .push((o.version == Version::Tr).then(|| toggler(o.overlaps).label("Early releases").text_size(13).on_toggle(Msg::Overlaps)))
                 .spacing(10),
             rule::horizontal(1).style(crate::style::rule),
             row![label("Squeeze"), gauge(Gauge::Squeeze, Msg::Squeeze)].spacing(8).align_y(Alignment::Center),
@@ -1414,7 +1414,7 @@ mod tests {
         assert_eq!(name("{name} [{settings}]", &old), "Song꞉ One [CHOpt 1.13.2]");
         let twice = Options { overlaps: true, ..Options::default() };
         assert_eq!(name("{name} [{settings}]", &twice), "Song꞉ One", "it's only in CHOpt-TR");
-        assert_eq!(name("{name} [{settings}]", &Options { version: Version::Tr, ..twice }), "Song꞉ One [whammy overlaps twice, CHOpt-TR]");
+        assert_eq!(name("{name} [{settings}]", &Options { version: Version::Tr, ..twice }), "Song꞉ One [early releases, CHOpt-TR]");
         let ours = Options { version: Version::Tr, ..Options::default() };
         assert_eq!(name("{name} [{settings}]", &ours), "Song꞉ One [CHOpt-TR]");
         // Nothing changed: no empty brackets or stray dashes left.

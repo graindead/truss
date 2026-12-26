@@ -59,8 +59,8 @@ pub struct SpData {
     old_rules: bool,
     /// CHOpt-TR's: whammy is never counted twice.
     pub tr: bool,
-    /// The notes a sustain is let go of before (see `let_go`), in ticks.
-    pub let_go: Vec<i32>,
+    /// When sustains are let go of early (see `let_go`).
+    pub let_go: Vec<LetGo>,
 }
 
 fn is_note_part_of_phrase(track: &NoteTrack, note: &Note) -> bool {
@@ -150,11 +150,22 @@ fn whammy_spans(track: &NoteTrack, s: &PathingSettings, tm: &SpTimeMap) -> Vec<S
     spans
 }
 
+/// A sustain let go of early.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LetGo {
+    /// The best moment: the next note is hit right after.
+    pub beat: f64,
+    /// How late that is for the next note, in seconds (negative: early).
+    pub late: f64,
+    /// The next note, in ticks.
+    pub next: i32,
+}
+
 /// CHOpt-TR: a sustain let go of in its last quarter of a beat is whammied to its end at once, and
 /// one hit after that is whammied from when it's hit. So where Star Power sustains overlap, letting
 /// go of the first before hitting the next (late, if need be) counts the overlap twice. Returns the
-/// notes it's done before.
-fn let_go(spans: &mut [SpSustain], track: &NoteTrack, s: &PathingSettings, tm: &SpTimeMap) -> Vec<i32> {
+/// times it's done.
+fn let_go(spans: &mut [SpSustain], track: &NoteTrack, s: &PathingSettings, tm: &SpTimeMap) -> Vec<LetGo> {
     let burst = s.engine.burst_size(track.resolution);
     let seconds = |tick: i32| tm.beats_to_seconds(tm.tick_to_beats(tick));
     let mut before = Vec::new();
@@ -181,7 +192,7 @@ fn let_go(spans: &mut [SpSustain], track: &NoteTrack, s: &PathingSettings, tm: &
                     let at = (x.whammy_end.beat - burst).max(hit + 1e-9);
                     x.burst_position = SpPosition { beat: at, sp_measure: tm.beats_to_sp_measures(at) };
                 }
-                before.push(note as i32);
+                before.push(LetGo { beat: hit, late: tm.beats_to_seconds(hit) - t, next: note as i32 });
                 last = None;
             }
         }
