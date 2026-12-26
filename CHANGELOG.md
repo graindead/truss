@@ -3,6 +3,18 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.67
+
+- **Pathing: CHOpt-TR.** Truss's own CHOpt version, with timing closer to Clone Hero v1.1's. Pick it
+  in the version drop-down. 1.19 is still the usual one, and 1.19 and 1.13.2 still match CHOpt.
+- **Easier paths and backups (CHOpt-TR).** The best path at 75, 50, 25 and 0% squeeze and what each
+  costs, and where to activate after a missed phrase or activation.
+- **Early releases (CHOpt-TR, off by default).** Where Star Power sustains overlap, letting go of the
+  first just before its end and then hitting the next counts the overlap's whammy twice. Paths use
+  it where it helps, and the path image marks which fret to let go of and how many ms late (+) or
+  early (-) to hit the next note. The timing is tight.
+- **Your play** is only drawn on the path once you pick one.
+
 ## v0.1.66
 
 - **Pathing: your play next to the path.** Your latest play of the chart is drawn on its path as soon
