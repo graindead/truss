@@ -14,9 +14,25 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
+# The tests and the release build run side by side; publishing waits for both. Nothing is cached:
+# nearly all the time goes to optimising Truss itself, and compiling the libraries is about a minute.
 jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Third-party actions pinned to a commit, so a moved tag can't change what builds releases.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      # As optimised as the release, without its slow last step (see Cargo.toml).
+      - name: Test
+        run: cargo test --locked --profile quick
+        env:
+          CARGO_INCREMENTAL: 0
+
   build:
     runs-on: windows-latest
     steps:
@@ -29,16 +45,10 @@ jobs:
           $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           if ($tag -ne $ver) { Write-Error "Tag v$tag doesn't match Cargo.toml version $ver"; exit 1 }
 
-      # Third-party actions pinned to a commit, so a moved tag can't change what builds releases.
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Test
-        run: cargo test --release
-
       - name: Build
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Checksum
         shell: pwsh
@@ -47,6 +57,34 @@ jobs:
           $hash = (Get-FileHash truss.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  truss.exe" | Out-File -Encoding ascii -NoNewline truss.exe.sha256
           Get-Content truss.exe.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: truss
+          path: |
+            truss.exe
+            truss.exe.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [test, build]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: truss
+
+      - name: Check the download
+        shell: pwsh
+        run: |
+          $want = (Get-Content truss.exe.sha256).Split(' ')[0]
+          $have = (Get-FileHash truss.exe -Algorithm SHA256).Hash.ToLower()
+          if ($have -ne $want) { Write-Error "truss.exe is $have, not $want"; exit 1 }
 
       # The release notes are this version's section of CHANGELOG.md.
       - name: Release notes
