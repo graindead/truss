@@ -16,6 +16,7 @@ mod builder;
 pub mod draw;
 mod engine;
 mod optimiser;
+mod plan;
 mod points;
 mod processed;
 mod song;
@@ -25,6 +26,7 @@ mod time;
 
 pub use builder::PathImage;
 pub use engine::Version;
+pub use plan::Plan;
 pub use song::{Difficulty, Instrument, Song};
 
 use std::sync::atomic::AtomicBool;
@@ -79,6 +81,7 @@ pub struct Output {
     /// CHOpt's text summary: the path, scores and how to hit each activation.
     pub summary: String,
     pub image: PathImage,
+    pub plan: std::sync::Arc<Plan>,
 }
 
 /// Reads a chart as this CHOpt release does: `notes` is a notes.chart or notes.mid, `ini` the
@@ -119,7 +122,8 @@ pub fn run(mut song: Song, opts: &Options, cancel: &AtomicBool) -> Result<Output
     image.add_measure_values(&processed.points, &tm, &path);
     image.add_sp_percent_values(&processed.sp_data, &time_map, &processed.points, &path, &processed);
     image.set_total_score(&processed, &path);
-    Ok(Output { summary, image })
+    let plan = Plan::new(&processed.points, &tm, &path, &image.blue_ranges).into();
+    Ok(Output { summary, image, plan })
 }
 
 #[cfg(test)]

@@ -102,6 +102,12 @@ pub struct Play {
     /// a replay. None: not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missed_ticks: Option<Vec<i64>>,
+    /// Where Star Power was switched on and off, as ticks in the chart: from FST. None: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sp: Option<Vec<(i64, i64)>>,
+    /// The only one playing (plays kept before Truss noted it may not say so).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alone: bool,
 }
 
 impl Play {
@@ -169,6 +175,8 @@ fn parse(bytes: &[u8]) -> Option<Vec<Play>> {
         notes: u32,
         hit: u32,
         ticks: Vec<i64>,
+        #[serde(default)]
+        sp: Option<Vec<(i64, i64)>>,
     }
     #[derive(Deserialize)]
     struct Player {
@@ -264,6 +272,12 @@ fn parse(bytes: &[u8]) -> Option<Vec<Play>> {
         let first = like.next()?;
         like.all(|t| t == first).then(|| first.clone())
     };
+    // Only of a song played alone.
+    let alone = f.players.len() == 1;
+    let sp = match f.fst_missed.as_slice() {
+        [one] if alone => one.sp.clone(),
+        _ => None,
+    };
     let plays = f.players.into_iter().enumerate().filter(|(_, p)| !p.remote_network_player && !p.is_bot);
     Some(
         plays
@@ -277,6 +291,8 @@ fn parse(bytes: &[u8]) -> Option<Vec<Play>> {
                 difficulty: p.difficulty,
                 speed: f.playback_speed,
                 missed_ticks: missed(&p.section_stats),
+                sp: sp.clone(),
+                alone,
                 sections: p.section_stats.into_iter().map(|s| Section { name: s.section_name, hit: s.notes_hit, notes: s.notes_count }).collect(),
                 outcome: p.score.map(|score| Outcome { score, stars: p.stars, fc: p.is_fc || p.is_pfc, pfc: p.is_pfc, detail: Some(p.numbers.detail(&p.controller_type, &p.instrument, p.modifiers)) }),
                 instrument: p.instrument,
@@ -294,7 +310,7 @@ fn kept(file: &Path) -> Vec<Play> {
     let mut plays: Vec<Play> = Vec::new();
     for p in bytes.split(|c| *c == b'\n').filter_map(|l| serde_json::from_slice::<Play>(l).ok()) {
         match at.entry((p.chart.clone(), p.at.clone(), p.player)) {
-            Entry::Occupied(e) if p.outcome.is_some() || p.missed_ticks.is_some() => plays[*e.get()] = p,
+            Entry::Occupied(e) if p.outcome.is_some() || p.missed_ticks.is_some() || p.sp.is_some() || p.alone => plays[*e.get()] = p,
             Entry::Occupied(_) => {}
             Entry::Vacant(e) => {
                 e.insert(plays.len());
@@ -306,7 +322,7 @@ fn kept(file: &Path) -> Vec<Play> {
 }
 
 /// The plays in FST's history: a results file to a line. Lines that aren't one are passed over.
-fn history(bytes: &[u8]) -> Vec<Play> {
+pub(crate) fn history(bytes: &[u8]) -> Vec<Play> {
     bytes.split(|c| *c == b'\n').filter_map(parse).flatten().collect()
 }
 
@@ -348,8 +364,8 @@ impl Store {
         Store { plays: file.as_deref().map(kept).unwrap_or_default(), file }
     }
 
-    /// Keeps the plays that aren't kept yet, and the scores and missed notes of those kept without
-    /// them. Whether there were some.
+    /// Keeps the plays that aren't kept yet, and the scores, missed notes and Star Power of those kept
+    /// without them. Whether there were some.
     fn add(&mut self, found: Vec<Play>) -> bool {
         // How much is known about a play: nothing, its score, or all of it.
         let known = |p: &Play| p.outcome.as_ref().map_or(0, |o| 1 + u8::from(o.detail.is_some()));
@@ -364,7 +380,13 @@ impl Store {
                     if notes {
                         h.missed_ticks = p.missed_ticks;
                     }
-                    if score || notes {
+                    let sp = p.sp.is_some() && h.sp.is_none();
+                    if sp {
+                        h.sp = p.sp;
+                    }
+                    let alone = p.alone && !h.alone;
+                    h.alone |= p.alone;
+                    if score || notes || sp || alone {
                         new.push(h.clone());
                     }
                 }
@@ -642,6 +664,21 @@ mod tests {
     }
 
     #[test]
+    fn activations_are_kept_for_songs_played_alone() {
+        let player = r#"{"instrument":"Guitar","difficulty":"Expert","section_stats":[{"section_name":"One","notes_hit":60,"notes_count":60}]}"#;
+        let read = |players: &[&str], fst: &str| {
+            let line = format!(r#"{{"checksum":"ab","score_timestamp":"x","playback_speed":100,"players":[{}],"fst_missed":[{fst}]}}"#, players.join(","));
+            parse(line.as_bytes()).unwrap().into_iter().map(|p| (p.alone, p.sp)).collect::<Vec<_>>()
+        };
+        let fst = r#"{"notes":60,"hit":60,"ticks":[],"sp":[[1920,4992],[5760,7296]]}"#;
+        assert_eq!(read(&[player], fst), [(true, Some(vec![(1920, 4992), (5760, 7296)]))]);
+        assert_eq!(read(&[player], &fst.replace("[1920,4992],[5760,7296]", "")), [(true, Some(vec![]))], "never used");
+        // From an FST before it was kept, and with someone else in the song.
+        assert_eq!(read(&[player], r#"{"notes":60,"hit":60,"ticks":[]}"#), [(true, None)]);
+        assert_eq!(read(&[player, player], fst), [(false, None), (false, None)]);
+    }
+
+    #[test]
     fn sections_are_placed_in_order() {
         let chart = [("Intro", 0.0), ("<b>Solo_A</b>", 5.0), ("Rest", 7.0), ("Solo A", 9.0)].map(|(n, t)| (n.to_string(), t));
         assert_eq!(starts_of(&["Intro", "solo a", "Solo A", "Gone"], &chart), [Some(0.0), Some(5.0), Some(9.0), None]);
@@ -752,7 +789,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let file = dir.join("kept.jsonl");
         let mut s = Store::open(Some(file.clone()));
-        assert!(s.add(parse(&results("2026-12-24T07:30:19Z", [10, 18], "")).unwrap()));
+        assert!(s.add(with("")[..1].to_vec()));
         let known = with(r#"{"notes":30,"hit":28,"ticks":[768,960]}"#)[..1].to_vec();
         assert!(s.add(known.clone()) && !s.add(known.clone()));
         assert_eq!(Store::open(Some(file)).plays, known);

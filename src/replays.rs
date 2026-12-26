@@ -360,6 +360,8 @@ fn play(r: &Replay, charts: &[(String, Vec<Part>)]) -> Option<Play> {
         sections,
         outcome: r.outcome.clone(),
         missed_ticks: r.missed_ticks.clone(),
+        sp: None,
+        alone: false,
     })
 }
 

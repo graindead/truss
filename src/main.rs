@@ -56,6 +56,7 @@ mod profile_editor;
 mod similar;
 mod tools_ui;
 mod optimal;
+mod path_play;
 mod path_ui;
 mod patterns;
 mod packs;
@@ -1542,6 +1543,12 @@ impl App {
     /// Whether FST is in the Clone Hero folder Truss knows, or the Clone Hero that's running.
     fn has_fst(&self) -> bool {
         matches!(self.fst_installed, Some(fst::Installed::Fst { .. })) || self.fst_detected
+    }
+
+    /// Hands Pathing the plays kept. It only shows them with FST.
+    fn path_plays(&mut self) -> Task<Message> {
+        let fst = self.has_fst();
+        self.tools_page.plays(self.section_plays.clone(), fst).map(Message::ToolsPage)
     }
 
     /// Adds up the Weak spots page again, if it's showing.
@@ -3674,9 +3681,10 @@ impl App {
             }
             Message::SectionPlays(p) => {
                 self.section_plays = p;
+                let path = self.path_plays();
                 // (For what was played last.)
                 self.refresh_pages();
-                self.refresh_weak()
+                Task::batch([path, self.refresh_weak()])
             }
             Message::Weak(weak::Msg::Open(path, pattern)) => {
                 let Some(i) = self.catalog.iter().position(|c| c.path == path) else { return Task::none() };
@@ -4039,6 +4047,8 @@ impl App {
                     }
                 }
                 if changed && s == Screen::Tools {
+                    self.read_fst_folder();
+                    tasks.push(self.path_plays());
                     tasks.push(self.tools_page.shown().map(Message::ToolsPage));
                 }
                 if changed && s == Screen::Stats {
