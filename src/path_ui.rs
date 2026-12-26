@@ -95,6 +95,7 @@ fn image_name(template: &str, c: &Named, o: &Options) -> String {
     let lazy = format!("{} ms lazy whammy", o.lazy_whammy_ms);
     let delay = format!("{} ms whammy delay", o.whammy_delay_ms);
     let speed = format!("{}% speed", o.speed);
+    let overlaps = "whammy overlaps twice".to_string();
     let chopt = o.version.name().to_string();
     // The name says the speed itself, unless the template does.
     let suffix = format!(" ({}%)", o.speed);
@@ -124,6 +125,7 @@ fn image_name(template: &str, c: &Named, o: &Options) -> String {
                     (o.early_whammy != usual.early_whammy, &early),
                     (o.lazy_whammy_ms != usual.lazy_whammy_ms, &lazy),
                     (o.whammy_delay_ms != usual.whammy_delay_ms, &delay),
+                    (o.overlaps && o.version == Version::Tr, &overlaps),
                     (o.speed != usual.speed, &speed),
                     (o.lefty, &lefty),
                     (o.version != usual.version, &chopt),
@@ -319,6 +321,8 @@ pub enum Msg {
     Instrument(Instrument),
     Difficulty(Difficulty),
     Precision(bool),
+    /// Count overlapping whammy twice (CHOpt-TR).
+    Overlaps(bool),
     Lefty(bool),
     Squeeze(u32),
     EarlyWhammy(u32),
@@ -662,6 +666,7 @@ impl PathTool {
             }
             Msg::Difficulty(d) => self.opts.difficulty = d,
             Msg::Precision(b) => self.opts.precision = b,
+            Msg::Overlaps(b) => self.opts.overlaps = b,
             Msg::Lefty(b) => self.opts.lefty = b,
             Msg::Squeeze(v) => self.set_gauge(Gauge::Squeeze, v, false),
             Msg::EarlyWhammy(v) => self.set_gauge(Gauge::EarlyWhammy, v, false),
@@ -1199,7 +1204,9 @@ impl PathTool {
         column![
             row![label("Instrument"), pick_list(insts, Some(o.instrument), Msg::Instrument).width(Length::Fill)].spacing(8).align_y(Alignment::Center),
             row![label("Difficulty"), pick_list(diffs, Some(o.difficulty), Msg::Difficulty).width(Length::Fill)].spacing(8).align_y(Alignment::Center),
-            toggler(o.precision).label("Precision mode").text_size(13).on_toggle(Msg::Precision),
+            column![toggler(o.precision).label("Precision mode").text_size(13).on_toggle(Msg::Precision)]
+                .push((o.version == Version::Tr).then(|| toggler(o.overlaps).label("Whammy overlaps twice").text_size(13).on_toggle(Msg::Overlaps)))
+                .spacing(10),
             rule::horizontal(1).style(crate::style::rule),
             row![label("Squeeze"), gauge(Gauge::Squeeze, Msg::Squeeze)].spacing(8).align_y(Alignment::Center),
             row![label("Early whammy"), gauge(Gauge::EarlyWhammy, Msg::EarlyWhammy)].spacing(8).align_y(Alignment::Center),
@@ -1340,7 +1347,7 @@ mod tests {
         use iced::advanced::{Layout, Renderer as _, layout, renderer, renderer::Headless, widget::Tree};
         let (Some(chart), Some(dir)) = (std::env::var_os("TRUSS_TEST_CHART"), std::env::var_os("TRUSS_PLAY_OUT")) else { return };
         let song = chopt::load(&std::fs::read(chart).unwrap(), false, b"", Version::Tr).unwrap();
-        let opts = Options { version: Version::Tr, ..Default::default() };
+        let opts = Options { version: Version::Tr, overlaps: true, ..Default::default() };
         let output = chopt::run(song.clone(), &opts, &AtomicBool::new(false)).unwrap();
         let res = song.resolution as f64;
         // The first on path, the second three beats late, the fourth not used, and one of its own.
@@ -1352,6 +1359,7 @@ mod tests {
         play.outcome = Some(crate::sections::Outcome { score: i64::from(output.image.total_score) - 12345, stars: 6, fc: false, pfc: false, detail: Some(detail) });
         let more = chopt::more(song.clone(), &opts, &AtomicBool::new(false)).map(Arc::new);
         let mut tool = PathTool { more, backups: true, chart: Some(Arc::new(crate::library::test_chart("Me", "Test", 0))), song: Some(Ok(Arc::new(song))), chart_id: Some("AB".into()), ..Default::default() };
+        tool.opts = opts.clone();
         tool.reset_inputs();
         let _ = tool.plays(Arc::new(Plays::from([("AB".to_string(), vec![play.clone()])])), true);
         tool.result = Some(Ok(Arc::new(Result_::new(output, opts, Some(&play), 0.4))));
@@ -1404,6 +1412,9 @@ mod tests {
         assert_eq!(name("{name} [{settings}]", &custom), "Song꞉ One [precision, 50% squeeze, 120% speed]");
         let old = Options { version: Version::V1_13, ..Options::default() };
         assert_eq!(name("{name} [{settings}]", &old), "Song꞉ One [CHOpt 1.13.2]");
+        let twice = Options { overlaps: true, ..Options::default() };
+        assert_eq!(name("{name} [{settings}]", &twice), "Song꞉ One", "it's only in CHOpt-TR");
+        assert_eq!(name("{name} [{settings}]", &Options { version: Version::Tr, ..twice }), "Song꞉ One [whammy overlaps twice, CHOpt-TR]");
         let ours = Options { version: Version::Tr, ..Options::default() };
         assert_eq!(name("{name} [{settings}]", &ours), "Song꞉ One [CHOpt-TR]");
         // Nothing changed: no empty brackets or stray dashes left.

@@ -50,6 +50,9 @@ pub struct Options {
     pub lazy_whammy_ms: u32,
     /// Milliseconds after an activation before whammy counts again.
     pub whammy_delay_ms: u32,
+    /// CHOpt-TR only: let go of whammied sustains early where they overlap, which counts the
+    /// overlap twice.
+    pub overlaps: bool,
     /// Calibration, -200..200 ms (not offered in Truss: only for comparing with CHOpt).
     pub video_lag_ms: i32,
     /// Song speed in %, a multiple of 5.
@@ -70,6 +73,7 @@ impl Default for Options {
             early_whammy: 100,
             lazy_whammy_ms: 0,
             whammy_delay_ms: 0,
+            overlaps: false,
             video_lag_ms: 0,
             speed: 100,
             lefty: false,
@@ -112,6 +116,7 @@ impl Search {
         settings.early_whammy = opts.early_whammy.min(100) as f64 / 100.0;
         settings.lazy_whammy = opts.lazy_whammy_ms as f64 / 1000.0;
         settings.whammy_delay = opts.whammy_delay_ms as f64 / 1000.0;
+        settings.overlaps = opts.overlaps;
         settings.video_lag = opts.video_lag_ms.clamp(-200, 200) as f64 / 1000.0;
         let tm = song.tempo_map.clone();
         let time_map = time::SpTimeMap::new(tm.clone(), engine.sp_mode());
@@ -154,12 +159,22 @@ pub fn run(song: Song, opts: &Options, cancel: &AtomicBool) -> Result<Output, St
     let Some(path) = optimiser.optimal_path() else {
         return Err(if optimiser.gave_up() { "This chart has too many possible paths to look through." } else { "Cancelled" }.into());
     };
-    let summary = processed.path_summary(&path);
+    let mut summary = processed.path_summary(&path);
     image.add_sp_phrases(&track, tm, &[]);
     image.add_sp_acts(&processed.points, tm, &path);
     image.add_measure_values(&processed.points, tm, &path);
     image.add_sp_percent_values(&processed.sp_data, time_map, &processed.points, &path, &processed);
     image.set_total_score(&processed, &path);
+    if let Some(last) = path.activations.last() {
+        // Where sustains are let go of early, up to the end of the last activation.
+        let end = processed.points.get(last.act_end).position.beat;
+        let mut measures: Vec<usize> = processed.sp_data.let_go.iter().map(|t| tm.tick_to_beats(*t)).filter(|b| *b <= end).map(|b| image.measure(b)).collect();
+        measures.dedup();
+        if !measures.is_empty() {
+            let runs = measures.chunk_by(|a, b| b - a == 1).map(|r| if r.len() == 1 { r[0].to_string() } else { format!("{}-{}", r[0], r[r.len() - 1]) });
+            summary += &format!("\nLet go early: measure{} {}", if measures.len() == 1 { "" } else { "s" }, runs.collect::<Vec<_>>().join(", "));
+        }
+    }
     let plan = Plan::new(&processed.points, tm, &path, &image.blue_ranges).into();
     Ok(Output { summary, image, plan })
 }

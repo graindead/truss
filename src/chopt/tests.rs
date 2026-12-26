@@ -585,6 +585,31 @@ fn chopt_tr_counts_whammy_once() {
 }
 
 #[test]
+fn letting_go_early_counts_the_overlap_twice() {
+    // At 120 BPM a note can be hit 26.88 ticks early or late. Sustains 158 long, 96 apart, on two frets in turn.
+    let whammy = |version, overlaps, length: i32, squeeze: f64| {
+        let mut t = NoteTrack::new((0..8).map(|i| make_note(960 + 96 * i, length, i as usize % 2)).chain([note(3000)]).collect(), 192, false, false, 65, version);
+        t.set_sp_phrases(vec![sp(960, 700)]);
+        let tm = SpTimeMap::new(TempoMap::default(), SpMode::Measure);
+        let s = PathingSettings { overlaps, squeeze, ..PathingSettings::new(Engine::clone_hero(false, version)) };
+        let d = super::sp::SpData::new(&t, &tm, &s);
+        // In ticks.
+        ((d.available_whammy_all(0.0, 12.0) * 30.0 * 192.0).round() as i32, d.let_go.len())
+    };
+    let once = 27 + 96 * 7 + 158;
+    assert_eq!(whammy(Version::Tr, false, 158, 1.0), (once, 0));
+    // Let go 14 ticks after each of the other seven: 48 more each time.
+    assert_eq!(whammy(Version::Tr, true, 158, 1.0), (once + 48 * 7, 7));
+    // Too late to wait for: the last quarter starts 32 after the next note, or 14 with no squeezing.
+    assert_eq!(whammy(Version::Tr, true, 176, 1.0), (once + 18, 0));
+    assert_eq!(whammy(Version::Tr, true, 158, 0.001), (once, 0));
+    // Only CHOpt-TR.
+    for v in [Version::V1_19, Version::V1_13] {
+        assert_eq!(whammy(v, true, 158, 1.0), whammy(v, false, 158, 1.0));
+    }
+}
+
+#[test]
 fn chopt_tr_leaves_short_sustains_out_of_the_base_score() {
     let base = |v| NoteTrack::new(vec![sus(0, 63), sus(192, 64)], 192, false, false, 65, v).base_score();
     assert_eq!((base(Version::V1_19), base(Version::Tr)), (100 + 17, 100 + 9));
@@ -676,7 +701,7 @@ fn dump_activations() {
         let Some(track) = song.tracks.get(&(Instrument::Guitar, Difficulty::Expert)).cloned() else { continue };
         song.speedup(speed);
         let engine = Engine { speed, ..Engine::clone_hero(precision, song.version) };
-        let s = PathingSettings::new(engine);
+        let s = PathingSettings { overlaps: std::env::var_os("CHOPT_OVERLAPS").is_some(), ..PathingSettings::new(engine) };
         let tm = SpTimeMap::new(song.tempo_map.clone(), engine.sp_mode());
         let ps = ProcessedSong::new(&track, &tm, &[], &s);
         let n = ps.points.len();

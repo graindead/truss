@@ -59,6 +59,8 @@ pub struct SpData {
     old_rules: bool,
     /// CHOpt-TR's: whammy is never counted twice.
     pub tr: bool,
+    /// The notes a sustain is let go of before (see `let_go`), in ticks.
+    pub let_go: Vec<i32>,
 }
 
 fn is_note_part_of_phrase(track: &NoteTrack, note: &Note) -> bool {
@@ -148,6 +150,51 @@ fn whammy_spans(track: &NoteTrack, s: &PathingSettings, tm: &SpTimeMap) -> Vec<S
     spans
 }
 
+/// CHOpt-TR: a sustain let go of in its last quarter of a beat is whammied to its end at once, and
+/// one hit after that is whammied from when it's hit. So where Star Power sustains overlap, letting
+/// go of the first before hitting the next (late, if need be) counts the overlap twice. Returns the
+/// notes it's done before.
+fn let_go(spans: &mut [SpSustain], track: &NoteTrack, s: &PathingSettings, tm: &SpTimeMap) -> Vec<i32> {
+    let burst = s.engine.burst_size(track.resolution);
+    let seconds = |tick: i32| tm.beats_to_seconds(tm.tick_to_beats(tick));
+    let mut before = Vec::new();
+    // The spans held, up to here, and which of them ends last.
+    let mut last: Option<usize> = None;
+    let mut i = 0;
+    while i < spans.len() {
+        let note = spans[i].note_position;
+        let chord = i..i + spans[i..].iter().take_while(|x| x.note_position == note).count();
+        if let Some(held) = last.map(|l| spans[l])
+            && held.whammy_end.beat > tm.tick_to_beats(note as i32)
+        {
+            let n = track.notes.partition_point(|x| x.position < note as i32);
+            let t = seconds(note as i32);
+            let early_gap = if n > 0 { t - seconds(track.notes[n - 1].position) } else { f64::INFINITY };
+            let late_gap = track.notes.get(n + 1).map_or(f64::INFINITY, |x| seconds(x.position) - t);
+            let latest = tm.seconds_to_beats(t + s.engine.late_timing_window(early_gap, late_gap) * s.squeeze);
+            let hit = (held.whammy_end.beat - burst).max(held.whammy_start.beat).max(spans[i].whammy_start.beat);
+            if hit <= latest && hit < held.whammy_end.beat {
+                spans[last.unwrap_or(i)].releasable_for_burst = true;
+                for x in &mut spans[chord.clone()] {
+                    x.whammy_start = tm.pos(hit);
+                    // (Just after the last one's, or it'd be taken for the same.)
+                    let at = (x.whammy_end.beat - burst).max(hit + 1e-9);
+                    x.burst_position = SpPosition { beat: at, sp_measure: tm.beats_to_sp_measures(at) };
+                }
+                before.push(note as i32);
+                last = None;
+            }
+        }
+        for j in chord.clone() {
+            if last.is_none_or(|l| spans[j].whammy_end.beat > spans[l].whammy_end.beat) {
+                last = Some(j);
+            }
+        }
+        i = chord.end;
+    }
+    before
+}
+
 /// CHOpt 1.13.2's whammy: one stretch for each run of overlapping Star Power sustains.
 fn merged_whammy_spans(track: &NoteTrack, s: &PathingSettings, tm: &SpTimeMap) -> Vec<SpSustain> {
     let notes = &track.notes;
@@ -198,10 +245,14 @@ impl SpData {
             })
             .collect();
         let old_rules = engine.version.is_old();
+        let mut before = Vec::new();
         let sustains = if old_rules {
             merged_whammy_spans(track, s, time_map)
         } else {
             let mut sustains = whammy_spans(track, s, time_map);
+            if s.overlaps && engine.is_tr() {
+                before = let_go(&mut sustains, track, s, time_map);
+            }
             for sus in &mut sustains {
                 let secs = time_map.beats_to_seconds(sus.whammy_start.beat) + s.lazy_whammy + s.video_lag;
                 sus.whammy_start = time_map.pos(time_map.seconds_to_beats(secs));
@@ -218,6 +269,7 @@ impl SpData {
             default_net_sp_gain_rate: gain - 1.0 / 32.0,
             old_rules,
             tr: engine.is_tr(),
+            let_go: before,
         };
         if d.sustains.is_empty() {
             return d;
