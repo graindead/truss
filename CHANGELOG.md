@@ -3,6 +3,13 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.68
+
+- **Whammy pauses (CHOpt-TR, off by default).** While two Star Power sustains are held, keeping the
+  whammy still for a quarter of a second, letting go of one just before its end and then whammying
+  again counts the rest of it twice. The path image marks when to stop, let go and start again, only
+  where the path needs it.
+
 ## v0.1.67
 
 - **Pathing: CHOpt-TR.** Truss's own CHOpt version, with timing closer to Clone Hero v1.1's. Pick it

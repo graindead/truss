@@ -418,6 +418,9 @@ fn render_one_chart() {
     if std::env::var_os("CHOPT_OVERLAPS").is_some() {
         (opts.version, opts.overlaps) = (Version::Tr, true);
     }
+    if std::env::var_os("CHOPT_PAUSES").is_some() {
+        (opts.version, opts.pauses) = (Version::Tr, true);
+    }
     if std::env::var_os("CHOPT_MEDIUM").is_some() {
         opts.difficulty = Difficulty::Medium;
     }
@@ -612,6 +615,32 @@ fn letting_go_early_counts_the_overlap_twice() {
     // Only CHOpt-TR.
     for v in [Version::V1_19, Version::V1_13] {
         assert_eq!(whammy(v, true, 158, 1.0), whammy(v, false, 158, 1.0));
+    }
+}
+
+#[test]
+fn holding_the_whammy_still_counts_the_rest_twice() {
+    // At 120 BPM a quarter of a second is 96 ticks. A sustain on one fret, let go of in its last 48 with another held.
+    let whammy = |version, pauses, notes: Vec<Note>| {
+        let mut t = NoteTrack::new(notes.into_iter().chain([note(3000)]).collect(), 192, false, false, 65, version);
+        t.set_sp_phrases(vec![sp(960, 1000)]);
+        let tm = SpTimeMap::new(TempoMap::default(), SpMode::Measure);
+        let s = PathingSettings { pauses, ..PathingSettings::new(Engine::clone_hero(false, version)) };
+        let d = super::sp::SpData::new(&t, &tm, &s);
+        ((d.available_whammy_all(0.0, 12.0) * 30.0 * 192.0).round() as i32, d.pauses.iter().map(|p| p.end).collect::<Vec<_>>())
+    };
+    // 40 ms (15.36 ticks) to let go in, so 32.64 are left to count again.
+    let two = || vec![make_note(960, 384, 0), make_note(1152, 576, 1)];
+    assert_eq!(whammy(Version::Tr, false, two()), (27 + 768, vec![]));
+    assert_eq!(whammy(Version::Tr, true, two()), (27 + 768 + 33, vec![1344]));
+    // One after the other isn't enough, even with the second hit early.
+    let after = || vec![make_note(960, 192, 0), make_note(1152, 576, 1)];
+    assert_eq!(whammy(Version::Tr, true, after()), whammy(Version::Tr, false, after()));
+    // Ends 60 apart are too close to do both: one of them, as good as the other.
+    let three = || vec![make_note(960, 384, 0), make_note(1056, 348, 1), make_note(1152, 576, 2)];
+    assert_eq!(whammy(Version::Tr, true, three()), (27 + 768 + 33, vec![1404]));
+    for v in [Version::V1_19, Version::V1_13] {
+        assert_eq!(whammy(v, true, two()), whammy(v, false, two()));
     }
 }
 

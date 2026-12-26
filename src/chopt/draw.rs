@@ -285,9 +285,23 @@ fn draw_arrow(cv: &mut Canvas, x: i32, y: i32) {
 fn draw_let_go(cv: &mut Canvas, img: &PathImage) {
     // Above the section names, in a row that has one where these go.
     let names: Vec<_> = img.practice_sections.iter().map(|(pos, name)| (get_xy(img, *pos), 8 * name.len() as i32)).collect();
-    let marks: Vec<_> = img.let_go.iter().map(|m| get_xy(img, m.0)).collect();
+    let marks: Vec<_> = img.let_go.iter().map(|m| m.0).chain(img.pauses.iter().map(|p| p.0.let_go)).map(|b| get_xy(img, b)).collect();
     let named = |row: i32| names.iter().any(|((nx, ny), w)| *ny == row && marks.iter().any(|(x, y)| y == ny && x + 15 > *nx && x - 15 < nx + w));
-    for &(pos, late, frets) in &img.let_go {
+    for (p, _) in &img.pauses {
+        // A bar with an end each side, and two short strokes over it.
+        colour_beat_range(cv, img, LET_GO, (p.stop, p.again), (-15, -13), 1.0);
+        for beat in [p.stop, p.again] {
+            let (x, y) = get_xy(img, beat);
+            cv.rect(x, y - 18, x, y - 10, LET_GO, 1.0);
+        }
+        let (x, y) = get_xy(img, p.let_go);
+        let top = if named(y) { y - 42 } else { y - 29 };
+        for dx in [-4, 2] {
+            cv.rect(x + dx, top, x + dx + 2, top + 8, LET_GO, 1.0);
+        }
+    }
+    let pauses = img.pauses.iter().map(|(p, frets)| (p.let_go, 0, *frets));
+    for (pos, late, frets) in img.let_go.iter().copied().chain(pauses) {
         let (x, y) = get_xy(img, pos);
         // A line down to a block on each sustain let go of.
         for i in (0..6).filter(|i| frets & 1 << i != 0) {
@@ -367,10 +381,18 @@ pub fn render(img: &PathImage, y0: u32, y1: u32) -> Option<(u32, u32, Vec<u8>)> 
         colour_beat_range(&mut cv, img, PLAYED, *r, (MEASURE_HEIGHT + 3, MEASURE_HEIGHT + 6), 1.0);
     }
     draw_let_go(&mut cv, img);
+    let (x, y) = (LEFT_MARGIN, LEFT_MARGIN + 23 * 5 - 8);
     if !img.let_go.is_empty() {
-        let y = LEFT_MARGIN + 23 * 5 - 8;
-        draw_arrow(&mut cv, LEFT_MARGIN + 6, y + 14);
-        cv.text(LEFT_MARGIN + 18, y, "Early release    Next note: +ms late, -ms early", LET_GO, 16.0);
+        draw_arrow(&mut cv, x + 6, y + 14);
+        cv.text(x + 18, y, "Early release    Next note: +ms late, -ms early", LET_GO, 16.0);
+    }
+    if !img.pauses.is_empty() {
+        let x = if img.let_go.is_empty() { x } else { x + 420 };
+        cv.rect(x, y + 3, x + 24, y + 5, LET_GO, 1.0);
+        cv.rect(x, y, x, y + 8, LET_GO, 1.0);
+        cv.rect(x + 24, y, x + 24, y + 8, LET_GO, 1.0);
+        draw_arrow(&mut cv, x + 18, y + 16);
+        cv.text(x + 34, y, "Whammy pause", LET_GO, 16.0);
     }
     for pos in &img.missed {
         let (x, y) = get_xy(img, *pos);

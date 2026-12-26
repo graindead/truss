@@ -96,6 +96,7 @@ fn image_name(template: &str, c: &Named, o: &Options) -> String {
     let delay = format!("{} ms whammy delay", o.whammy_delay_ms);
     let speed = format!("{}% speed", o.speed);
     let overlaps = "early releases".to_string();
+    let pauses = "whammy pauses".to_string();
     let chopt = o.version.name().to_string();
     // The name says the speed itself, unless the template does.
     let suffix = format!(" ({}%)", o.speed);
@@ -126,6 +127,7 @@ fn image_name(template: &str, c: &Named, o: &Options) -> String {
                     (o.lazy_whammy_ms != usual.lazy_whammy_ms, &lazy),
                     (o.whammy_delay_ms != usual.whammy_delay_ms, &delay),
                     (o.overlaps && o.version == Version::Tr, &overlaps),
+                    (o.pauses && o.version == Version::Tr, &pauses),
                     (o.speed != usual.speed, &speed),
                     (o.lefty, &lefty),
                     (o.version != usual.version, &chopt),
@@ -323,6 +325,7 @@ pub enum Msg {
     Precision(bool),
     /// Count overlapping whammy twice (CHOpt-TR).
     Overlaps(bool),
+    Pauses(bool),
     Lefty(bool),
     Squeeze(u32),
     EarlyWhammy(u32),
@@ -666,6 +669,7 @@ impl PathTool {
             Msg::Difficulty(d) => self.opts.difficulty = d,
             Msg::Precision(b) => self.opts.precision = b,
             Msg::Overlaps(b) => self.opts.overlaps = b,
+            Msg::Pauses(b) => self.opts.pauses = b,
             Msg::Lefty(b) => self.opts.lefty = b,
             Msg::Squeeze(v) => self.set_gauge(Gauge::Squeeze, v, false),
             Msg::EarlyWhammy(v) => self.set_gauge(Gauge::EarlyWhammy, v, false),
@@ -1202,6 +1206,7 @@ impl PathTool {
             row![label("Difficulty"), pick_list(diffs, Some(o.difficulty), Msg::Difficulty).width(Length::Fill)].spacing(8).align_y(Alignment::Center),
             column![toggler(o.precision).label("Precision mode").text_size(13).on_toggle(Msg::Precision)]
                 .push((o.version == Version::Tr).then(|| toggler(o.overlaps).label("Early releases").text_size(13).on_toggle(Msg::Overlaps)))
+                .push((o.version == Version::Tr).then(|| toggler(o.pauses).label("Whammy pauses").text_size(13).on_toggle(Msg::Pauses)))
                 .spacing(10),
             rule::horizontal(1).style(crate::style::rule),
             row![label("Squeeze"), gauge(Gauge::Squeeze, Msg::Squeeze)].spacing(8).align_y(Alignment::Center),
@@ -1415,6 +1420,9 @@ mod tests {
         let twice = Options { overlaps: true, ..Options::default() };
         assert_eq!(name("{name} [{settings}]", &twice), "Song꞉ One", "it's only in CHOpt-TR");
         assert_eq!(name("{name} [{settings}]", &Options { version: Version::Tr, ..twice }), "Song꞉ One [early releases, CHOpt-TR]");
+        let still = Options { pauses: true, ..Options::default() };
+        assert_eq!(name("{name} [{settings}]", &still), "Song꞉ One", "it's only in CHOpt-TR");
+        assert_eq!(name("{name} [{settings}]", &Options { version: Version::Tr, ..still }), "Song꞉ One [whammy pauses, CHOpt-TR]");
         let ours = Options { version: Version::Tr, ..Options::default() };
         assert_eq!(name("{name} [{settings}]", &ours), "Song꞉ One [CHOpt-TR]");
         // Nothing changed: no empty brackets or stray dashes left.

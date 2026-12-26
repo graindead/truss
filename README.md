@@ -65,7 +65,8 @@ Power path, matching CHOpt 1.19 (Clone Hero v1.1) or 1.13.2 (v1.0, and the 4080 
 CHOpt-TR, Truss's own version with timing closer to Clone Hero v1.1's.
 CHOpt-TR also lists easier paths and what they cost, and where to activate after a missed phrase or
 activation. Early releases counts whammy twice where Star Power sustains overlap, and marks on the
-path where to let go (off by default).
+path where to let go (off by default). Whammy pauses does the same with two sustains held, by keeping
+the whammy still while one is let go of (also off by default).
 With FST, a solo play of the chart you pick is drawn next to it.
 
 **Library.** Shows which charts are missing album art, backgrounds, video or lyrics, finds

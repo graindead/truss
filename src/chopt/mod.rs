@@ -53,6 +53,9 @@ pub struct Options {
     /// CHOpt-TR only: let go of whammied sustains early where they overlap, which counts the
     /// overlap twice.
     pub overlaps: bool,
+    /// CHOpt-TR only: hold the whammy still while letting go of one of two whammied sustains, which
+    /// counts the rest of it twice.
+    pub pauses: bool,
     /// Calibration, -200..200 ms (not offered in Truss: only for comparing with CHOpt).
     pub video_lag_ms: i32,
     /// Song speed in %, a multiple of 5.
@@ -74,6 +77,7 @@ impl Default for Options {
             lazy_whammy_ms: 0,
             whammy_delay_ms: 0,
             overlaps: false,
+            pauses: false,
             video_lag_ms: 0,
             speed: 100,
             lefty: false,
@@ -117,6 +121,7 @@ impl Search {
         settings.lazy_whammy = opts.lazy_whammy_ms as f64 / 1000.0;
         settings.whammy_delay = opts.whammy_delay_ms as f64 / 1000.0;
         settings.overlaps = opts.overlaps;
+        settings.pauses = opts.pauses;
         settings.video_lag = opts.video_lag_ms.clamp(-200, 200) as f64 / 1000.0;
         let tm = song.tempo_map.clone();
         let time_map = time::SpTimeMap::new(tm.clone(), engine.sp_mode());
@@ -141,6 +146,36 @@ impl Search {
     }
 }
 
+/// Leaves out the whammy pauses the path does without.
+fn needed_pauses(processed: &mut processed::ProcessedSong, path: processed::Path, search: &Search, track: &song::NoteTrack, cancel: &AtomicBool) -> processed::Path {
+    let end = path.activations.last().map_or(0.0, |a| processed.points.get(a.act_end).position.beat);
+    let mut kept: Vec<sp::Pause> = processed.sp_data.pauses.iter().copied().filter(|p| p.stop <= end).collect();
+    let mut settings = search.settings.clone();
+    let mut path = path;
+    // Without this many from here on: all of them, or else fewer at a time.
+    let mut left = vec![(0, kept.len())];
+    while let Some((from, count)) = left.pop() {
+        if count == 0 || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
+        let mut without = kept.clone();
+        without.drain(from..from + count);
+        settings.only_pauses = Some(without.clone());
+        let before = std::mem::replace(&mut processed.sp_data, sp::SpData::new(track, &search.time_map, &settings));
+        let again = optimiser::Optimiser::new(processed, cancel, &settings).again(&path);
+        if let Some(p) = again {
+            (path, kept) = (p, without);
+        } else {
+            processed.sp_data = before;
+            if count > 1 {
+                // The later half first, so where the other starts doesn't move.
+                left.extend([(from, count / 2), (from + count / 2, count - count / 2)]);
+            }
+        }
+    }
+    path
+}
+
 fn squeeze(percent: u32) -> f64 {
     (percent.min(100) as f64 / 100.0).max(0.001)
 }
@@ -149,6 +184,12 @@ fn squeeze(percent: u32) -> f64 {
 fn held_at(track: &song::NoteTrack, tm: &time::TempoMap, l: &sp::LetGo) -> u8 {
     let before = track.notes.iter().take_while(|n| n.position < l.next);
     before.fold(0, |held, n| (0..6).filter(|&i| n.lengths[i] > 0 && tm.tick_to_beats(n.position + n.lengths[i]) > l.beat).fold(held, |h, i| h | 1 << i))
+}
+
+/// The frets of Star Power sustains that end here, a bit each.
+fn ending_at(track: &song::NoteTrack, end: i32) -> u8 {
+    let notes = track.notes.iter().take_while(|n| n.position < end).filter(|n| track.is_sp_note(n.position));
+    notes.fold(0, |held, n| (0..6).filter(|&i| n.lengths[i] > 0 && n.position + n.lengths[i] == end).fold(held, |h, i| h | 1 << i))
 }
 
 /// Finds the best path, by the rules the song was read for. `cancel` stops it early (returning an error).
@@ -160,11 +201,12 @@ pub fn run(song: Song, opts: &Options, cancel: &AtomicBool) -> Result<Output, St
     let Search { song, tm, time_map, .. } = &search;
     let mut image = PathImage::new(song, &track, &format!("{} {}", opts.difficulty, opts.instrument), opts.lefty);
     image.set_activation_opacity(opts.activation_opacity);
-    let processed = search.process(&track);
+    let mut processed = search.process(&track);
     let optimiser = optimiser::Optimiser::new(&processed, cancel, &search.settings);
     let Some(path) = optimiser.optimal_path() else {
         return Err(if optimiser.gave_up() { "This chart has too many possible paths to look through." } else { "Cancelled" }.into());
     };
+    let path = if processed.sp_data.pauses.is_empty() { path } else { needed_pauses(&mut processed, path, &search, &track, cancel) };
     let mut summary = processed.path_summary(&path);
     image.add_sp_phrases(&track, tm, &[]);
     image.add_sp_acts(&processed.points, tm, &path);
@@ -175,11 +217,14 @@ pub fn run(song: Song, opts: &Options, cancel: &AtomicBool) -> Result<Output, St
         // Where sustains are let go of early, up to the end of the last activation.
         let end = processed.points.get(last.act_end).position.beat;
         image.let_go = processed.sp_data.let_go.iter().filter(|l| l.beat <= end).map(|l| (l.beat, (l.late * 1000.0).round() as i32, held_at(&track, tm, l))).collect();
-        let mut measures: Vec<usize> = image.let_go.iter().map(|(b, ..)| image.measure(*b)).collect();
-        measures.dedup();
-        if !measures.is_empty() {
-            let runs = measures.chunk_by(|a, b| b - a == 1).map(|r| if r.len() == 1 { r[0].to_string() } else { format!("{}-{}", r[0], r[r.len() - 1]) });
-            summary += &format!("\nEarly releases: measure{} {}", if measures.len() == 1 { "" } else { "s" }, runs.collect::<Vec<_>>().join(", "));
+        image.pauses = processed.sp_data.pauses.iter().filter(|p| p.stop <= end).map(|p| (*p, ending_at(&track, p.end))).collect();
+        for (what, beats) in [("Early releases", image.let_go.iter().map(|l| l.0).collect::<Vec<_>>()), ("Whammy pauses", image.pauses.iter().map(|p| p.0.let_go).collect())] {
+            let mut measures: Vec<usize> = beats.into_iter().map(|b| image.measure(b)).collect();
+            measures.dedup();
+            if !measures.is_empty() {
+                let runs = measures.chunk_by(|a, b| b - a == 1).map(|r| if r.len() == 1 { r[0].to_string() } else { format!("{}-{}", r[0], r[r.len() - 1]) });
+                summary += &format!("\n{what}: measure{} {}", if measures.len() == 1 { "" } else { "s" }, runs.collect::<Vec<_>>().join(", "));
+            }
         }
     }
     let plan = Plan::new(&processed.points, tm, &path, &image.blue_ranges).into();

@@ -61,6 +61,8 @@ pub struct SpData {
     pub tr: bool,
     /// When sustains are let go of early (see `let_go`).
     pub let_go: Vec<LetGo>,
+    /// When the whammy is held still (see `pause`).
+    pub pauses: Vec<Pause>,
 }
 
 fn is_note_part_of_phrase(track: &NoteTrack, note: &Note) -> bool {
@@ -208,6 +210,109 @@ fn let_go(spans: &mut [SpSustain], track: &NoteTrack, s: &PathingSettings, tm: &
     before
 }
 
+/// How long a move of the whammy counts for, in seconds.
+const WHAMMY_LASTS: f64 = 0.25;
+/// How long there is to let go in, in seconds.
+const TO_LET_GO: f64 = 0.04;
+/// How long after a note its whammy can still count from the note, in seconds, with a little to spare.
+const NEW_SUSTAIN: f64 = 0.07;
+
+/// The whammy held still while a sustain is let go of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pause {
+    /// When to stop, let go, and whammy again, in beats.
+    pub stop: f64,
+    pub let_go: f64,
+    pub again: f64,
+    /// Where the sustain let go of ends, in ticks.
+    pub end: i32,
+}
+
+/// CHOpt-TR: with two Star Power sustains held, one let go of in its last quarter of a beat is
+/// whammied to its end at once. If the whammy then moves again after its last move has run out, the
+/// other is whammied from there, so the rest of the first counts twice. Returns the spans with the
+/// most of that, and when it's done.
+fn pause(spans: &[SpSustain], released: &[LetGo], track: &NoteTrack, s: &PathingSettings, tm: &SpTimeMap) -> (Vec<SpSustain>, Vec<Pause>) {
+    let burst = s.engine.burst_size(track.resolution);
+    let ticks = |beat: f64| tm.beats_to_ticks(beat);
+    let after = |beat: f64, secs: f64| tm.seconds_to_beats(tm.beats_to_seconds(beat) + secs);
+    let (mut out, mut pauses) = (Vec::new(), Vec::new());
+    let mut i = 0;
+    while i < spans.len() {
+        // The spans that go on into each other, up to where they're all let go of.
+        let (mut j, mut reach) = (i + 1, spans[i].whammy_end.beat);
+        while let Some(x) = spans.get(j)
+            && (x.note_position == spans[j - 1].note_position
+                || (x.note_position < ticks(reach) as f64 && !released.iter().any(|l| l.next as f64 == x.note_position)))
+        {
+            reach = reach.max(x.whammy_end.beat);
+            j += 1;
+        }
+        let group = &spans[i..j];
+        i = j;
+        let first = group.iter().map(|x| x.whammy_start.beat).fold(f64::INFINITY, f64::min);
+        // Each sustain that ends while another is held: the soonest to whammy again, its end, and the other's note.
+        let mut ends: Vec<(f64, f64, f64)> = Vec::new();
+        for a in group {
+            let end = a.whammy_end.beat;
+            let others = group.iter().filter(|b| b.whammy_end.beat > end && b.note_position < ticks(end) as f64);
+            let Some(other) = others.min_by(|x, y| x.whammy_start.beat.total_cmp(&y.whammy_start.beat)) else { continue };
+            let mut soonest = after((end - burst).max(other.whammy_start.beat), TO_LET_GO).max(after(first, WHAMMY_LASTS + TO_LET_GO));
+            for b in group {
+                let hit = tm.tick_to_beats(b.note_position as i32);
+                if hit < after(soonest, TO_LET_GO) {
+                    soonest = soonest.max(after(hit, NEW_SUSTAIN));
+                }
+            }
+            ends.push((soonest, end, other.note_position));
+        }
+        ends.sort_by(|x, y| x.1.total_cmp(&y.1).then(x.0.total_cmp(&y.0)));
+        ends.dedup_by(|x, y| x.1 == y.1);
+        // The most from each one on its own or after an earlier one: (gained, again, the earlier one).
+        let mut best: Vec<Option<(f64, f64, Option<usize>)>> = Vec::with_capacity(ends.len());
+        for &(soonest, end, _) in &ends {
+            let mut top: Option<(f64, f64, Option<usize>)> = None;
+            let earlier = best.iter().enumerate().filter_map(|(k, b)| b.map(|b| (b.0, after(b.1, WHAMMY_LASTS + TO_LET_GO), Some(k))));
+            for (gained, from, k) in std::iter::once((0.0, soonest, None)).chain(earlier) {
+                let again = soonest.max(from);
+                // Not for next to nothing.
+                if end - again >= burst * 0.2 && top.is_none_or(|t| gained + end - again > t.0) {
+                    top = Some((gained + end - again, again, k));
+                }
+            }
+            best.push(top);
+        }
+        let mut k = (0..best.len()).filter(|k| best[*k].is_some()).max_by(|x, y| best[*x].map(|b| b.0).partial_cmp(&best[*y].map(|b| b.0)).unwrap_or(std::cmp::Ordering::Equal));
+        let mut done = Vec::new();
+        while let Some(n) = k
+            && let Some((_, again, before)) = best[n]
+        {
+            done.push((again, ends[n].1, ends[n].2));
+            k = before;
+        }
+        if let Some(only) = &s.only_pauses {
+            done.retain(|d| only.iter().any(|p| p.end == ticks(d.1)));
+        }
+        if done.is_empty() {
+            out.extend_from_slice(group);
+            continue;
+        }
+        done.reverse();
+        let (mut from, mut note) = (first, group[0].note_position);
+        for (again, end, other) in done {
+            let at = SpPosition { beat: again, sp_measure: tm.beats_to_sp_measures(again) };
+            out.push(SpSustain { note_position: note, whammy_start: tm.pos(from), whammy_end: tm.pos(end), burst_position: at, releasable_for_burst: true });
+            pauses.push(Pause { stop: after(again, -WHAMMY_LASTS), let_go: after(again, -TO_LET_GO / 2.0), again, end: ticks(end) });
+            // (Just after the last one's, or it'd be taken for the same.)
+            (from, note) = (again + 1e-9, other);
+        }
+        let last = group.iter().fold(group[0], |l, x| if x.whammy_end.beat > l.whammy_end.beat { *x } else { l });
+        let at = last.burst_position.beat.max(from + 1e-9);
+        out.push(SpSustain { note_position: note, whammy_start: tm.pos(from), burst_position: SpPosition { beat: at, sp_measure: tm.beats_to_sp_measures(at) }, ..last });
+    }
+    (out, pauses)
+}
+
 /// CHOpt 1.13.2's whammy: one stretch for each run of overlapping Star Power sustains.
 fn merged_whammy_spans(track: &NoteTrack, s: &PathingSettings, tm: &SpTimeMap) -> Vec<SpSustain> {
     let notes = &track.notes;
@@ -258,13 +363,16 @@ impl SpData {
             })
             .collect();
         let old_rules = engine.version.is_old();
-        let mut before = Vec::new();
+        let (mut before, mut pauses) = (Vec::new(), Vec::new());
         let sustains = if old_rules {
             merged_whammy_spans(track, s, time_map)
         } else {
             let mut sustains = whammy_spans(track, s, time_map);
             if s.overlaps && engine.is_tr() {
                 before = let_go(&mut sustains, track, s, time_map);
+            }
+            if s.pauses && engine.is_tr() {
+                (sustains, pauses) = pause(&sustains, &before, track, s, time_map);
             }
             for sus in &mut sustains {
                 let secs = time_map.beats_to_seconds(sus.whammy_start.beat) + s.lazy_whammy + s.video_lag;
@@ -283,6 +391,7 @@ impl SpData {
             old_rules,
             tr: engine.is_tr(),
             let_go: before,
+            pauses,
         };
         if d.sustains.is_empty() {
             return d;

@@ -20,11 +20,14 @@ pub struct PathingSettings {
     pub whammy_delay: f64,
     /// CHOpt-TR: count the overlap of two whammied sustains twice (see `let_go`).
     pub overlaps: bool,
+    /// CHOpt-TR: count whammy twice by holding it still (see `pause`), only at these if given.
+    pub pauses: bool,
+    pub only_pauses: Option<Vec<super::sp::Pause>>,
 }
 
 impl PathingSettings {
     pub fn new(engine: Engine) -> Self {
-        PathingSettings { engine, squeeze: 1.0, early_whammy: 1.0, lazy_whammy: 0.0, video_lag: 0.0, whammy_delay: 0.0, overlaps: false }
+        PathingSettings { engine, squeeze: 1.0, early_whammy: 1.0, lazy_whammy: 0.0, video_lag: 0.0, whammy_delay: 0.0, overlaps: false, pauses: false, only_pauses: None }
     }
 }
 

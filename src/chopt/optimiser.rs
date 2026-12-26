@@ -557,6 +557,30 @@ impl<'a> Optimiser<'a> {
         path
     }
 
+    /// The same activations worked out again, for a song with less whammy; `None` if they no longer fit.
+    pub fn again(&self, path: &Path) -> Option<Path> {
+        let song = self.song;
+        let mut out = Path { score_boost: path.score_boost, ..Path::default() };
+        let mut v = self.advance_graph_vertex(Vertex { point: 0, position: SpPosition::NEG_INF, is_max_sp_vertex: false });
+        for a in &path.activations {
+            if v.point > a.act_start {
+                return None;
+            }
+            let act = ProtoActivation { act_start: a.act_start, act_end: a.act_end };
+            let first = if a.act_start == 0 { SpPosition::NEG_INF } else { song.points.get(a.act_start - 1).hit_window_start };
+            let (bar, start) = song.total_available_sp_with_earliest_pos(v.position.beat, v.point, a.act_start, first);
+            let cand = ActivationCandidate { act_start: a.act_start, act_end: a.act_end, earliest_activation_point: start, sp_bar: bar };
+            let result = song.is_candidate_valid(&cand, 1.0, SpPosition::NEG_INF);
+            if result.validity != ActValidity::Success {
+                return None;
+            }
+            let next = self.advance_graph_vertex(Vertex { point: song.points.first_after_current_phrase(a.act_end), position: result.ending_position, is_max_sp_vertex: false });
+            out.activations.push(self.activation(act, v, self.act_squeeze_level(act, v), next));
+            v = next;
+        }
+        Some(out)
+    }
+
     /// Which of these equally good activations needs the least squeeze, and how much.
     fn easiest(&self, acts: impl Iterator<Item = ProtoActivation>, from: Vertex) -> (usize, f64) {
         let mut best = (0, f64::INFINITY);
