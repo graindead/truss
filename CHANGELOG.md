@@ -3,6 +3,14 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.66
+
+- **Pathing: your play next to the path.** Your latest play of the chart is drawn on its path as soon
+  as you finish the song, with your activations, the notes you missed and how far you were from the
+  path's score. Each activation says whether it was on path, late, ended early or not used, and
+  about what that cost. Earlier plays can be picked too. Only with FST installed, for songs
+  played alone. The activations need FST v2.5.0 or later.
+
 ## v0.1.65
 
 - **FST:** the next FST version keeps its files in a folder of its own, `FST`, in Clone Hero's folder.

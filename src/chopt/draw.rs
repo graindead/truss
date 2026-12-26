@@ -4,7 +4,8 @@
 
 //! Draws a path image in CHOpt's layout: rows of 16 beats, notes on a five-lane staff, Star
 //! Power phrases in green, activations in blue (red where SP can't cover), whammy-free parts
-//! of activations in yellow, and running scores under each measure.
+//! of activations in yellow, and running scores under each measure. Truss adds a real play: a
+//! magenta bar under the staff where Star Power was on, and red boxes around missed notes.
 
 use super::builder::{DrawnNote, PathImage, Range};
 use super::song::{FLAGS_HOPO, FLAGS_TAP};
@@ -26,10 +27,14 @@ const SOLO_HEIGHT: i32 = 10;
 /// Pixels per row of measures (for splitting the image into strips).
 pub const ROW_HEIGHT: u32 = DIST_BETWEEN_MEASURES as u32;
 
-type Rgb = [u8; 3];
+pub type Rgb = [u8; 3];
 const BLACK: Rgb = [0, 0, 0];
 const GREY: Rgb = [160, 160, 160];
 const LIGHT_GREY: Rgb = [224, 224, 224];
+
+/// Where Star Power was on in a real play, and the notes it missed.
+pub const PLAYED: Rgb = [225, 0, 150];
+const MISSED: Rgb = [220, 0, 0];
 
 pub fn image_height(img: &PathImage) -> u32 {
     (TOP_MARGIN + MARGIN + DIST_BETWEEN_MEASURES * img.rows.len() as i32) as u32
@@ -324,6 +329,16 @@ pub fn render(img: &PathImage, y0: u32, y1: u32) -> Option<(u32, u32, Vec<u8>)> 
     }
     for r in &img.blue_ranges {
         colour_beat_range(&mut cv, img, [0, 0, 255], *r, full, img.activation_opacity);
+    }
+    for r in &img.played {
+        colour_beat_range(&mut cv, img, PLAYED, *r, (MEASURE_HEIGHT + 3, MEASURE_HEIGHT + 6), 1.0);
+    }
+    for pos in &img.missed {
+        let (x, y) = get_xy(img, *pos);
+        let (x0, x1, y0, y1) = (x - 10, x + 10, y - 9, y + MEASURE_HEIGHT + 8);
+        for (a, b, c, d) in [(x0, y0, x1, y0 + 1), (x0, y1 - 1, x1, y1), (x0, y0, x0 + 1, y1), (x1 - 1, y0, x1, y1)] {
+            cv.rect(a, b, c, d, MISSED, 1.0);
+        }
     }
     let (w, h) = (cv.pix.width(), cv.pix.height());
     Some((w, h, cv.pix.take()))

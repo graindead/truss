@@ -392,6 +392,11 @@ pub enum Msg {
 }
 
 impl Page {
+    /// The plays kept, again after each new one, and whether Clone Hero has FST.
+    pub fn plays(&mut self, plays: Arc<crate::sections::Plays>, fst: bool) -> Task<Msg> {
+        self.paths.plays(plays, fst).map(Msg::Paths)
+    }
+
     pub fn update(&mut self, m: Msg, cx: &Ctx) -> (Task<Msg>, Out) {
         let (task, out) = match m {
             Msg::Tab(Tab::Issues) if !ISSUE_SCANNER_ENABLED => (Task::none(), Out::None),

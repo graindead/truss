@@ -91,7 +91,7 @@ fn chosen(names: &[(String, usize)], picked: &[String]) -> Vec<String> {
 }
 
 /// A play's part, as charts name it, if it's on five frets.
-fn part(p: &Play) -> Option<(&'static str, String)> {
+pub(crate) fn part(p: &Play) -> Option<(&'static str, String)> {
     let plain: String = p.instrument.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
     let instrument = ["guitar", "guitarcoop", "rhythm", "bass", "keys"].into_iter().find(|i| *i == plain)?;
     Some((instrument, p.difficulty.to_lowercase()))
@@ -100,8 +100,13 @@ fn part(p: &Play) -> Option<(&'static str, String)> {
 /// Whether a play says something about how its notes went: they were the chart's own, and it was
 /// a real try.
 fn counts(p: &Play) -> bool {
-    let same_notes = |o: &crate::sections::Outcome| o.detail.as_ref().is_none_or(|d| d.modifiers.iter().all(|m| SAME_NOTES.contains(&m.as_str())));
-    p.missed_ticks.is_some() && p.missed() * 2 < p.notes() && p.outcome.as_ref().is_none_or(same_notes)
+    p.missed_ticks.is_some() && p.missed() * 2 < p.notes() && same_notes(p)
+}
+
+/// Played with the notes as they're charted.
+pub(crate) fn same_notes(p: &Play) -> bool {
+    let detail = p.outcome.as_ref().and_then(|o| o.detail.as_ref());
+    detail.is_none_or(|d| d.modifiers.iter().all(|m| SAME_NOTES.contains(&m.as_str())))
 }
 
 /// The step of `SPEEDS` a note belongs to, by the closer of the notes beside it.
@@ -563,6 +568,8 @@ mod tests {
             sections: vec![Section { name: "All".into(), hit: notes - missed.len() as u32, notes }],
             outcome: None,
             missed_ticks: Some(missed.to_vec()),
+            sp: None,
+            alone: false,
         }
     }
 

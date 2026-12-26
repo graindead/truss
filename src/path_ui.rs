@@ -3,6 +3,8 @@
 
 use crate::chopt::{self, Difficulty, Instrument, Options, Output, Song, Version};
 use crate::library::LocalChart;
+use crate::path_play::Comparison;
+use crate::sections::{Play, Plays};
 use crate::settings::Settings;
 use iced::widget::{button, column, container, image, mouse_area, pick_list, row, rule, scrollable, slider, text, text_input, toggler};
 use iced::{Alignment, Element, Length, Task};
@@ -181,11 +183,22 @@ pub struct Result_ {
     pub output: Output,
     /// What it was found with (the controls may have moved since).
     opts: Options,
+    /// The play drawn on it, and how it went.
+    play: Option<Mark>,
+    comparison: Option<Comparison>,
     strips: Vec<image::Handle>,
     seconds: f64,
 }
 
 impl Result_ {
+    /// Draws a path, with a play on it.
+    fn new(mut output: Output, opts: Options, play: Option<&Play>, seconds: f64) -> Self {
+        let comparison = play.map(|p| Comparison::new(&output.plan, p));
+        output.image.played = comparison.as_ref().map(Comparison::played).unwrap_or_default();
+        output.image.missed = comparison.as_ref().map(|c| c.missed_beats.clone()).unwrap_or_default();
+        Result_ { strips: render_strips(&output), output, opts, play: play.map(mark), comparison, seconds }
+    }
+
     /// Its image's file name, without .png.
     fn file_name(&self, template: &str) -> String {
         let i = &self.output.image;
@@ -196,6 +209,40 @@ impl Result_ {
 impl std::fmt::Debug for Result_ {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Result_")
+    }
+}
+
+/// A play as drawn: when, whose, and whether its missed notes and activations were known (FST's
+/// history can bring them a moment after the score).
+type Mark = (String, usize, bool, bool);
+
+fn mark(p: &Play) -> Mark {
+    (p.at.clone(), p.player, p.missed_ticks.is_some(), p.sp.is_some())
+}
+
+/// The play is of the part and speed the path is for, alone, with the notes as charted.
+fn fits(p: &Play, o: &Options) -> bool {
+    let instrument = match o.instrument {
+        Instrument::Guitar => "guitar",
+        Instrument::GuitarCoop => "guitarcoop",
+        Instrument::Bass => "bass",
+        Instrument::Rhythm => "rhythm",
+        Instrument::Keys => "keys",
+    };
+    p.alone && p.speed == o.speed && crate::weak::part(p).is_some_and(|(i, d)| i == instrument && d == o.difficulty.label().to_lowercase()) && crate::weak::same_notes(p)
+}
+
+/// An entry of the play picker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    /// None: no play on the path.
+    key: Option<(String, usize)>,
+    label: String,
+}
+
+impl std::fmt::Display for Choice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
     }
 }
 
@@ -239,10 +286,21 @@ pub struct PathTool {
     saved: Option<Result<PathBuf, String>>,
     /// The image made for the path showing, once it's been opened: opening it again reuses it.
     opened: Option<PathBuf>,
+    plays: Arc<Plays>,
+    /// Clone Hero has FST. Without it no play is shown.
+    fst: bool,
+    /// What the plays call the open chart (`Play::chart`), once it's been read.
+    chart_id: Option<String>,
+    /// The picked play, or none (None in it). None: the latest.
+    pick: Option<Option<(String, usize)>>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Msg {
+    /// What the plays call this chart.
+    Identified(Arc<LocalChart>, Option<String>),
+    /// A play to hold up to the path, or none.
+    Play(Choice),
     Query(String),
     Pick(Arc<LocalChart>),
     Change,
@@ -388,18 +446,47 @@ impl PathTool {
         }
     }
 
-    /// Draws the path showing again if the activation opacity isn't the one it was drawn with.
+    /// The plays a path with these options can be compared with, newest first.
+    fn fitting<'a>(&'a self, o: &Options) -> impl Iterator<Item = &'a Play> {
+        self.chart_id.as_ref().filter(|_| self.fst).and_then(|id| self.plays.get(id)).into_iter().flatten().filter(move |p| fits(p, o))
+    }
+
+    /// The one to draw on it.
+    fn wanted(&self, o: &Options) -> Option<&Play> {
+        match &self.pick {
+            Some(None) => None,
+            Some(Some((at, player))) => self.fitting(o).find(|p| p.at == *at && p.player == *player),
+            None => self.fitting(o).next(),
+        }
+    }
+
+    /// The plays kept, again after each new one. A new one of the path showing is drawn on it.
+    pub fn plays(&mut self, plays: Arc<Plays>, fst: bool) -> Task<Msg> {
+        let newest = |t: &Self| match &t.result {
+            Some(Ok(r)) => t.fitting(&r.opts).next().map(|p| p.at.clone()),
+            _ => None,
+        };
+        let before = newest(self);
+        (self.plays, self.fst) = (plays, fst);
+        if newest(self) != before && self.pick != Some(None) {
+            self.pick = None;
+        }
+        self.redraw()
+    }
+
+    /// Draws the path showing again if the activation opacity or the play isn't the one it was
+    /// drawn with.
     fn redraw(&self) -> Task<Msg> {
         let Some(Ok(res)) = &self.result else { return Task::none() };
         let mut output = res.output.clone();
-        if !output.image.set_activation_opacity(self.opts.activation_opacity) {
+        let play = self.wanted(&res.opts).cloned();
+        if !output.image.set_activation_opacity(self.opts.activation_opacity) && play.as_ref().map(mark) == res.play {
             return Task::none();
         }
         let (id, seconds, opts) = (self.run_id, res.seconds, res.opts.clone());
         Task::future(async move {
             tokio::task::spawn_blocking(move || {
-                let strips = render_strips(&output);
-                Msg::Redrawn(id, Arc::new(Result_ { output, opts, strips, seconds }))
+                Msg::Redrawn(id, Arc::new(Result_::new(output, opts, play.as_ref(), seconds)))
             })
             .await
             .ok()
@@ -412,12 +499,21 @@ impl PathTool {
         let Some(c) = self.chart.clone() else { return Task::none() };
         self.loading = true;
         let version = self.opts.version;
-        Task::perform(
+        let same = c.clone();
+        let identify = Task::perform(
+            async move { tokio::task::spawn_blocking(move || crate::local_scores::notes_md5_text(&same)).await.ok().flatten() },
+            {
+                let c = c.clone();
+                move |id| Msg::Identified(c.clone(), id)
+            },
+        );
+        let read = Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || load_chart(&c, version).map(Arc::new)).await.map_err(|e| e.to_string()).and_then(|r| r)
             },
             move |r| Msg::Loaded(version, r),
-        )
+        );
+        Task::batch([identify, read])
     }
 
     /// The options with the typed numbers read in.
@@ -451,6 +547,16 @@ impl PathTool {
     fn update_inner(&mut self, m: Msg, s: &Settings) -> Task<Msg> {
         match m {
             Msg::Query(q) => self.query = q,
+            Msg::Identified(c, id) => {
+                if self.chart.as_ref().is_some_and(|now| Arc::ptr_eq(now, &c)) {
+                    self.chart_id = id;
+                    return self.redraw();
+                }
+            }
+            Msg::Play(c) => {
+                self.pick = Some(c.key);
+                return self.redraw();
+            }
             Msg::Pick(c) => {
                 self.stop();
                 self.chart = Some(c.clone());
@@ -459,6 +565,8 @@ impl PathTool {
                 self.opened = None;
                 self.saved = None;
                 self.rerun = false;
+                self.chart_id = None;
+                self.pick = None;
                 self.opts.version = version_of(s);
                 if self.speed.is_empty() {
                     self.opts.activation_opacity = s.chopt_activation_opacity.min(100);
@@ -480,6 +588,8 @@ impl PathTool {
             Msg::Change => {
                 self.stop();
                 self.chart = None;
+                self.chart_id = None;
+                self.pick = None;
                 self.song = None;
                 self.result = None;
                 self.opened = None;
@@ -559,7 +669,11 @@ impl PathTool {
             }
             Msg::Redrawn(id, res) => {
                 // Not if another path has been found since, or the slider has moved on.
-                if id == self.run_id && self.result.is_some() && !res.output.image.clone().set_activation_opacity(self.opts.activation_opacity) {
+                if id == self.run_id
+                    && self.result.is_some()
+                    && !res.output.image.clone().set_activation_opacity(self.opts.activation_opacity)
+                    && self.wanted(&res.opts).map(mark) == res.play
+                {
                     self.result = Some(Ok(res));
                     self.opened = None;
                 }
@@ -580,14 +694,14 @@ impl PathTool {
                 self.run_id += 1;
                 let id = self.run_id;
                 let (song, opts) = ((*song).clone(), self.opts.clone());
+                let play = self.wanted(&opts).cloned();
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
                             let t = std::time::Instant::now();
                             let output = chopt::run(song, &opts, &cancel)?;
                             let seconds = t.elapsed().as_secs_f64();
-                            let strips = render_strips(&output);
-                            Ok(Arc::new(Result_ { output, opts, strips, seconds }))
+                            Ok(Arc::new(Result_::new(output, opts, play.as_ref(), seconds)))
                         })
                         .await
                         .map_err(|e| e.to_string())
@@ -607,7 +721,7 @@ impl PathTool {
                 self.running = None;
                 self.result = Some(r);
                 self.opened = None;
-                // The slider may have moved while the path was being found.
+                // The slider may have moved, or a song been played, while the path was being found.
                 return self.redraw();
             }
             Msg::Save => {
@@ -778,6 +892,7 @@ impl PathTool {
                     container(text(res.output.summary.clone()).size(13).font(iced::Font::MONOSPACE)).padding(10).width(Length::Fill).style(crate::style::panel),
                 ]
                 .spacing(10);
+                top = top.push(self.play_view(res));
                 match &self.saved {
                     Some(Ok(p)) => top = top.push(text(format!("Saved to {}", p.display())).size(12).style(text::success)),
                     Some(Err(e)) => top = top.push(text(format!("Couldn't save: {e}")).size(12).style(text::danger)),
@@ -793,6 +908,102 @@ impl PathTool {
         row![container(left).padding(16).height(Length::Fill), rule::vertical(1).style(crate::style::rule), container(right).width(Length::Fill).height(Length::Fill)]
             .height(Length::Fill)
             .into()
+    }
+
+    /// The play drawn on the path, and how it went. None: there isn't one of this part.
+    fn play_view<'a>(&'a self, res: &'a Result_) -> Option<Element<'a, Msg>> {
+        use crate::leaderboard_ui::thousands;
+        let who: std::collections::HashSet<&str> = self.fitting(&res.opts).map(|p| p.who.as_str()).collect();
+        let mut choices: Vec<Choice> = self
+            .fitting(&res.opts)
+            .map(|p| {
+                let mut label = p.when();
+                if let Some(o) = &p.outcome {
+                    label += &format!("  ·  {}", thousands(o.score));
+                }
+                if who.len() > 1 && !p.who.is_empty() {
+                    label += &format!("  ·  {}", p.who);
+                }
+                Choice { key: Some((p.at.clone(), p.player)), label }
+            })
+            .collect();
+        if choices.is_empty() {
+            return None;
+        }
+        choices.push(Choice { key: None, label: "None".into() });
+        let key = self.wanted(&res.opts).map(|p| (p.at.clone(), p.player));
+        let now = choices.iter().find(|c| c.key == key).cloned();
+        let muted = crate::style::muted_text;
+        let mut col = column![
+            row![text("Your play").size(13).font(crate::BOLD), pick_list(choices, now, Msg::Play).text_size(12).padding([4, 8]).style(crate::style::quiet_pick_list)]
+                .spacing(12)
+                .align_y(Alignment::Center)
+        ]
+        .spacing(10);
+        if let Some(c) = &res.comparison {
+            // "-1,200", "+300", "0"
+            let signed = |n: i64| format!("{}{}", if n > 0 { "+" } else { "" }, thousands(n));
+            let line = |label: &'static str, value: String, more: String| {
+                row![text(label).size(12).style(muted).width(150), text(value).size(12).width(90), text(more).size(12).style(muted)].spacing(8)
+            };
+            let of = |yours: i64, path: i32| format!("of {}  ({})", thousands(i64::from(path)), signed(yours - i64::from(path)));
+            let mut lines = column![].spacing(4);
+            if let Some(s) = c.score {
+                lines = lines.push(line("Score", thousands(s), of(s, res.output.image.total_score)));
+            }
+            if let Some(s) = c.sp_score {
+                lines = lines.push(line("From Star Power", thousands(s), of(s, res.output.plan.boost)));
+            }
+            if let Some((hit, all)) = c.phrases {
+                lines = lines.push(line("Star Power phrases", hit.to_string(), format!("of {all}")));
+            }
+            let in_sp = c.missed_in_sp.filter(|n| *n > 0).map(|n| format!("{n} in Star Power")).unwrap_or_default();
+            lines = lines.push(line("Missed notes", thousands(i64::from(c.missed)), in_sp));
+            col = col.push(lines);
+            match &c.activations {
+                None => col = col.push(text("Activation times weren't recorded").size(12).style(muted)),
+                Some(acts) => {
+                    let swatch = |[r, g, b]: [u8; 3], label: &'static str| {
+                        let dot = container(iced::widget::space()).width(9).height(9).style(move |_| container::background(iced::Color::from_rgb8(r, g, b)));
+                        container(row![dot, text(label).size(12).style(muted)].spacing(6).align_y(Alignment::Center)).width(130)
+                    };
+                    let place = |r: Option<(f64, f64)>| {
+                        let m = |b| res.output.image.measure(b);
+                        // (Where it runs out, not the start of the measure after.)
+                        r.map_or("–".into(), |(a, b)| match (m(a), m((b - 1e-3).max(a))) {
+                            (a, b) if a == b => format!("Measure {a}"),
+                            (a, b) => format!("Measures {a}–{b}"),
+                        })
+                    };
+                    let mut table = column![row![
+                        text("").size(12).width(24),
+                        swatch([0, 0, 255], "Path"),
+                        swatch(chopt::draw::PLAYED, "You"),
+                        text("").size(12).width(Length::Fill),
+                        text("Points").size(12).style(muted).width(70).align_x(Alignment::End),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)]
+                    .spacing(5);
+                    for a in acts {
+                        let quiet = a.number.is_some() && a.late + a.short == 0 && a.played.is_some();
+                        let style = move |t: &iced::Theme| if quiet { crate::style::muted_text(t) } else { text::Style::default() };
+                        table = table.push(
+                            row![
+                                text(a.number.map(|n| n.to_string()).unwrap_or_default()).size(12).style(muted).width(24),
+                                text(place(a.planned)).size(12).width(130),
+                                text(place(a.played)).size(12).width(130),
+                                text(a.result()).size(12).style(style).width(Length::Fill),
+                                text(signed(a.points)).size(12).style(style).width(70).align_x(Alignment::End),
+                            ]
+                            .spacing(8),
+                        );
+                    }
+                    col = col.push(table);
+                }
+            }
+        }
+        Some(container(col).padding(10).width(Length::Fill).style(crate::style::panel).into())
     }
 
     /// Where path images go and what they're called, with the name the next one gets.
@@ -939,7 +1150,7 @@ mod tests {
         assert!(none != usual && usual != solid, "the activation is drawn at each opacity");
         assert_eq!(usual, chopt::draw::render(&output.image, 0, chopt::draw::image_height(&output.image)).unwrap().2, "33 % is what a path starts with");
 
-        let mut tool = PathTool { result: Some(Ok(Arc::new(Result_ { strips: render_strips(&output), output, opts: Options::default(), seconds: 1.0 }))), ..Default::default() };
+        let mut tool = PathTool { result: Some(Ok(Arc::new(Result_::new(output, Options::default(), None, 1.0)))), ..Default::default() };
         // Moving it keeps nothing yet; letting go does, once.
         let mut s = Settings::default();
         assert_eq!(tool.update(Msg::Opacity(80), &s).1, None);
@@ -950,7 +1161,7 @@ mod tests {
         let drawn = |percent: u32| {
             let mut output = tool.result.as_ref().unwrap().as_ref().unwrap().output.clone();
             output.image.set_activation_opacity(percent);
-            Arc::new(Result_ { output, opts: Options::default(), strips: Vec::new(), seconds: 1.0 })
+            Arc::new(Result_ { output, opts: Options::default(), play: None, comparison: None, strips: Vec::new(), seconds: 1.0 })
         };
         let (old, new) = (drawn(50), drawn(80));
         let opacity = |t: &PathTool| t.result.as_ref().unwrap().as_ref().unwrap().output.image.activation_opacity;
@@ -960,6 +1171,90 @@ mod tests {
         assert_eq!(opacity(&tool), 0.33);
         let _ = tool.update(Msg::Redrawn(0, new), &s);
         assert_eq!(opacity(&tool), 0.8);
+    }
+
+    /// TRUSS_PLAY_OUT=<dir>: also saves the picture.
+    #[test]
+    fn a_new_play_is_drawn_on_the_path_showing() {
+        use crate::path_play::tests::{output, play};
+        let s = Settings::default();
+        let plays = |all: Vec<Play>| Arc::new(Plays::from([("AB".to_string(), all)]));
+        let chart = Arc::new(crate::library::test_chart("Me", "Test", 0));
+        let mut tool = PathTool { chart: Some(chart.clone()), result: Some(Ok(Arc::new(Result_::new(output(), Options::default(), None, 1.0)))), ..Default::default() };
+        tool.opts.activation_opacity = 33;
+        let wanted = |t: &PathTool| t.wanted(&Options::default()).map(|p| p.at.clone());
+        let first = play("1", Some(vec![(3000, 6000)]), &[192, 3840]);
+        let _ = tool.plays(plays(vec![first.clone()]), true);
+        assert_eq!(wanted(&tool), None, "the chart isn't known yet");
+        let _ = tool.update(Msg::Identified(Arc::new(crate::library::test_chart("Me", "Other", 0)), Some("AB".into())), &s);
+        assert_eq!(wanted(&tool), None, "that was another chart");
+        let _ = tool.update(Msg::Identified(chart, Some("AB".into())), &s);
+        assert_eq!(wanted(&tool).as_deref(), Some("1"));
+        // Drawn, unless it's no longer the one to draw.
+        let drawn = |p: &Play| Arc::new(Result_::new(output(), Options::default(), Some(p), 1.0));
+        let _ = tool.update(Msg::Redrawn(0, drawn(&play("0", None, &[]))), &s);
+        let shown = |t: &PathTool| t.result.as_ref().unwrap().as_ref().unwrap().clone();
+        assert!(shown(&tool).play.is_none());
+        let _ = tool.update(Msg::Redrawn(0, drawn(&first)), &s);
+        let r = shown(&tool);
+        assert_eq!((r.output.image.played.len(), r.output.image.missed.len()), (1, 2));
+        if let Some(dir) = std::env::var_os("TRUSS_PLAY_OUT") {
+            chopt::draw::save_png(&r.output.image, &PathBuf::from(dir).join("drawn-play.png")).unwrap();
+        }
+        assert!(tool.play_view(&r).is_some());
+        // An older one picked, then a new play: the new one. With none picked, it stays none.
+        let _ = tool.plays(plays(vec![play("2", None, &[]), first.clone()]), true);
+        let _ = tool.update(Msg::Play(Choice { key: Some(("1".into(), 0)), label: String::new() }), &s);
+        assert_eq!(wanted(&tool).as_deref(), Some("1"));
+        let _ = tool.plays(plays(vec![play("3", None, &[]), play("2", None, &[]), first.clone()]), true);
+        assert_eq!(wanted(&tool).as_deref(), Some("3"));
+        // Nothing without FST, and back with it.
+        let all = tool.plays.clone();
+        let _ = tool.plays(all.clone(), false);
+        assert!(wanted(&tool).is_none() && tool.play_view(&r).is_none());
+        let _ = tool.plays(all, true);
+        assert_eq!(wanted(&tool).as_deref(), Some("3"));
+        let _ = tool.update(Msg::Play(Choice { key: None, label: String::new() }), &s);
+        let _ = tool.plays(plays(vec![play("4", None, &[]), first.clone()]), true);
+        assert_eq!(wanted(&tool), None);
+        // Other parts and speeds aren't of this path.
+        for other in [Play { speed: 125, ..first.clone() }, Play { difficulty: "Hard".into(), ..first.clone() }, Play { instrument: "Bass".into(), ..first.clone() }, Play { alone: false, ..first.clone() }] {
+            assert!(!fits(&other, &Options::default()));
+        }
+    }
+
+    /// Saves a picture of the page with a made-up play on a real chart's path (nothing opens):
+    /// TRUSS_TEST_CHART="C:/…/notes.chart" TRUSS_PLAY_OUT=<dir> cargo test play_page
+    #[test]
+    fn play_page() {
+        use iced::advanced::{Layout, Renderer as _, layout, renderer, renderer::Headless, widget::Tree};
+        let (Some(chart), Some(dir)) = (std::env::var_os("TRUSS_TEST_CHART"), std::env::var_os("TRUSS_PLAY_OUT")) else { return };
+        let song = chopt::load(&std::fs::read(chart).unwrap(), false, b"", Version::default()).unwrap();
+        let output = chopt::run(song.clone(), &Options::default(), &AtomicBool::new(false)).unwrap();
+        let res = song.resolution as f64;
+        // The first on path, the second three beats late, the fourth not used, and one of its own.
+        let acts = output.plan.activations.iter().enumerate().filter(|(i, _)| *i != 3);
+        let mut sp: Vec<(i64, i64)> = acts.map(|(i, a)| (a.beats, if i == 1 { 3.0 } else { 0.0 })).map(|((a, b), by)| (((a + by) * res) as i64, ((b + by) * res) as i64)).collect();
+        sp.push(((2.0 * res) as i64, (8.0 * res) as i64));
+        let mut play = crate::path_play::tests::play("2026-12-26T09:33:49Z", Some(sp), &[]);
+        let detail = crate::sections::Detail { sp: i64::from(output.plan.boost) - 9000, phrases: (7, 8), ..Default::default() };
+        play.outcome = Some(crate::sections::Outcome { score: i64::from(output.image.total_score) - 12345, stars: 6, fc: false, pfc: false, detail: Some(detail) });
+        let mut tool = PathTool { chart: Some(Arc::new(crate::library::test_chart("Me", "Test", 0))), song: Some(Ok(Arc::new(song))), chart_id: Some("AB".into()), ..Default::default() };
+        tool.reset_inputs();
+        let _ = tool.plays(Arc::new(Plays::from([("AB".to_string(), vec![play.clone()])])), true);
+        tool.result = Some(Ok(Arc::new(Result_::new(output, Options::default(), Some(&play), 0.4))));
+        let s = Settings::default();
+        let theme = crate::themes::bridge_dark();
+        let size = iced::Size::new(1150.0, 1000.0);
+        let mut r = futures::executor::block_on(<iced::Renderer as Headless>::new(iced::Font::DEFAULT, iced::Pixels(16.0), Some("tiny-skia"))).unwrap();
+        let mut page: Element<'_, Msg> = tool.view(&[], &s);
+        let mut tree = Tree::new(&page);
+        let node = page.as_widget_mut().layout(&mut tree, &r, &layout::Limits::new(iced::Size::ZERO, size));
+        let all = iced::Rectangle::with_size(size);
+        r.reset(all);
+        page.as_widget().draw(&tree, &mut r, &theme, &renderer::Style { text_color: theme.palette().text }, Layout::new(&node), iced::mouse::Cursor::Unavailable, &all);
+        let pixels = r.screenshot(iced::Size::new(1150, 1000), 1.0, theme.palette().background);
+        ::image::save_buffer(PathBuf::from(dir).join("page.png"), &pixels, 1150, 1000, ::image::ColorType::Rgba8).unwrap();
     }
 
     #[test]

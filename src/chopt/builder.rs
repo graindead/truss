@@ -51,6 +51,9 @@ pub struct PathImage {
     pub activation_opacity: f32,
     pub total_score: i32,
     pub lefty: bool,
+    /// A real play: where Star Power was on, and the notes missed.
+    pub played: Vec<Range>,
+    pub missed: Vec<f64>,
 }
 
 fn time_sig_at(tm: &TempoMap, beat: f64) -> Option<(i32, i32)> {
@@ -110,6 +113,11 @@ enum DrainEvent {
 }
 
 impl PathImage {
+    /// The measure this is in, numbered as in the picture.
+    pub fn measure(&self, beat: f64) -> usize {
+        self.measure_lines.partition_point(|m| *m <= beat + 1e-6).clamp(1, self.measure_lines.len().max(2) - 1)
+    }
+
     /// Sets how solid activations are drawn (0-100 %); whether that changed anything.
     pub fn set_activation_opacity(&mut self, percent: u32) -> bool {
         let v = percent.min(100) as f32 / 100.0;
