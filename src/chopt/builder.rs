@@ -54,7 +54,7 @@ pub struct PathImage {
     /// A real play: where Star Power was on, and the notes missed.
     pub played: Vec<Range>,
     pub missed: Vec<f64>,
-    /// Where to let go of a sustain early, how late that makes the next note (ms), and the frets
+    /// Where to let go of a sustain early, how late to hit the next note (ms, below 0 is early), and the frets
     /// let go of (a bit each).
     pub let_go: Vec<(f64, i32, u8)>,
 }

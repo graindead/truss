@@ -192,7 +192,9 @@ fn let_go(spans: &mut [SpSustain], track: &NoteTrack, s: &PathingSettings, tm: &
                     let at = (x.whammy_end.beat - burst).max(hit + 1e-9);
                     x.burst_position = SpPosition { beat: at, sp_measure: tm.beats_to_sp_measures(at) };
                 }
-                before.push(LetGo { beat: hit, late: tm.beats_to_seconds(hit) - t, next: note as i32 });
+                // (Whole ticks can put it a hair before the note's window.)
+                let earliest = -s.engine.early_timing_window(early_gap, late_gap) * s.early_whammy;
+                before.push(LetGo { beat: hit, late: (tm.beats_to_seconds(hit) - t).max(earliest), next: note as i32 });
                 last = None;
             }
         }

@@ -606,6 +606,9 @@ fn letting_go_early_counts_the_overlap_twice() {
     // Too late to wait for: the last quarter starts 32 after the next note, or 14 with no squeezing.
     assert_eq!(whammy(Version::Tr, true, 176, 1.0), (once + 18, 0, 0));
     assert_eq!(whammy(Version::Tr, true, 158, 0.001), (once, 0, 0));
+    // Shorter ones: the next is hit early, and never before its window.
+    assert_eq!(whammy(Version::Tr, true, 100, 1.0).1, 7);
+    assert_eq!(whammy(Version::Tr, true, 100, 1.0).2, -70);
     // Only CHOpt-TR.
     for v in [Version::V1_19, Version::V1_13] {
         assert_eq!(whammy(v, true, 158, 1.0), whammy(v, false, 158, 1.0));

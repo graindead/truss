@@ -281,7 +281,7 @@ fn draw_arrow(cv: &mut Canvas, x: i32, y: i32) {
     }
 }
 
-/// Where to let go of a sustain early, and how many ms late to hit the next note.
+/// Where to let go of a sustain early, and how many ms late (or, below 0, early) to hit the next note.
 fn draw_let_go(cv: &mut Canvas, img: &PathImage) {
     // Above the section names, in a row that has one where these go.
     let names: Vec<_> = img.practice_sections.iter().map(|(pos, name)| (get_xy(img, *pos), 8 * name.len() as i32)).collect();
@@ -298,8 +298,8 @@ fn draw_let_go(cv: &mut Canvas, img: &PathImage) {
             cv.rect(x - 3, y + middle - half, x + 3, y + middle + half, LET_GO, 1.0);
         }
         draw_arrow(cv, x, y - 2);
-        if late > 0 {
-            let text = format!("+{late}");
+        if late != 0 {
+            let text = format!("{late:+}");
             cv.text(x - 4 * text.len() as i32, if named(y) { y - 44 } else { y - 31 }, &text, LET_GO, FONT_HEIGHT);
         }
     }
@@ -370,7 +370,7 @@ pub fn render(img: &PathImage, y0: u32, y1: u32) -> Option<(u32, u32, Vec<u8>)> 
     if !img.let_go.is_empty() {
         let y = LEFT_MARGIN + 23 * 5 - 8;
         draw_arrow(&mut cv, LEFT_MARGIN + 6, y + 14);
-        cv.text(LEFT_MARGIN + 18, y, "Early release    +ms: hit the next note this late", LET_GO, 16.0);
+        cv.text(LEFT_MARGIN + 18, y, "Early release    Next note: +ms late, -ms early", LET_GO, 16.0);
     }
     for pos in &img.missed {
         let (x, y) = get_xy(img, *pos);
