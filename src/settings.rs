@@ -86,6 +86,8 @@ pub struct Settings {
     pub glass_transparency: f32,
     /// Tools > Pathing: paths as CHOpt 1.13.2 finds them (Clone Hero v1.0), not the latest.
     pub chopt_1_13: bool,
+    /// The same, but as CHOpt-TR does.
+    pub chopt_tr: bool,
     /// Tools > Pathing: how solid activations are drawn, 0 to 100 %.
     pub chopt_activation_opacity: u32,
     /// Tools > Pathing: where path images go (Pictures\Truss when not set), and how their files
@@ -140,6 +142,7 @@ impl Default for Settings {
             window_backdrop: if cfg!(windows) { "frosted" } else { "off" }.into(),
             glass_transparency: 0.5,
             chopt_1_13: false,
+            chopt_tr: false,
             chopt_activation_opacity: 33,
             path_image_folder: None,
             path_image_name: crate::path_ui::DEFAULT_NAME.into(),
@@ -208,6 +211,12 @@ fn settings_file() -> Option<PathBuf> {
 }
 
 impl Settings {
+    /// Keeps the CHOpt version chosen.
+    pub fn keep_chopt(&mut self, v: crate::chopt::Version) {
+        use crate::chopt::Version;
+        (self.chopt_1_13, self.chopt_tr) = (v == Version::V1_13, v == Version::Tr);
+    }
+
     /// Every library folder, the default one first.
     pub fn all_library_folders(&self) -> Vec<PathBuf> {
         self.library_path.iter().chain(self.extra_library_folders.iter()).cloned().collect()

@@ -131,7 +131,7 @@ fn whammy_spans(track: &NoteTrack, s: &PathingSettings, tm: &SpTimeMap) -> Vec<S
             let whammy_end = tm.pos(tm.tick_to_beats(note.position + length));
             let mut burst = whammy_end;
             if engine.has_whammy_bursts() {
-                burst.beat = (burst.beat - engine.burst_size()).max(whammy_start.beat);
+                burst.beat = (burst.beat - engine.burst_size(track.resolution)).max(whammy_start.beat);
                 burst.sp_measure = tm.beats_to_sp_measures(burst.beat);
             }
             spans.push(SpSustain {

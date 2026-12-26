@@ -95,7 +95,7 @@ fn image_name(template: &str, c: &Named, o: &Options) -> String {
     let lazy = format!("{} ms lazy whammy", o.lazy_whammy_ms);
     let delay = format!("{} ms whammy delay", o.whammy_delay_ms);
     let speed = format!("{}% speed", o.speed);
-    let chopt = format!("CHOpt {}", o.version.number());
+    let chopt = o.version.name().to_string();
     // The name says the speed itself, unless the template does.
     let suffix = format!(" ({}%)", o.speed);
     let says_speed = template.contains("{speed}") || template.contains("{settings}");
@@ -167,7 +167,11 @@ fn image_name(template: &str, c: &Named, o: &Options) -> String {
 
 /// The CHOpt version chosen.
 fn version_of(s: &Settings) -> Version {
-    if s.chopt_1_13 { Version::V1_13 } else { Version::V1_19 }
+    match (s.chopt_tr, s.chopt_1_13) {
+        (true, _) => Version::Tr,
+        (_, true) => Version::V1_13,
+        _ => Version::V1_19,
+    }
 }
 
 /// Where path images go: the chosen folder, or Pictures\Truss (the Photos app can't open images
@@ -883,7 +887,7 @@ impl PathTool {
             Some(Ok(res)) => {
                 let mut top = column![
                     row![
-                        text(format!("Found in {:.2} s with CHOpt {}", res.seconds, res.opts.version.number())).size(12).width(Length::Fill),
+                        text(format!("Found in {:.2} s with {}", res.seconds, res.opts.version.name())).size(12).width(Length::Fill),
                         button(text("Open image").size(13)).padding([6, 12]).style(crate::style::secondary).on_press(Msg::Open),
                         button(text("Save image…").size(13)).padding([6, 12]).on_press(Msg::Save),
                     ]
@@ -1271,6 +1275,8 @@ mod tests {
         assert_eq!(name("{name} [{settings}]", &custom), "Song꞉ One [precision, 50% squeeze, 120% speed]");
         let old = Options { version: Version::V1_13, ..Options::default() };
         assert_eq!(name("{name} [{settings}]", &old), "Song꞉ One [CHOpt 1.13.2]");
+        let ours = Options { version: Version::Tr, ..Options::default() };
+        assert_eq!(name("{name} [{settings}]", &ours), "Song꞉ One [CHOpt-TR]");
         // Nothing changed: no empty brackets or stray dashes left.
         assert_eq!(name("{name} [{settings}]", &usual), "Song꞉ One");
         assert_eq!(name("{precision} - {name} - {lefty} - {score}", &usual), "Song꞉ One - 123456");
@@ -1312,7 +1318,11 @@ mod tests {
         let mut tool = PathTool { chart: Some(Arc::new(crate::library::test_chart("Me", "Test", 0))), song: Some(song(Version::V1_19)), ..Default::default() };
         tool.result = Some(Err("a path".into()));
         assert_eq!(tool.update(Msg::Version(Version::V1_13), &s).1, Some(Keep::Version(Version::V1_13)));
-        s.chopt_1_13 = true;
+        for v in Version::ALL {
+            s.keep_chopt(v);
+            assert_eq!(version_of(&s), v);
+        }
+        s.keep_chopt(Version::V1_13);
         // A chart still being read for the other version is dropped.
         let _ = tool.update(Msg::Loaded(Version::V1_19, song(Version::V1_19)), &s);
         assert!(tool.running.is_none());

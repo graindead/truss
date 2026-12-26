@@ -61,7 +61,8 @@ compare two players side by side, including who's ahead on the charts you've bot
 charts in your library, the Library tab also graphs how hard each part of the song is.
 
 **Star Power paths.** CHOpt is built in (Tools > Pathing). Pick a chart and Truss draws the best Star
-Power path, matching CHOpt 1.19 (Clone Hero v1.1) or 1.13.2 (v1.0, and the 4080 tournament version).
+Power path, matching CHOpt 1.19 (Clone Hero v1.1) or 1.13.2 (v1.0, and the 4080 tournament version), or with
+CHOpt-TR, Truss's own version with timing closer to Clone Hero v1.1's.
 With FST, your latest solo play of the chart is drawn next to it.
 
 **Library.** Shows which charts are missing album art, backgrounds, video or lyrics, finds

@@ -3919,7 +3919,7 @@ impl App {
                     }
                     tools_ui::Out::Pathing(keep) => {
                         match keep {
-                            path_ui::Keep::Version(v) => self.settings.chopt_1_13 = v.is_old(),
+                            path_ui::Keep::Version(v) => self.settings.keep_chopt(v),
                             path_ui::Keep::Opacity(v) => self.settings.chopt_activation_opacity = v,
                             path_ui::Keep::Folder(f) => self.settings.path_image_folder = f,
                             path_ui::Keep::Name(n) => self.settings.path_image_name = n,

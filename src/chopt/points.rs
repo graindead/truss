@@ -76,7 +76,7 @@ fn append_sustain_points(out: &mut Vec<Point>, position: i32, sust_length: i32, 
     if engine.version.is_old() {
         // Ticks half a tick early, and the last ones together half a tick late.
         let (mut pos, mut left) = (pos, float_len);
-        while left > engine.burst_size() * res && sust_ticks > 0 {
+        while left > engine.burst_size(resolution) * res && sust_ticks > 0 {
             pos += tick_gap;
             left -= tick_gap;
             out.push(hold_point(time_map.pos((pos - 0.5) / res), 1));
@@ -87,7 +87,7 @@ fn append_sustain_points(out: &mut Vec<Point>, position: i32, sust_length: i32, 
         }
         return;
     }
-    let burst_offset = (float_len - engine.burst_size() * res).max(0.0);
+    let burst_offset = (float_len - engine.burst_size(resolution) * res).max(0.0);
     let mut i = 1;
     while (i as f64) * tick_gap < burst_offset && sust_ticks > 0 {
         let beat = (pos + i as f64 * tick_gap) / res;

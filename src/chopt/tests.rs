@@ -9,10 +9,10 @@ use super::song::*;
 use super::time::{SpMode, SpTimeMap, TempoMap};
 use std::sync::atomic::AtomicBool;
 
-/// The CHOpt release the comparisons below run as: CHOPT_VERSION, else the usual one.
+/// The CHOpt release the comparisons below run as: CHOPT_VERSION (as its name), else the usual one.
 fn version() -> Version {
     let wanted = std::env::var("CHOPT_VERSION").unwrap_or_default();
-    Version::ALL.into_iter().find(|v| v.number() == wanted).unwrap_or_default()
+    Version::ALL.into_iter().find(|v| v.name() == wanted).unwrap_or_default()
 }
 
 fn note(pos: i32) -> Note {

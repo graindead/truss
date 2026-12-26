@@ -34,7 +34,7 @@ use std::sync::atomic::AtomicBool;
 /// Which game rules and how the player plays (all as in CHOpt's options).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
-    /// The CHOpt release to match. A song is read for one (see `load`), and its paths are too.
+    /// The CHOpt release to match, or CHOpt-TR. A song is read for one (see `load`), and its paths are too.
     pub version: Version,
     pub instrument: Instrument,
     pub difficulty: Difficulty,
@@ -98,7 +98,7 @@ pub fn run(mut song: Song, opts: &Options, cancel: &AtomicBool) -> Result<Output
     };
     let speed = (opts.speed.clamp(5, 5000) / 5 * 5) as i32;
     song.speedup(speed);
-    let engine = engine::Engine::clone_hero(opts.precision, song.version);
+    let engine = engine::Engine { speed, ..engine::Engine::clone_hero(opts.precision, song.version) };
     let mut settings = points::PathingSettings::new(engine);
     settings.squeeze = (opts.squeeze.min(100) as f64 / 100.0).max(0.001);
     // Independent of squeeze, as in CHOpt.
