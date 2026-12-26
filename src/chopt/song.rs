@@ -231,8 +231,10 @@ impl NoteTrack {
 
     fn compute_base_score_ticks(&mut self) {
         let mut total: i64 = 0;
+        // CHOpt-TR: the game leaves sustains shorter than a third of a beat out of the base score.
+        let least = if self.version == Version::Tr { (self.resolution + 2) / 3 } else { 0 };
         for n in &self.notes {
-            let mut ls: Vec<i32> = n.lengths.iter().copied().filter(|l| *l != ABSENT).collect();
+            let mut ls: Vec<i32> = n.lengths.iter().filter(|l| **l != ABSENT).map(|&l| if l < least { 0 } else { l }).collect();
             ls.sort_unstable();
             if ls.first() == ls.last() {
                 total += *ls.first().unwrap_or(&0) as i64;

@@ -57,6 +57,8 @@ pub struct SpData {
     default_net_sp_gain_rate: f64,
     /// CHOpt 1.13.2's rules: overlapping sustains count as one, with no bursts.
     old_rules: bool,
+    /// CHOpt-TR's: whammy is never counted twice.
+    pub tr: bool,
 }
 
 fn is_note_part_of_phrase(track: &NoteTrack, note: &Note) -> bool {
@@ -215,6 +217,7 @@ impl SpData {
             sp_gain_rate: gain,
             default_net_sp_gain_rate: gain - 1.0 / 32.0,
             old_rules,
+            tr: engine.is_tr(),
         };
         if d.sustains.is_empty() {
             return d;
@@ -297,8 +300,11 @@ impl SpData {
             if sp < 0.0 || sustain_end.beat >= end.beat {
                 return sp;
             }
-            start = sustain_end;
-            reserved = s.whammy_end.beat - sustain_end.beat;
+            // Past where the burst could start, the whammy (and drain) up to here is counted already.
+            if !(self.tr && start.beat > sustain_end.beat) {
+                start = sustain_end;
+            }
+            reserved = (s.whammy_end.beat - start.beat).max(0.0);
             end_of_reserved = s.whammy_end;
             last_burst = s.burst_position.beat;
         }

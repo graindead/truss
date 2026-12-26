@@ -546,3 +546,119 @@ fn run_list() {
     }
     std::fs::write(list.with_file_name("ours.txt"), ours).unwrap();
 }
+
+// ---------- CHOpt-TR ----------
+
+/// Whether half a bar, activated on the note at 384, can last to a note at `end` by way of `mid`.
+fn reaches(version: Version, start: Note, mid: Note, end: i32) -> bool {
+    use super::processed::{ActValidity, ActivationCandidate};
+    use super::sp::SpBar;
+    use super::time::SpPosition;
+    let phrase = sp(mid.position, 10);
+    let mut t = NoteTrack::new(vec![note(0), start, mid, note(end)], 192, false, false, 65, version);
+    t.set_sp_phrases(vec![sp(384, 10), phrase]);
+    let tm = SpTimeMap::new(TempoMap::default(), SpMode::Measure);
+    let song = ProcessedSong::new(&t, &tm, &[], &PathingSettings::new(Engine::clone_hero(false, version)));
+    let find = |beat: f64| song.points.points.iter().position(|p| p.position.beat == beat && !p.is_hold_point).unwrap();
+    let act = ActivationCandidate {
+        act_start: find(2.0),
+        act_end: find(end as f64 / 192.0),
+        earliest_activation_point: SpPosition { beat: 1.0, sp_measure: 0.25 },
+        sp_bar: SpBar::new(0.5, 0.5, song.values),
+    };
+    song.is_candidate_valid(&act, 1.0, SpPosition::NEG_INF).validity != ActValidity::InsufficientSp
+}
+
+#[test]
+fn chopt_tr_counts_whammy_once() {
+    // The end of a short sustain, on a note that can be hit late enough to be past where it starts.
+    // (Both phrases count: a quarter of a bar each.)
+    let last = |version, start: fn() -> Note, mid: fn() -> Note| (3500..9000).step_by(4).filter(|&e| reaches(version, start(), mid(), e)).max().unwrap();
+    let (old, new) = (Version::V1_19, Version::Tr);
+    assert!(last(old, || note(384), || sus(3000, 74)) - last(new, || note(384), || sus(3000, 74)) >= 40);
+    // The sustain activated on: not whammied from early and hit late.
+    let d = last(old, || sus(384, 400), || note(3000)) - last(new, || sus(384, 400), || note(3000));
+    assert!((20..=60).contains(&d), "{d}");
+    // Nothing to count twice: the same.
+    assert_eq!(last(old, || note(384), || sus(3000, 400)), last(new, || note(384), || sus(3000, 400)));
+    assert_eq!(last(old, || note(384), || note(3000)), last(new, || note(384), || note(3000)));
+}
+
+#[test]
+fn chopt_tr_leaves_short_sustains_out_of_the_base_score() {
+    let base = |v| NoteTrack::new(vec![sus(0, 63), sus(192, 64)], 192, false, false, 65, v).base_score();
+    assert_eq!((base(Version::V1_19), base(Version::Tr)), (100 + 17, 100 + 9));
+}
+
+/// For the "file|speed|precision" lines in CHOPT_ACTS, writes what's read from each chart, its best
+/// path and how far activations from a spread of places reach, for checking with something else.
+#[test]
+fn dump_activations() {
+    use super::processed::{ActValidity, ActivationCandidate};
+    use super::time::SpPosition;
+    let Some(list) = std::env::var_os("CHOPT_ACTS") else { return };
+    let list = std::path::PathBuf::from(list);
+    let samples: usize = std::env::var("CHOPT_N").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+    let mut out = String::new();
+    for line in std::fs::read_to_string(&list).unwrap().lines().filter(|l| !l.is_empty()) {
+        let parts: Vec<&str> = line.split('|').collect();
+        let file = std::path::Path::new(parts[0]);
+        let (speed, precision): (i32, bool) = (parts[1].parse().unwrap(), parts[2] == "1");
+        let ini = std::fs::read(file.parent().unwrap().join("song.ini")).unwrap_or_default();
+        let mut song = super::load(&std::fs::read(file).unwrap(), parts[0].to_lowercase().ends_with(".mid"), &ini, version()).unwrap();
+        let Some(track) = song.tracks.get(&(Instrument::Guitar, Difficulty::Expert)).cloned() else { continue };
+        song.speedup(speed);
+        let engine = Engine { speed, ..Engine::clone_hero(precision, song.version) };
+        let s = PathingSettings::new(engine);
+        let tm = SpTimeMap::new(song.tempo_map.clone(), engine.sp_mode());
+        let ps = ProcessedSong::new(&track, &tm, &[], &s);
+        let n = ps.points.len();
+        let path = Optimiser::new(&ps, &AtomicBool::new(false), &s).optimal_path().unwrap();
+        let mut reach = Vec::new();
+        let mut seed = 12345u64;
+        let mut random = |below: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below.max(1)
+        };
+        let mut tries = 0;
+        while reach.len() < samples && tries < samples * 20 && n > 2 {
+            tries += 1;
+            let v = 1 + random(n - 1);
+            let from = ps.points.get(v - 1).max_sqz_hit_window_start;
+            let try_start = |p: usize| ps.total_available_sp_with_earliest_pos(from.beat, v, p, ps.points.get(p - 1).hit_window_start);
+            let Some(first) = (v + 1..n).find(|&p| try_start(p).0.full_enough_to_activate()) else { continue };
+            let p = (first + random(150)).min(n - 1);
+            let (bar, start) = try_start(p);
+            if !bar.full_enough_to_activate() {
+                continue;
+            }
+            let ok = |q: usize| {
+                let c = ActivationCandidate { act_start: p, act_end: q, earliest_activation_point: start, sp_bar: bar };
+                ps.is_candidate_valid(&c, 1.0, SpPosition::NEG_INF).validity != ActValidity::InsufficientSp
+            };
+            let mut last = p;
+            for q in p..n {
+                if ok(q) {
+                    last = q;
+                } else if !ps.points.get(q).is_hold_point {
+                    break;
+                }
+            }
+            reach.push(serde_json::json!([v, from.beat, p, last, bar.max]));
+        }
+        let points: Vec<_> = ps.points.points.iter().map(|p| (p.position.beat, p.is_hold_point, p.value, p.base_value)).collect();
+        let doc = serde_json::json!({
+            "file": parts[0], "speed": speed, "precision": precision, "resolution": track.resolution,
+            "notes": track.notes.iter().map(|n| (n.position, n.lengths.to_vec())).collect::<Vec<_>>(),
+            "phrases": track.sp_phrases().iter().map(|p| (p.position, p.length)).collect::<Vec<_>>(),
+            "solos": track.solos().iter().map(|p| (p.start, p.end, p.value)).collect::<Vec<_>>(),
+            "bpms": song.tempo_map.bpms().iter().map(|b| (b.position, b.bpm())).collect::<Vec<_>>(),
+            "sigs": song.tempo_map.time_sigs().iter().map(|t| (t.position, t.numerator, t.denominator)).collect::<Vec<_>>(),
+            "base": track.base_score(), "no_sp": ps.no_sp_score(), "boost": path.score_boost,
+            "acts": path.activations.iter().map(|a| (a.act_start, a.act_end)).collect::<Vec<_>>(),
+            "points": points, "reach": reach,
+        });
+        out += &format!("{doc}\n");
+    }
+    std::fs::write(list.with_extension("json"), out).unwrap();
+}

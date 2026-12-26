@@ -22,7 +22,7 @@ pub enum Version {
     /// The last release with Clone Hero v1.0's rules, which the tournament build (4080) uses.
     V1_13,
     /// CHOpt-TR: 1.19 with Truss's changes, where Clone Hero v1.1 times things differently. Every
-    /// change is behind `Engine::is_tr`; the other two stay as CHOpt has them.
+    /// change is only for this version; the other two stay as CHOpt has them.
     Tr,
 }
 
@@ -64,7 +64,7 @@ impl Engine {
     pub fn clone_hero(precision: bool, version: Version) -> Self {
         Engine { precision, version, speed: 100 }
     }
-    fn is_tr(&self) -> bool {
+    pub fn is_tr(&self) -> bool {
         self.version == Version::Tr
     }
     pub fn base_note_value(&self) -> i32 {

@@ -95,6 +95,10 @@ impl SpStatus {
         if new_sp >= 0.0 {
             self.sp = new_sp;
             self.position = sp_note_end;
+            if sp_data.tr {
+                // Any burst before here is in `new_sp`.
+                self.last_burst_position = next_down(sp_note_end.beat);
+            }
         }
     }
 }
@@ -233,6 +237,15 @@ impl ProcessedSong {
     }
 
     pub fn is_candidate_valid(&self, act: &ActivationCandidate, squeeze: f64, required_whammy_end: SpPosition) -> ActResult {
+        let late = self.candidate(act, squeeze, required_whammy_end, false);
+        // Activating on an early hit can go further, as the note's sustain is whammied for longer.
+        if self.sp_data.tr && late.validity == ActValidity::InsufficientSp && !self.points.get(act.act_start).is_hold_point {
+            return self.candidate(act, squeeze, required_whammy_end, true);
+        }
+        late
+    }
+
+    fn candidate(&self, act: &ActivationCandidate, squeeze: f64, required_whammy_end: SpPosition, hit_early: bool) -> ActResult {
         let fail = |v| ActResult { ending_position: SpPosition::ZERO, validity: v };
         if !act.sp_bar.full_enough_to_activate() {
             return fail(ActValidity::InsufficientSp);
@@ -241,12 +254,24 @@ impl ProcessedSong {
         if ending_pos.beat < act.earliest_activation_point.beat {
             ending_pos = act.earliest_activation_point;
         }
-        let mut late_end_position = self.adjusted_hit_window_end(act.act_start, squeeze);
+        let mut late_end_position = if hit_early {
+            let p = self.adjusted_hit_window_start(act.act_start, squeeze);
+            if p.beat < act.earliest_activation_point.beat { act.earliest_activation_point } else { p }
+        } else {
+            self.adjusted_hit_window_end(act.act_start, squeeze)
+        };
         if late_end_position.beat > ending_pos.beat {
             late_end_position = ending_pos;
         }
         let start_beat = self.points.get(act.act_start).position.beat;
-        let late_end_sp = (act.sp_bar.max + self.sp_data.available_whammy_all(act.earliest_activation_point.beat, start_beat)).min(1.0);
+        let first = act.earliest_activation_point.beat;
+        let whammy = if self.sp_data.tr {
+            // Up to where it's activated, and not from the note it's activated on.
+            self.sp_data.available_whammy(first, late_end_position.beat, self.sp_data.note_position(&self.time_map, start_beat))
+        } else {
+            self.sp_data.available_whammy_all(first, start_beat)
+        };
+        let late_end_sp = (act.sp_bar.max + whammy).min(1.0);
         let mut early = SpStatus::new(act.earliest_activation_point, act.sp_bar.min.max(self.values.minimum_to_activate), self.values);
         let mut late = SpStatus::new(late_end_position, late_end_sp, self.values);
         let mut p = self.points.next_sp_granting_note(act.act_start);
