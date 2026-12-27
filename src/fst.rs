@@ -163,12 +163,16 @@ fn status_in(ch: &Path) -> PathBuf {
 /// `FST.status`: from the running Clone Hero that has FST, else in the Clone Hero folder
 /// Truss knows (Settings > Clone Hero folder, or found automatically).
 pub fn status_path() -> Option<PathBuf> {
+    folder().map(|d| status_in(&d))
+}
+
+/// The folder FST is in: the running Clone Hero's that has it, else the one Truss knows.
+pub fn folder() -> Option<PathBuf> {
     let has_fst = |d: &Path| d.join("winhttp.dll").is_file() || status_in(d).is_file();
     running_game_folders()
         .into_iter()
         .find(|d| has_fst(d))
         .or_else(crate::ch_sprites::find_install)
-        .map(|d| status_in(&d))
 }
 
 /// Reads `FST.status`, if it was written after `since`.
@@ -262,15 +266,20 @@ pub async fn releases() -> Result<Vec<Release>, String> {
     if v.is_empty() { Err("FST has no releases yet".into()) } else { Ok(v) }
 }
 
+/// Whether the FST that's `installed` isn't one of `releases` by its file: a build someone made
+/// themselves, whatever version it says it is.
+pub fn own_build(releases: &[Release], installed: &Installed) -> bool {
+    matches!(installed, Installed::Fst { sha256, .. } if !releases.iter().any(|r| r.sha256 == *sha256))
+}
+
 /// The update for the FST that's `installed`: the newest of `releases` (newest first) for the
-/// Clone Hero build `game`. None when it's as new, or when either build isn't known.
+/// Clone Hero build `game`. None when it's as new, when the game's build isn't known, or when
+/// it isn't a release (an own build is never offered a replacement).
 pub fn update<'a>(releases: &'a [Release], installed: &Installed, game: Option<&str>) -> Option<&'a Release> {
-    let Installed::Fst { sha256, version } = installed else { return None };
-    // By its file, else as it last said (FST.status is from the last time the game ran with it).
-    let known = releases.iter().find(|r| r.sha256 == *sha256).map(|r| &r.release.version);
-    let have = known.or(version.as_ref())?;
+    let Installed::Fst { sha256, .. } = installed else { return None };
+    let have = releases.iter().find(|r| r.sha256 == *sha256)?;
     let newest = releases.iter().find(|r| r.game.is_some() && r.game.as_deref() == game)?;
-    crate::updater::is_newer(&newest.release.version, have).then_some(newest)
+    crate::updater::is_newer(&newest.release.version, &have.release.version).then_some(newest)
 }
 
 /// The Clone Hero build a release's notes say it works with: "Only works with Clone Hero
@@ -416,10 +425,12 @@ mod tests {
         assert_eq!(to(&have("sha 2.1.0", None), game).as_deref(), Some("2.2.0"));
         // The file counts, not what an older one said when the game last ran.
         assert_eq!(to(&have("sha 2.2.0", Some("2.1.0")), game), None);
-        // Not a release: by what it says it is.
-        assert_eq!(to(&have("own build", Some("2.2.0")), game), None);
-        assert_eq!(to(&have("own build", Some("2.0.0")), game).as_deref(), Some("2.2.0"));
-        assert_eq!(to(&have("own build", None), game), None);
+        // Not a release: left alone, even when a newer one than it says it is comes out.
+        for v in [Some("2.2.0"), Some("2.0.0"), None] {
+            assert!(own_build(&all, &have("own build", v)));
+            assert_eq!(to(&have("own build", v), game), None);
+        }
+        assert!(!own_build(&all, &have("sha 2.1.0", Some("2.0.0"))) && !own_build(&all, &Installed::None) && !own_build(&all, &Installed::Other));
         // The game was updated; or is on the older build; or its build isn't known.
         assert_eq!(to(&have("sha 2.2.0", None), Some("1.2.0.7000")).as_deref(), Some("3.0.0"));
         assert_eq!(to(&have("sha 1.9.0", None), Some("1.1.0.6161")), None);

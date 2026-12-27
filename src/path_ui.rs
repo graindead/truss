@@ -594,7 +594,13 @@ impl PathTool {
 
     fn update_inner(&mut self, m: Msg, s: &Settings) -> Task<Msg> {
         match m {
-            Msg::Query(q) => self.query = q,
+            Msg::Query(q) => {
+                self.query = q;
+                // Cleared: ready to type again.
+                if self.query.is_empty() {
+                    return iced::widget::operation::focus("path-search");
+                }
+            }
             Msg::Identified(c, id) => {
                 if self.chart.as_ref().is_some_and(|now| Arc::ptr_eq(now, &c)) {
                     self.chart_id = id;
@@ -904,7 +910,11 @@ impl PathTool {
 
         match &self.chart {
             None => {
-                left = left.push(text_input("Search your library…", &self.query).on_input(Msg::Query).padding(8));
+                let search = text_input("Search your library…", &self.query)
+                    .id("path-search")
+                    .on_input(Msg::Query)
+                    .padding(iced::Padding { top: 8.0, bottom: 8.0, left: 8.0, right: crate::style::SEARCH_X });
+                left = left.push(crate::style::clearable(search, &self.query, Msg::Query(String::new())));
                 let words: Vec<String> = self.query.to_lowercase().split_whitespace().map(str::to_string).collect();
                 if !words.is_empty() {
                     let hits: Vec<&Arc<LocalChart>> = catalog

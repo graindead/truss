@@ -4,8 +4,9 @@
 use crate::api::Chart;
 use crate::rhythmverse::{self, RvPage};
 use crate::rv_catalog::{self, SyncEvent};
+use crate::settings_ui::{group, switch};
 use crate::{App, Message};
-use iced::widget::{button, column, row, text, toggler};
+use iced::widget::{button, column, row, text};
 use iced::{Element, Length, Task};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -328,23 +329,18 @@ impl App {
             (None, None) => "No local copy yet: searches use the live site (slower).".to_string(),
         };
         let busy = self.rv.syncing.is_some();
-        column![
+        group(vec![
+            switch("Chorus Encore", None, self.settings.source_encore, Message::ToggleEncore),
+            switch("RhythmVerse (experimental)", None, self.settings.source_rhythmverse, Message::ToggleRhythmVerse),
             row![
-                text(status).size(12).width(Length::Fill),
+                column![text("RhythmVerse chart list").size(13), text(status).size(12).style(crate::style::muted_text)].spacing(2).width(Length::Fill),
                 button(text("Update now").size(12)).padding([4, 10]).style(crate::style::secondary).on_press_maybe((!busy).then_some(Message::RvSyncNow)),
                 button(text("Rebuild").size(12)).padding([4, 10]).style(crate::style::secondary).on_press_maybe((!busy).then_some(Message::RvRebuild)),
             ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center),
-            toggler(self.settings.source_encore)
-                .label("Chorus Encore: search, preview and download charts")
-                .on_toggle(Message::ToggleEncore),
-            toggler(self.settings.source_rhythmverse)
-                .label("RhythmVerse (Experimental)")
-                .on_toggle(Message::ToggleRhythmVerse),
-        ]
-        .spacing(10)
-        .into()
+            .spacing(10)
+            .align_y(iced::Alignment::Center)
+            .into(),
+        ])
     }
 
     /// The download button for a RhythmVerse chart (or `None` for Encore charts).

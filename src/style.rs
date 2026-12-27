@@ -206,6 +206,21 @@ pub fn search_input(t: &Theme, s: text_input::Status) -> text_input::Style {
     st
 }
 
+/// A search box with an × over its right end while there's something to clear. The box needs
+/// room on its right for it (`SEARCH_X`).
+pub fn clearable<'a, M: Clone + 'a>(input: impl Into<iced::Element<'a, M>>, query: &str, clear: M) -> iced::Element<'a, M> {
+    let x = (!query.is_empty()).then(|| {
+        container(button(iced::widget::text("×").size(18).line_height(1.0)).padding([0, 6]).style(subtle).on_press(clear))
+            .padding([0, 6])
+            .align_right(iced::Length::Fill)
+            .center_y(iced::Length::Fill)
+    });
+    iced::widget::stack![input.into()].push(x.map(iced::Element::from)).into()
+}
+
+/// The padding right of a `clearable` box's text.
+pub const SEARCH_X: f32 = 34.0;
+
 pub fn quiet_pick_list(t: &Theme, s: pick_list::Status) -> pick_list::Style {
     let mut st = pick_list::default(t, s);
     st.background = Background::Color(bg(t));

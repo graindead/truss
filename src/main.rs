@@ -37,7 +37,9 @@ mod rv_catalog;
 mod zip_ranges;
 mod scenes;
 mod scenes_ui;
+mod fst_options;
 mod settings;
+mod settings_ui;
 mod style;
 mod updater;
 mod setlists;
@@ -460,8 +462,8 @@ struct App {
     reviewed_opts: Vec<Opt>,
     show_issues: bool,
     show_versions: bool,
-    /// The changelog under Settings > Updates is open.
-    show_changelog: bool,
+    /// The open tab of Settings.
+    settings_tab: settings_ui::SettingsTab,
     /// The Fretwork tier filter of Advanced search and its rating queue.
     fw: fretwork_filter::FwSearch,
     /// Leaderboards fetched this session, by track.
@@ -567,13 +569,17 @@ struct App {
     /// The last rescan asked of Clone Hero: where it is, when it was asked (for the timeout),
     /// the time FST's answer must be newer than, and where that answer is written.
     fst_rescan: Option<FstRescan>,
-    /// FST's releases, once checked (Settings > Directories), and the version picked from them.
+    /// FST's releases, once checked (Settings > Clone Hero), and the version picked from them.
     fst_releases: Option<Result<Vec<fst::Release>, String>>,
     fst_pick: Option<String>,
     /// The build of the Clone Hero Truss found (read with what's in its folder).
     fst_game: Option<String>,
     /// What's in Clone Hero's folder (read when Settings opens and after installing).
     fst_installed: Option<fst::Installed>,
+    /// FST's own options, as FST.ini had them when Settings > FST opened, and how changing one
+    /// went (Ok: Clone Hero was running, so it applies the next time it starts).
+    fst_options: Option<fst_options::Options>,
+    fst_options_note: Option<Result<(), String>>,
     /// Installing or updating FST, and how the last try went.
     fst_installing: bool,
     fst_install_result: Option<Result<String, String>>,
@@ -686,7 +692,7 @@ enum Message {
     /// Whether anyone has full-comboed a chart (its key in the no FC filter's answers).
     FcChecked(String, Result<bool, String>),
     ToggleVersions,
-    ToggleChangelog,
+    SettingsTab(settings_ui::SettingsTab),
     DownloadChecked,
     ClearChecked,
     /// A result's tick box was clicked.
@@ -837,6 +843,8 @@ enum Message {
     ToggleDownloadNotices(bool),
     ToggleRescanAfterDownloads(bool),
     ToggleFstConnect(bool),
+    /// Settings > FST: one of FST's own options changed.
+    FstOption(fst_options::Change),
     /// Every couple of seconds on the Browse and Library pages: is Clone Hero running with FST?
     FstCheck,
     /// Every quarter second while a rescan asked of Clone Hero is under way.
@@ -845,13 +853,13 @@ enum Message {
     RescanCloneHero,
     /// FST's releases on GitHub (checked when Settings opens).
     FstReleases(Result<Vec<fst::Release>, String>),
-    /// Settings > Directories: an FST version picked in its list.
+    /// Settings > Clone Hero: an FST version picked in its list.
     FstPick(FstChoice),
-    /// Settings > Directories: install the picked FST version in Clone Hero's folder.
+    /// Settings > Clone Hero: install the picked FST version in Clone Hero's folder.
     InstallFst,
     /// "Update FST" in the top bar.
     UpdateFst,
-    /// Settings > Directories: remove FST (once to arm, again to remove).
+    /// Settings > Clone Hero: remove FST (once to arm, again to remove).
     RemoveFst,
     FstInstalled(Result<String, String>),
     OpenPreview(usize),
@@ -974,68 +982,6 @@ fn apply_preview_settings(s: &Settings) {
 impl FpsChoice {
     const ALL: [FpsChoice; 3] = [FpsChoice(60), FpsChoice(120), FpsChoice(0)];
 }
-impl App {
-    /// Note speed and highway length for previews drawn in Clone Hero's layout, stepped and
-    /// limited as the game's own settings are. Until changed they follow the player's profile.
-    fn chart_preview_section(&self) -> Element<'static, Message> {
-        let s = &self.settings;
-        let player = ch_sprites::player_color_profile();
-        let mut choices = vec![ProfileChoice(None, format!("Your Clone Hero profile's ({})", player.as_deref().unwrap_or("DefaultColors")))];
-        if let Some(dir) = color_profile::folder() {
-            choices.extend(color_profile::list(&dir).into_iter().map(|n| ProfileChoice(Some(n.clone()), n)));
-        }
-        let current = choices.iter().find(|c| c.0 == s.preview_color_profile).cloned().or_else(|| s.preview_color_profile.clone().map(|n| ProfileChoice(Some(n.clone()), n)));
-        let colors = row![text("Note colors").size(13).width(110), pick_list(choices, current, Message::PreviewProfilePicked)].spacing(10).align_y(Alignment::Center);
-        let fps = row![
-            text("Frame rate").size(13).width(110),
-            pick_list(FpsChoice::ALL, Some(FpsChoice(s.preview_fps)), Message::FpsPicked),
-            text("Higher frame rates are smoother but use more CPU.").size(12),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
-        let note = text("Guitar and drums are drawn as Clone Hero draws them, with its own pictures, when it's found. They're read from the game once and kept.").size(12);
-        column![note, colors, fps, self.preview_speed_settings()].spacing(10).into()
-    }
-
-    fn preview_speed_settings(&self) -> Element<'static, Message> {
-        let profile = || ch_sprites::find_install().map(|i| ch_sprites::profile_settings(&i)).unwrap_or((None, None));
-        let s = &self.settings;
-        let (ps, pl) = if s.preview_note_speed.is_none() || s.preview_highway_length.is_none() { profile() } else { (None, None) };
-        let speed = s.preview_note_speed.or(ps).unwrap_or(preview::NOTE_SPEED_DEFAULT);
-        let length = s.preview_highway_length.or(pl).unwrap_or(preview::HIGHWAY_LENGTH_DEFAULT);
-        let stepper = |label: &'static str, value: String, v: f32, (lo, hi, step): (f32, f32, f32), on: fn(f32) -> Message| {
-            let b = |t: &'static str, to: f32, ok: bool| {
-                let b = button(text(t).size(13)).padding([2, 10]).style(style::quiet_button(false));
-                if ok { b.on_press(on(to)) } else { b }
-            };
-            row![
-                text(label).size(13).width(110),
-                b("−", v - step, v > lo),
-                text(value).size(13).width(Length::Fixed(52.0)).align_x(Alignment::Center),
-                b("+", v + step, v < hi),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-        };
-        let from_profile = s.preview_note_speed.is_none() && s.preview_highway_length.is_none();
-        column![
-            row![
-                stepper("Note speed", format!("{speed}"), speed, preview::NOTE_SPEED_RANGE, Message::PreviewNoteSpeed),
-                stepper("Highway length", format!("{length}%"), length, preview::HIGHWAY_LENGTH_RANGE, Message::PreviewHighwayLength),
-            ]
-            .spacing(24)
-            .align_y(Alignment::Center),
-            if from_profile {
-                Element::from(space())
-            } else {
-                button(text("Use my Clone Hero profile's").size(12)).padding([2, 10]).style(style::quiet_button(false)).on_press(Message::PreviewSpeedFromProfile).into()
-            },
-        ]
-        .spacing(6)
-        .into()
-    }
-}
-
 impl std::fmt::Display for FpsChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
@@ -1122,7 +1068,7 @@ impl App {
             list_rev: 0,
             show_issues: false,
             show_versions: false,
-            show_changelog: false,
+            settings_tab: Default::default(),
             fw: Default::default(),
             boards: HashMap::new(),
             score_card: None,
@@ -1183,6 +1129,8 @@ impl App {
             fst_pick: None,
             fst_game: None,
             fst_installed: None,
+            fst_options: None,
+            fst_options_note: None,
             fst_installing: false,
             fst_install_result: None,
             fst_confirm_remove: false,
@@ -3010,9 +2958,12 @@ impl App {
                 Task::none()
             }
             Message::SaveSettings => self.save_settings(),
-            Message::ToggleChangelog => {
-                self.show_changelog = !self.show_changelog;
-                Task::none()
+            Message::SettingsTab(t) => {
+                self.settings_tab = t;
+                if t == settings_ui::SettingsTab::Fst {
+                    self.read_fst_options();
+                }
+                iced::widget::operation::scroll_to(settings_ui::SETTINGS_SCROLL, scrollable::AbsoluteOffset { x: 0.0, y: 0.0 })
             }
             Message::ToggleCheckUpdates(b) => {
                 self.settings.check_updates = b;
@@ -3211,6 +3162,15 @@ impl App {
             Message::ToggleRescanAfterDownloads(b) => {
                 self.settings.rescan_ch_after_downloads = b;
                 self.save_settings()
+            }
+            Message::FstOption(change) => {
+                if let Some(o) = &mut self.fst_options {
+                    self.fst_options_note = match o.save(change) {
+                        Ok(()) => fst::detected().then_some(Ok(())),
+                        Err(e) => Some(Err(e)),
+                    };
+                }
+                Task::none()
             }
             Message::ToggleFstConnect(b) => {
                 self.settings.fst_connect = b;
@@ -3594,8 +3554,12 @@ impl App {
             }
             Message::LibraryPage(m) => {
                 let mut page = std::mem::take(&mut self.library_page);
+                let cleared = matches!(&m, library_ui::Msg::Query(q) if q.is_empty());
                 let out = page.update(m, &self.library_ctx());
-                let scroll: Task<Message> = page.scroll_task();
+                let mut scroll: Task<Message> = page.scroll_task();
+                if cleared {
+                    scroll = Task::batch([scroll, iced::widget::operation::focus(library_ui::SEARCH_ID)]);
+                }
                 self.library_page = page;
                 let task = match out {
                     library_ui::Out::None => Task::none(),
@@ -4070,6 +4034,9 @@ impl App {
                 }
                 if s == Screen::Settings {
                     self.read_fst_folder();
+                    if self.settings_tab == settings_ui::SettingsTab::Fst {
+                        self.read_fst_options();
+                    }
                     if !matches!(self.fst_releases, Some(Ok(_))) && self.fst_installed.is_some() {
                         tasks.push(Task::perform(fst::releases(), Message::FstReleases));
                     }
@@ -4400,14 +4367,7 @@ impl App {
             .padding(iced::Padding { top: 7.0, bottom: 7.0, left: 12.0, right: 34.0 })
             .size(14)
             .style(style::search_input);
-        // An × over the box's right end while there's something to clear.
-        let clear = (!self.query.is_empty()).then(|| {
-            container(button(text("×").size(18).line_height(1.0)).padding([0, 6]).style(style::subtle).on_press(Message::ClearSearch))
-                .padding([0, 6])
-                .align_right(Length::Fill)
-                .center_y(Length::Fill)
-        });
-        let search = iced::widget::stack![search].push(clear.map(Element::from));
+        let search = style::clearable(search, &self.query, Message::ClearSearch);
 
         fn pick<'a>(p: iced::widget::PickList<'a, Opt, &'a [Opt], &'a Opt, Message>) -> iced::widget::PickList<'a, Opt, &'a [Opt], &'a Opt, Message> {
             p.padding([6, 10]).text_size(13).style(style::quiet_pick_list)
@@ -4920,7 +4880,6 @@ impl App {
         if self.settings.scan_folders() != before { Task::batch([self.save_settings(), self.scan_library()]) } else { self.save_settings() }
     }
 
-    /// Settings > Downloads: where chart packs (Packs page) are saved.
     /// The Clone Hero account whose scores Library shows (see `score_account`).
     fn score_account(&self) -> Option<u64> {
         score_account(&self.settings, &self.log_accounts)
@@ -4951,56 +4910,16 @@ impl App {
         Task::batch(names.into_iter().chain([save]))
     }
 
-    /// The Clone Hero account Library's scores are from: one line when there's just one, a
-    /// choice when several have played on this computer.
-    fn ch_account_setting(&self) -> Element<'static, Message> {
-        let accounts: Vec<AccountChoice> = self.settings.ch_accounts.iter().map(|(id, name)| AccountChoice { id: *id, name: name.clone() }).collect();
-        let current = self.score_account().and_then(|id| accounts.iter().find(|a| a.id == id).cloned());
-        let muted = |t: &Theme| text::Style { color: Some(style::muted(t)) };
-        let (state, note): (Element<'static, Message>, &'static str) = match accounts.len() {
-            0 => (text("Not found yet").size(12).into(), "Load a leaderboard in Clone Hero while signed in, and it's found the next time Library opens"),
-            1 => (text(current.map(|c| c.to_string()).unwrap_or_default()).size(12).into(), "Found in Clone Hero's logs"),
-            _ => (
-                pick_list(accounts, current, Message::PickAccount).text_size(12).padding([4, 8]).into(),
-                if self.settings.ch_account.is_some() { "Chosen by you" } else { "The one Clone Hero uses most, until you choose" },
-            ),
-        };
-        row![
-            column![text("Clone Hero account").size(13), text("Whose scores the Library page shows").size(11).style(muted), text(note).size(11).style(muted)].spacing(2).width(Length::Fill),
-            state,
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .into()
-    }
-
-    /// Clone Hero's folder: chosen, found, or not found.
-    fn ch_folder_setting(&self) -> Element<'static, Message> {
-        let s = &self.settings;
-        let (path, note) = match (&s.ch_folder, ch_sprites::find_install()) {
-            (Some(p), _) if ch_sprites::chosen_install().is_some() => (p.display().to_string(), None),
-            (Some(p), _) => (p.display().to_string(), Some("This isn't a Clone Hero folder (it has no Clone Hero_Data)")),
-            (None, Some(p)) => (p.display().to_string(), Some("Found automatically")),
-            (None, None) => ("Not found".to_string(), Some("Charts and colours are shown as Clone Hero draws them once Truss knows where it is")),
-        };
-        let mut info = column![text("Clone Hero folder").size(13), text(path).size(12).wrapping(text::Wrapping::WordOrGlyph)].spacing(2);
-        if let Some(n) = note {
-            info = info.push(text(n).size(11).style(|t: &Theme| text::Style { color: Some(style::muted(t)) }));
-        }
-        let mut r = row![info.width(Length::Fill), button(text("Choose…").size(12)).padding([4, 10]).style(crate::style::secondary).on_press(Message::PickChFolder)]
-            .spacing(10)
-            .align_y(Alignment::Center);
-        if s.ch_folder.is_some() {
-            r = r.push(button(text("Find it automatically").size(12)).padding([4, 10]).style(crate::style::subtle).on_press(Message::ChFolderAuto));
-        }
-        r.into()
-    }
-
     /// What's in Clone Hero's folder, and which build the game is (for FST's settings).
     fn read_fst_folder(&mut self) {
         let ch = ch_sprites::find_install();
         self.fst_installed = ch.as_deref().map(fst::installed);
         self.fst_game = ch.as_deref().and_then(fst::game_version);
+    }
+
+    /// Reads FST's options (F8 in a song changes them too, so each time their tab shows).
+    fn read_fst_options(&mut self) {
+        self.fst_options = fst::folder().map(|d| fst_options::Options::read(&d));
     }
 
     /// Looks for FST's releases, if it's installed.
@@ -5030,125 +4949,11 @@ impl App {
         let all = self.fst_releases.as_ref()?.as_ref().ok()?;
         let picked = self.fst_pick.as_ref().and_then(|v| all.iter().find(|r| r.release.version == *v));
         let for_game = || all.iter().find(|r| r.game.is_some() && r.game == self.fst_game);
+        // Over someone's own build, nothing until they pick it.
+        if picked.is_none() && self.fst_installed.as_ref().is_some_and(|i| fst::own_build(all, i)) {
+            return None;
+        }
         picked.or_else(|| self.fst_current()).or_else(for_game).or_else(|| all.first())
-    }
-
-    /// The FST mod in Clone Hero's folder: what's there, a list of its releases (each says which
-    /// Clone Hero build it's for) to install any of them, and Remove. Nothing when Truss doesn't
-    /// know where Clone Hero is.
-    fn fst_setting(&self) -> Element<'static, Message> {
-        let Some(have) = self.fst_installed.clone() else { return space().width(0).height(0).into() };
-        let muted = |t: &Theme| text::Style { color: Some(style::muted(t)) };
-        let all: &[fst::Release] = match &self.fst_releases {
-            Some(Ok(v)) => v,
-            _ => &[],
-        };
-        let current = self.fst_current();
-        let chosen = self.fst_chosen();
-        let for_game = |r: &fst::Release| r.game.is_some() && r.game == self.fst_game;
-        let status = match (&have, current) {
-            (fst::Installed::Other, _) => "Clone Hero's folder has a winhttp.dll from another mod, so FST can't go alongside it.".to_string(),
-            (fst::Installed::Fst { .. }, Some(r)) => format!(
-                "Installed: v{}{}",
-                r.release.version,
-                r.game.as_ref().map_or(String::new(), |g| format!(", for Clone Hero v{g}"))
-            ),
-            (fst::Installed::Fst { version, .. }, None) => format!("Installed{}", version.as_ref().map_or(String::new(), |v| format!(" (v{v})"))),
-            (fst::Installed::None, _) => "Not installed".to_string(),
-        };
-        let game = match &self.fst_game {
-            Some(g) => format!("Your Clone Hero is v{g}. "),
-            None => String::new(),
-        };
-        let mut info = column![
-            text("FST mod (Faster Scanning Thing)").size(13),
-            text(status).size(12),
-            text(format!("Faster song scans, F9 to rescan, and Rescan from Truss. {game}Each FST version works with one Clone Hero build, so you don't need the newest of either."))
-                .size(11)
-                .style(muted),
-        ]
-        .spacing(2);
-        // The installed FST is for another build of the game: it does nothing there.
-        if let (Some(r), Some(g)) = (current, &self.fst_game)
-            && r.game.as_ref().is_some_and(|rg| rg != g)
-        {
-            let fix = match all.iter().find(|r| for_game(r)) {
-                Some(m) => format!("pick v{} to use it", m.release.version),
-                None => "no FST release is for this build yet".to_string(),
-            };
-            info = info.push(text(format!("This FST is for another Clone Hero build, so it does nothing on yours: {fix}.")).size(11).style(text::danger));
-        } else if let (Some(r), Some(newer)) = (current, all.iter().find(|r| for_game(r))) {
-            if newer.release.version != r.release.version && for_game(r) {
-                info = info.push(text(format!("v{} is out for your build.", newer.release.version)).size(11).style(muted));
-            }
-        }
-        if let Some(Err(e)) = &self.fst_releases {
-            info = info.push(text(format!("Couldn't check GitHub: {e}")).size(11).style(text::danger));
-        }
-        match &self.fst_install_result {
-            Some(Ok(m)) => info = info.push(text(m.clone()).size(11).style(text::success)),
-            Some(Err(e)) => info = info.push(text(e.clone()).size(11).style(text::danger)),
-            None => {}
-        }
-        // The list and buttons go on a row of their own under the text, which keeps its width.
-        let mut r = row![].spacing(10).align_y(Alignment::Center);
-        if !all.is_empty() && have != fst::Installed::Other {
-            let choice = |x: &fst::Release| {
-                let game = x.game.as_ref().map_or("Clone Hero build not stated".to_string(), |g| format!("for Clone Hero {g}"));
-                let mut marks = Vec::new();
-                if current.is_some_and(|c| c.sha256 == x.sha256) {
-                    marks.push("installed");
-                }
-                if for_game(x) && all.iter().find(|r| for_game(r)).is_some_and(|n| n.sha256 == x.sha256) {
-                    marks.push("best for yours");
-                }
-                let marks = if marks.is_empty() { String::new() } else { format!("  ({})", marks.join(", ")) };
-                FstChoice { version: x.release.version.clone(), label: format!("v{} · {game}{marks}", x.release.version) }
-            };
-            let options: Vec<FstChoice> = all.iter().map(choice).collect();
-            let selected = chosen.map(choice);
-            r = r.push(pick_list(options, selected, Message::FstPick).text_size(12).padding([4, 8]));
-            if let Some(c) = chosen.filter(|c| current.is_none_or(|cur| cur.sha256 != c.sha256)) {
-                let label = if self.fst_installing {
-                    "Installing…".to_string()
-                } else if matches!(have, fst::Installed::None) {
-                    "Install".to_string()
-                } else {
-                    format!("Switch to v{}", c.release.version)
-                };
-                r = r.push(button(text(label).size(12)).padding([4, 10]).style(button::primary).on_press_maybe((!self.fst_installing).then_some(Message::InstallFst)));
-            }
-        }
-        if matches!(have, fst::Installed::Fst { .. }) {
-            // Like Delete: a second click confirms (back to "Remove" after 5 seconds).
-            let armed = self.fst_confirm_remove;
-            r = r.push(
-                button(text(if armed { "Confirm" } else { "Remove" }).size(12))
-                    .padding([4, 10])
-                    .style(move |t: &Theme, s| if armed { button::danger(t, s) } else { button::secondary(t, s) })
-                    .on_press_maybe((!self.fst_installing).then_some(Message::RemoveFst)),
-            );
-        }
-        r = r.push(space().width(Length::Fill));
-        r = r.push(button(text("Releases ↗").size(12)).padding([4, 10]).style(crate::style::subtle).on_press(Message::OpenUrl(fst::RELEASES.into())));
-        column![info.width(Length::Fill), r].spacing(8).into()
-    }
-
-    /// The issue scanner's folders: the one it checks (`sheet` false), where its spreadsheet goes.
-    fn issue_folder_setting(&self, sheet: bool) -> Element<'static, Message> {
-        let (label, path) = if sheet {
-            ("Issue scanner: save the spreadsheet in", &self.settings.spreadsheet_output_path)
-        } else {
-            ("Issue scanner: folder to check", &self.settings.issue_scan_path)
-        };
-        let path = path.as_ref().map_or("Not set".to_string(), |p| p.display().to_string());
-        row![
-            column![text(label).size(13), text(path).size(12).wrapping(text::Wrapping::WordOrGlyph)].spacing(2).width(Length::Fill),
-            button(text("Choose…").size(12)).padding([4, 10]).style(crate::style::secondary).on_press(Message::PickIssueFolder(sheet)),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .into()
     }
 
     /// The folder setup screen: on first run, every folder Truss uses (with any it could find);
@@ -5217,9 +5022,9 @@ impl App {
         );
         let ready = s.library_path.is_some();
         let (title, intro) = if self.setup_first_run {
-            ("Welcome to Truss", "Truss needs to know where a few things are. Anything it could find is filled in already; you can change these any time in Settings > Directories.")
+            ("Welcome to Truss", "Truss needs to know where a few things are. Anything it could find is filled in already; you can change these any time in Settings.")
         } else {
-            ("New folder settings", "This version of Truss can use a folder it didn't before (marked New). Your other folders are already set; you can change any of them in Settings > Directories.")
+            ("New folder settings", "This version of Truss can use a folder it didn't before (marked New). Your other folders are already set; you can change any of them in Settings.")
         };
         let foot = row![
             text(if ready { "" } else { "A songs folder is needed for downloads." }).size(12).style(muted).width(Length::Fill),
@@ -5230,256 +5035,6 @@ impl App {
         .align_y(Alignment::Center);
         let page = column![text(title).font(BOLD).size(24), text(intro).size(13).style(muted), songs, ch, packs, foot].spacing(14).max_width(720);
         container(scrollable(container(page).padding(24).center_x(Length::Fill))).width(Length::Fill).height(Length::Fill).center_y(Length::Fill).into()
-    }
-
-    fn pack_folder_setting(&self) -> Element<'static, Message> {
-        let (path, note) = match (&self.settings.pack_path, &self.settings.library_path) {
-            (Some(p), _) => (p.display().to_string(), None),
-            (None, Some(l)) => (l.display().to_string(), Some("Same as your songs folder")),
-            (None, None) => ("Not set".to_string(), Some("Same as your songs folder, once you choose one")),
-        };
-        let mut info = column![text("Pack downloads folder").size(13), text(path).size(12).wrapping(text::Wrapping::WordOrGlyph)].spacing(2);
-        if let Some(n) = note {
-            info = info.push(text(n).size(11).style(|t: &Theme| text::Style { color: Some(style::muted(t)) }));
-        }
-        let mut r = row![info.width(Length::Fill), button(text("Choose…").size(12)).padding([4, 10]).style(crate::style::secondary).on_press(Message::PickPackFolder)]
-            .spacing(10)
-            .align_y(Alignment::Center);
-        if self.settings.pack_path.is_some() {
-            r = r.push(button(text("Use songs folder").size(12)).padding([4, 10]).style(crate::style::subtle).on_press(Message::ClearPackFolder));
-        }
-        r.into()
-    }
-
-    fn view_settings(&self) -> Element<'_, Message> {
-        let folders = self.settings.all_library_folders();
-        let mut lib_col = column![].spacing(8);
-        if folders.is_empty() {
-            lib_col = lib_col.push(text("Not set — downloads need a songs folder").size(14));
-        }
-        for (idx, f) in folders.iter().enumerate() {
-            let default: Element<_> = if idx == 0 {
-                container(text("Downloads go here").size(12)).padding([4, 10]).style(crate::style::panel).into()
-            } else {
-                button(text("Make default").size(12)).padding([4, 10]).style(crate::style::secondary).on_press(Message::MakeDefaultLibrary(idx)).into()
-            };
-            lib_col = lib_col.push(
-                row![
-                    text(f.display().to_string()).size(14).width(Length::Fill).wrapping(text::Wrapping::WordOrGlyph),
-                    default,
-                    button(text("Remove").size(12)).padding([4, 10]).style(crate::style::subtle).on_press(Message::RemoveLibraryFolder(idx)),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            );
-        }
-        let lib_status = if self.library_scanning {
-            format!("Scanning your library… {} charts found so far.", self.library_scan_found)
-        } else if folders.is_empty() {
-            String::new()
-        } else {
-            format!("{} charts found. Charts you already have are marked with ✓.", self.library_charts)
-        };
-        lib_col = lib_col.push(
-            row![
-                text(lib_status).size(12).width(Length::Fill),
-                button(text("Rescan").size(13)).padding([6, 12]).style(crate::style::secondary).on_press(Message::RescanLibrary),
-                button(text("Add folder…").size(13)).padding([6, 12]).on_press(Message::AddLibraryFolder),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        );
-        lib_col = lib_col
-            .push(rule::horizontal(1).style(crate::style::rule))
-            .push(self.pack_folder_setting())
-            .push(rule::horizontal(1).style(crate::style::rule))
-            .push(self.ch_folder_setting())
-            .push(self.fst_setting())
-            .push(rule::horizontal(1).style(crate::style::rule))
-            .push(self.ch_account_setting());
-        // The Issue scanner's folders, while it's switched on (it's hidden for now).
-        if tools_ui::ISSUE_SCANNER_ENABLED {
-            lib_col = lib_col
-                .push(rule::horizontal(1).style(crate::style::rule))
-                .push(self.issue_folder_setting(false))
-                .push(self.issue_folder_setting(true));
-        }
-
-        let section = |title: &'static str, content: Element<'static, Message>| {
-            container(column![text(title).font(BOLD).size(15), content].spacing(10))
-                .padding(16)
-                .width(Length::Fill)
-                .style(crate::style::panel)
-        };
-
-        let themes = all_themes(&self.settings.custom_themes);
-        let current = ThemeChoice(self.theme.clone());
-
-        let content = column![
-            text("Settings").font(BOLD).size(24),
-            section("Directories", lib_col.into()),
-        ];
-        #[cfg(feature = "rhythmverse")]
-        let content = content.push(section("Chart sources", self.rv_settings_section()));
-        let content = content.extend([
-            section(
-                "Chart folder name",
-                column![
-                    text_input("{artist} - {name} ({charter})", &self.settings.chart_folder_name)
-                        .on_input(Message::FolderTemplateChanged)
-                        .padding(8),
-                    text("Placeholders: {name} {artist} {album} {genre} {year} {charter}. Use / for subfolders.")
-                        .size(12),
-                ]
-                .spacing(6)
-                .into(),
-            ),
-            section(
-                "Downloads",
-                column![
-                    toggler(self.settings.is_sng)
-                        .label("Save as .sng file (don't extract)")
-                        .on_toggle(Message::ToggleSng),
-                    toggler(self.settings.download_videos)
-                        .label("Download background videos")
-                        .on_toggle(Message::ToggleVideos),
-                    toggler(self.settings.download_notices)
-                        .label("Show a notice when downloads finish or fail (a batch shares one notice)")
-                        .on_toggle(Message::ToggleDownloadNotices),
-                    toggler(self.settings.fst_connect)
-                        .label("Connect to Clone Hero through the FST mod (a \"Rescan in Clone Hero\" button on the Library page while it's running)")
-                        .on_toggle(Message::ToggleFstConnect),
-                    toggler(self.settings.rescan_ch_after_downloads && self.settings.fst_connect)
-                        .label("Rescan Clone Hero after downloads (needs Clone Hero running with the FST mod)")
-                        .on_toggle_maybe(self.settings.fst_connect.then_some(Message::ToggleRescanAfterDownloads)),
-                ]
-                .spacing(10)
-                .into(),
-            ),
-            section("Chart preview", self.chart_preview_section()),
-            section(
-                "Appearance",
-                column![
-                    row![
-                        text("Theme").size(13).width(70),
-                        pick_list(themes, Some(current), Message::ThemePicked),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                    row![
-                        text("Layout").size(13).width(70),
-                        pick_list(variants::UiVariant::ALL, Some(self.ui), Message::LayoutPicked),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                    toggler(self.settings.show_fretwork)
-                        .label("Show Fretwork difficulty tiers next to difficulties (otherwise hover a difficulty to see them)")
-                        .on_toggle(Message::ToggleFretwork),
-                    toggler(self.settings.text_colors)
-                        .label("Show coloured song names, artists and charters (as charters styled them for Clone Hero)")
-                        .on_toggle(Message::ToggleTextColors),
-                    row![
-                        text("Transparency (beta)").size(13),
-                        pick_list(
-                            backdrop::Backdrop::ALL,
-                            Some(backdrop::Backdrop::from_key(&self.settings.window_backdrop)),
-                            Message::BackdropPicked,
-                        ),
-                        text(if active_backdrop(&self.settings) != self.backdrop {
-                            "Restart Truss to apply."
-                        } else {
-                            "Applies after restart."
-                        })
-                        .size(12),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                    {
-                        let frosted = backdrop::Backdrop::from_key(&self.settings.window_backdrop) == backdrop::Backdrop::Frosted;
-                        let pct = (self.settings.glass_transparency * 100.0).round() as u32;
-                        let mut amount = row![
-                            text("See-through").size(13),
-                            iced::widget::slider(0.1..=1.0, self.settings.glass_transparency, Message::GlassTransparency)
-                                .step(0.05_f32)
-                                .on_release(Message::SaveSettings)
-                                .width(220),
-                            text(format!("{pct}%")).size(12).width(40),
-                        ]
-                        .spacing(10)
-                        .align_y(Alignment::Center);
-                        if !frosted {
-                            amount = amount.push(text("Turn on frosted glass to use this.").size(12));
-                        }
-                        let note = theme_transparency(&self.settings).is_some().then(|| {
-                            text(format!("Your theme \u{201c}{}\u{201d} sets its own transparency, so these don't apply while you use it.", self.settings.theme))
-                                .size(12)
-                                .style(|t: &Theme| text::Style { color: Some(style::muted(t)) })
-                        });
-                        column![amount].push(note).spacing(8)
-                    },
-                ]
-                .spacing(12)
-                .into(),
-            ),
-            section("Updates", self.update_section()),
-            section("Credits", credits_section()),
-        ].map(Element::from))
-        .spacing(14)
-        .max_width(720);
-
-        scrollable(container(content).padding(24).center_x(Length::Fill)).height(Length::Fill).into()
-    }
-
-    fn update_section(&self) -> Element<'static, Message> {
-        let current = updater::current_version();
-        let (status, action): (String, Option<Element<'static, Message>>) = match &self.update {
-            UpdateState::Idle => (format!("Truss {current}"), None),
-            UpdateState::Checking { .. } => (format!("Truss {current}. Checking for updates…"), None),
-            UpdateState::UpToDate => (format!("Truss {current} is up to date."), None),
-            UpdateState::Available(rel) => (
-                format!("Truss {} is available (you have {current}).", rel.version),
-                Some(
-                    row![
-                        button(text("What's new ↗").size(13))
-                            .padding([6, 12])
-                            .style(crate::style::secondary)
-                            .on_press(Message::OpenUrl(rel.page_url.clone())),
-                        button(text(format!("Update to {}", rel.version)).size(13)).padding([6, 12]).on_press(Message::InstallUpdate),
-                    ]
-                    .spacing(8)
-                    .into(),
-                ),
-            ),
-            UpdateState::Installing(rel, p) => (
-                format!("Downloading Truss {}… {:.0}%", rel.version, p * 100.0),
-                Some(progress_bar(0.0..=1.0, *p).length(160).girth(8).into()),
-            ),
-            UpdateState::Ready(v) => (
-                format!("Truss {v} is installed. Restart to start using it."),
-                Some(button(text("Restart now").size(13)).padding([6, 12]).on_press(Message::RestartForUpdate).into()),
-            ),
-            UpdateState::Failed(e) => (format!("Update failed: {e}"), None),
-        };
-        let busy = matches!(self.update, UpdateState::Checking { .. } | UpdateState::Installing(..));
-        let mut r = row![text(status).size(13).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
-        if let Some(a) = action {
-            r = r.push(a);
-        }
-        if !matches!(self.update, UpdateState::Available(_) | UpdateState::Ready(_) | UpdateState::Installing(..)) {
-            r = r.push(
-                button(text("Check now").size(13))
-                    .padding([6, 12])
-                    .style(crate::style::secondary)
-                    .on_press_maybe((!busy).then_some(Message::CheckUpdates)),
-            );
-        }
-        column![
-            r,
-            toggler(self.settings.check_updates).label("Check for updates when Truss starts").on_toggle(Message::ToggleCheckUpdates),
-            changelog_view(self.show_changelog, &current),
-        ]
-        .spacing(10)
-        .into()
     }
 
     /// How far a chart's download has got (0 while queued), if it's queued or downloading.
@@ -5998,32 +5553,6 @@ fn changelog() -> Vec<(String, Vec<String>)> {
     out
 }
 
-/// Settings > Updates: a collapsible list of what changed in each version.
-fn changelog_view(open: bool, current: &str) -> Element<'static, Message> {
-    let toggle = button(text(format!("{} Changelog", if open { "\u{25be}" } else { "\u{25b8}" })).size(13))
-        .padding([4, 0])
-        .style(button::text)
-        .on_press(Message::ToggleChangelog);
-    if !open {
-        return toggle.into();
-    }
-    let muted = |t: &Theme| text::Style { color: Some(style::muted(t)) };
-    let mut list = column![].spacing(14);
-    for (version, items) in changelog() {
-        let this = version.trim_start_matches('v') == current.trim_start_matches('v');
-        let mut head = row![text(version.clone()).size(14).font(BOLD)].spacing(8).align_y(Alignment::Center);
-        if this {
-            head = head.push(text("(this version)").size(12).style(muted));
-        }
-        let mut block = column![head].spacing(4);
-        for item in items {
-            block = block.push(row![text("\u{2022}").size(12).style(muted), text(item).size(12)].spacing(6));
-        }
-        list = list.push(block);
-    }
-    column![toggle, container(list).padding(iced::Padding { left: 14.0, ..Default::default() })].spacing(8).into()
-}
-
 /// Loose copies of pack charts, waiting for the user to remove them or keep them.
 struct MergeOffer {
     dups: Vec<library_tools::Duplicate>,
@@ -6033,91 +5562,6 @@ struct MergeOffer {
     pack: Option<String>,
     /// The remove button was clicked once and waits for the confirming click.
     confirm: bool,
-}
-
-/// Settings > Credits: the projects Truss is ported from, uses, or is built with.
-fn credits_section() -> Element<'static, Message> {
-    let link = |name: &'static str, url: &'static str| {
-        button(text(format!("{name} ↗")).size(13).wrapping(text::Wrapping::None))
-            .padding(0)
-            .style(|t: &Theme, st| button::Style {
-                background: None,
-                text_color: if matches!(st, button::Status::Hovered | button::Status::Pressed) { style::fg(t) } else { style::accent(t) },
-                ..Default::default()
-            })
-            .on_press(Message::OpenUrl(url.to_string()))
-    };
-    let muted = |t: &Theme| text::Style { color: Some(style::muted(t)) };
-    let entry = |name: &'static str, url: &'static str, what: &'static str| -> Element<'static, Message> {
-        column![link(name, url), text(what).size(12).style(muted)].spacing(1).into()
-    };
-    let heading = |s: &'static str| -> Element<'static, Message> {
-        container(text(s).size(12).font(BOLD)).padding(iced::Padding { top: 6.0, ..Default::default() }).into()
-    };
-
-    let libraries: &[(&str, &str)] = &[
-        ("iced", "https://github.com/iced-rs/iced"),
-        ("tokio", "https://github.com/tokio-rs/tokio"),
-        ("reqwest", "https://github.com/seanmonstar/reqwest"),
-        ("rustls", "https://github.com/rustls/rustls"),
-        ("serde", "https://github.com/serde-rs/serde"),
-        ("Symphonia", "https://github.com/pdeljanov/Symphonia"),
-        ("cpal", "https://github.com/RustAudio/cpal"),
-        ("midly", "https://github.com/kovaxis/midly"),
-        ("tiny-skia", "https://github.com/linebender/tiny-skia"),
-        ("cosmic-text", "https://github.com/pop-os/cosmic-text"),
-        ("image", "https://github.com/image-rs/image"),
-        ("zip", "https://github.com/zip-rs/zip2"),
-        ("sevenz-rust2", "https://github.com/hasenbanck/sevenz-rust2"),
-        ("unrar", "https://github.com/muja/unrar.rs"),
-        ("rusqlite", "https://github.com/rusqlite/rusqlite"),
-        ("BLAKE3", "https://github.com/BLAKE3-team/BLAKE3"),
-        ("rfd", "https://github.com/PolyMeilex/rfd"),
-        ("trash", "https://github.com/Byron/trash-rs"),
-        ("rust_xlsxwriter", "https://github.com/jmcnamara/rust_xlsxwriter"),
-        ("tokio-tungstenite", "https://github.com/snapview/tokio-tungstenite"),
-    ];
-    let libs = libraries.iter().fold(row![].spacing(12), |r, (n, u)| r.push(link(n, u))).wrap().vertical_spacing(6);
-
-    column![
-        heading("Chart Sources"),
-        entry(
-            "Chorus Encore",
-            "https://www.enchor.us",
-            "by Geomitron. Browse's search, chart downloads, previews, chart details and the files Truss checks charts against.",
-        ),
-        entry("RhythmVerse", "https://rhythmverse.co", "Extra search results (marked RV) and their downloads."),
-        entry(
-            "Custom Songs Central",
-            "https://customsongscentral.com",
-            "The Packs tab: the list of packs, their pages and their download links.",
-        ),
-        entry(
-            "Clone Hero Master List",
-            crate::game_setlists::SHEET_URL,
-            "The Packs tab's game setlists: the community spreadsheet linking the Guitar Hero and Rock Band games converted for Clone Hero.",
-        ),
-        text("Every chart and pack is the work of its charters and pack makers. Truss only finds and downloads them; please support the sites that host them.")
-            .size(12)
-            .style(muted),
-        heading("Ported from"),
-        entry("Bridge", "https://github.com/Geomitron/Bridge", "by Geomitron (GPL-3.0). Truss is a rewrite of Bridge; its search, downloads and folder naming follow it."),
-        entry("scan-chart", "https://github.com/Geomitron/scan-chart", "by Geomitron (MIT). Chart reading, the issue checks, and the track hashes leaderboards use."),
-        entry("chart-preview", "https://github.com/Geomitron/chart-preview", "by Geomitron (MIT). The note highway preview."),
-        entry("Fretwork", "https://github.com/Staycation44/fretwork", "by Staycation (MIT). The Fretwork difficulty tiers."),
-        entry("Clone Hero leaderboards", "https://leaderboards.clonehero.net", "Scores, leaderboards and Player Stats, read by open-chl-api, an unofficial client not affiliated with Clone Hero."),
-        entry("CHOpt", "https://github.com/GenericMadScientist/CHOpt", "by GMS (GPL-3.0). The Star Power path optimiser and path images."),
-        entry("SngFileFormat", "https://github.com/mdsitton/SngFileFormat", "by mdsitton. The .sng file format."),
-        heading("Related"),
-        entry("CH Scene Switcher", "https://github.com/graindead/chswitcher", "Shares its settings with the Scene Switcher tool."),
-        heading("Built with"),
-        libs,
-        text("Scores come from the Clone Hero leaderboards; song requests from Ouvert.")
-            .size(12)
-            .style(muted),
-    ]
-    .spacing(8)
-    .into()
 }
 
 /// Text in the details that searches for itself when clicked (artist, charter, genre…).

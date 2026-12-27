@@ -475,7 +475,8 @@ impl WatchPage {
             Msg::Saved => Task::none(),
             Msg::Query(q) => {
                 self.query = q;
-                Task::none()
+                // Cleared: ready to type again.
+                if self.query.is_empty() { iced::widget::operation::focus("watch-search") } else { Task::none() }
             }
             Msg::Add(k) => {
                 let Mine::Ready(mine) = &self.mine else { return Task::none() };
@@ -996,7 +997,16 @@ impl WatchPage {
                     format!("Your last {shown} runs. Search all {} to find others.", mine.len())
                 };
                 column![
-                    text_input("Search your scores by song or artist", &self.query).on_input(Msg::Query).padding([7, 12]).size(13).style(style::search_input),
+                    style::clearable(
+                        text_input("Search your scores by song or artist", &self.query)
+                            .id("watch-search")
+                            .on_input(Msg::Query)
+                            .padding(iced::Padding { top: 7.0, bottom: 7.0, left: 12.0, right: style::SEARCH_X })
+                            .size(13)
+                            .style(style::search_input),
+                        &self.query,
+                        Msg::Query(String::new()),
+                    ),
                     text(note).size(11).style(muted),
                     picks,
                 ]

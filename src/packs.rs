@@ -625,7 +625,7 @@ async fn run(
     let library = settings.pack_folder().ok_or("No songs folder set. Choose one in Settings.")?;
     if !library.is_dir() {
         if settings.pack_path.is_some() {
-            return Err(format!("Pack downloads folder not found: {}. Change it in Settings > Library folders.", library.display()));
+            return Err(format!("Pack downloads folder not found: {}. Change it in Settings > Folders.", library.display()));
         }
         return Err(format!("Library folder not found: {}", library.display()));
     }
@@ -1019,7 +1019,8 @@ impl Page {
             }
             Msg::Filter(s) => {
                 self.filter = s;
-                Task::none()
+                // Cleared: ready to type again.
+                if self.filter.is_empty() { iced::widget::operation::focus("packs-filter") } else { Task::none() }
             }
             Msg::Kind(k) => {
                 self.kind = k;
@@ -1159,11 +1160,13 @@ impl Page {
                 .push(crate::style::pill(None, "hide installed", self.hide_installed, Msg::HideInstalled(!self.hide_installed)));
         }
         let search = text_input("Filter packs", &self.filter)
+            .id("packs-filter")
             .on_input(Msg::Filter)
-            .padding([6, 10])
+            .padding(iced::Padding { top: 6.0, bottom: 6.0, left: 10.0, right: crate::style::SEARCH_X })
             .size(13)
             .width(260)
             .style(crate::style::search_input);
+        let search = crate::style::clearable(search, &self.filter, Msg::Filter(String::new()));
         let list_w = cx.width - cx.pane;
         let mut status = row![].spacing(10).align_y(Alignment::Center);
         if self.loading {

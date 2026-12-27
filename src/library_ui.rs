@@ -9,6 +9,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub const SEARCH_ID: &str = "library-search";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
     NoVideo,
@@ -703,12 +705,13 @@ impl Page {
             .into();
         }
         let search = text_input("Search your library", &self.query)
+            .id(SEARCH_ID)
             .on_input(Msg::Query)
-            .padding([7, 12])
+            .padding(iced::Padding { top: 7.0, bottom: 7.0, left: 12.0, right: crate::style::SEARCH_X })
             .size(14)
             .style(crate::style::search_input);
         let tools = row![self.toolbar(cx).map(M)].push(update).spacing(8).align_y(Alignment::Center);
-        let search = Element::from(search).map(M);
+        let search = crate::style::clearable(search, &self.query, Msg::Query(String::new())).map(M);
         let bar: Element<'a, crate::Message> =
             if width < 940.0 { column![search, tools].spacing(8).into() } else { row![search, tools].spacing(10).align_y(Alignment::Center).into() };
 
