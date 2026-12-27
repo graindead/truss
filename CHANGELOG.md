@@ -3,12 +3,12 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
-## Unreleased
+## v0.1.70
 
 - **Settings: a tab for each section.** Folders, Clone Hero, Downloads, Chart sources, Chart preview,
   Appearance, Updates and Credits. Hover the ⓘ beside a setting for what it does.
 - **Settings: FST's options.** With FST installed there's a tab for it: the highway layouts for 2, 3
-  and 4 players, the mouse in the server browser, and rescanning from Truss. The next FST version adds
+  and 4 players, the mouse in the server browser, and rescanning from Truss. FST v2.7.0 adds
   switches for the play history, long paths, Escape to pause, the background frame cap (best left on)
   and the mouse in Clone Hero's menus (experimental, off by default).
 - **FST:** Truss doesn't offer to replace an FST build that isn't one of its releases.
