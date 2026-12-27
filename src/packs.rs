@@ -1,10 +1,10 @@
 //! The Packs page: chart packs, setlists and full albums posted on Custom Songs Central
-//! (customsongscentral.com). The list is read from the site's own pages, newest first. Clicking
-//! a pack shows its description (read from its page) and its downloads, which go through the
-//! download queue into a folder in the library. Game setlists (the official Guitar Hero and Rock
+//! (customsongscentral.com). The list is read from the site's own pages, newest first, and shown
+//! as cards. Picking one opens it beside them: its downloads (which go through the download
+//! queue into a folder in the library), its songs and its description (read from its page). Game setlists (the official Guitar Hero and Rock
 //! Band games converted for Clone Hero) are listed alongside, from game_setlists.rs.
 
-use iced::widget::{button, column, container, image, progress_bar, row, scrollable, space, text, text_input};
+use iced::widget::{button, column, container, image, progress_bar, row, scrollable, space, text, text_input, tooltip};
 use iced::{Alignment, ContentFit, Element, Length, Task, Theme};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -12,9 +12,17 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 const SITE: &str = "https://customsongscentral.com";
-/// Thumbnails are decoded at this size (a 16:9 banner), shown at half that.
-const THUMB_W: u32 = 224;
-const THUMB_H: u32 = 126;
+/// Banners are decoded at this size (16:9) for the cards; the open pack's is shown full size.
+const THUMB_W: u32 = 320;
+const THUMB_H: u32 = 180;
+/// The narrowest a card gets, the space between cards, and the padding inside one.
+const CARD_MIN: f32 = 210.0;
+const GAP: f32 = 6.0;
+const CARD_PAD: f32 = 8.0;
+/// Songs listed for a pack before "Show all".
+const SONGS_SHOWN: usize = 300;
+const DETAILS_ID: &str = "pack-details";
+const SEMIBOLD: iced::Font = iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Kind {
@@ -40,6 +48,19 @@ impl Kind {
             Kind::Community => "Community projects",
             Kind::Esports => "Esports",
             Kind::Other => "Other",
+        }
+    }
+
+    /// One pack of this kind.
+    fn one(self) -> &'static str {
+        match self {
+            Kind::Games => "Game setlist",
+            Kind::SongPacks => "Song pack",
+            Kind::Setlists => "Setlist",
+            Kind::Monthly => "Monthly pack",
+            Kind::Community => "Community project",
+            Kind::Esports => "Esports",
+            Kind::Other => "Pack",
         }
     }
 
@@ -205,8 +226,9 @@ fn art_path(url: &str) -> Option<PathBuf> {
     Some(cache_dir()?.join("art").join(name))
 }
 
-/// A pack's banner as a small thumbnail: from the disk cache, else downloaded (and cached).
-async fn fetch_art(url: String) -> Option<image::Handle> {
+/// A pack's banner: from the disk cache, else downloaded (and cached). `small`: cut to a card's
+/// size, else as it is.
+async fn fetch_art(url: String, small: bool) -> Option<image::Handle> {
     let path = art_path(&url);
     let cached = path.clone().and_then(|p| std::fs::read(p).ok());
     let bytes = match cached {
@@ -223,6 +245,10 @@ async fn fetch_art(url: String) -> Option<image::Handle> {
     };
     tokio::task::spawn_blocking(move || {
         let img = ::image::load_from_memory(&bytes).ok()?;
+        if !small {
+            let t = img.to_rgba8();
+            return Some(image::Handle::from_rgba(t.width(), t.height(), t.into_raw()));
+        }
         // Fill the 16:9 box, cropping the middle.
         let t = img.resize_to_fill(THUMB_W, THUMB_H, ::image::imageops::FilterType::Triangle).to_rgba8();
         Some(image::Handle::from_rgba(t.width(), t.height(), t.into_raw()))
@@ -238,6 +264,8 @@ pub enum Block {
     Heading(String),
     Para(String),
     Item(String),
+    /// A table's row (a song list, the credits): its cells.
+    Row(Vec<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -339,17 +367,7 @@ async fn game_details(game: crate::game_setlists::Game) -> Result<Details, Strin
             }
         })
         .collect();
-    let blocks = vec![
-        Block::Para(format!(
-            "{}: the game's own setlist converted for Clone Hero by the community, as linked from the Clone Hero Songs, Setlists, and Backgrounds/Highways Master List.",
-            game.title
-        )),
-        Block::Para(
-            "The main setlist is the game itself; its DLC and extras are separate downloads. Each goes into its own folder in Game Setlists, in your pack downloads folder. Install gets the charts one by one from Chorus (a few from RhythmVerse), skipping the ones you have; Download archive gets the spreadsheet's archive from Google Drive."
-                .into(),
-        ),
-    ];
-    Ok(Details { blocks, links })
+    Ok(Details { blocks: Vec::new(), links })
 }
 
 /// Where a short link (bit.ly and the like) points, read one hop at a time so a destination
@@ -423,7 +441,13 @@ fn html_blocks(html: &str) -> (Vec<Block>, Vec<String>) {
             .map(|c| clean_text(c))
             .filter(|c| !c.is_empty())
             .collect();
-        let t = cells.join(" · ");
+        if cells.len() > 1 {
+            buf.clear();
+            *cur = Cur::Para;
+            blocks.push(Block::Row(cells));
+            return;
+        }
+        let t = cells.join("");
         buf.clear();
         let kind = std::mem::replace(cur, Cur::Para);
         if t.is_empty() || t.chars().all(|c| c == '-' || c == '*' || c == '_') {
@@ -693,10 +717,25 @@ pub fn can_download(url: &str) -> bool {
 
 fn human_size(n: u64) -> String {
     let gb = n as f64 / 1e9;
-    if gb >= 1.0 { format!("{gb:.1} GB") } else { format!("{:.0} MB", n as f64 / 1e6) }
+    let mb = n as f64 / 1e6;
+    if gb >= 1.0 {
+        format!("{gb:.1} GB")
+    } else if mb >= 1.0 {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{:.0} KB", (n as f64 / 1e3).max(1.0))
+    }
 }
 
 // ---------- Page ----------
+
+/// What's shown of the open pack.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    About,
+    Songs,
+}
 
 #[derive(Default)]
 pub struct Page {
@@ -709,6 +748,16 @@ pub struct Page {
     kind: Option<Kind>,
     art: HashMap<String, image::Handle>,
     art_requested: HashSet<String>,
+    /// The open pack's banner at full size: (its link, the picture).
+    banner: Option<(String, image::Handle)>,
+    tab: Tab,
+    /// Show every song of the open pack, however many.
+    all_songs: bool,
+    /// How much of each pack is in the library, by its page, for packs whose songs are known.
+    /// Counted by `refresh`, as is `folders`.
+    have: HashMap<String, crate::pack_index::Have>,
+    /// Charts in each folder of the pack downloads folder, by its name in lower case.
+    folders: HashMap<String, usize>,
     /// The expanded pack (its page URL).
     open: Option<String>,
     /// Pack pages read so far: `None` while reading.
@@ -736,6 +785,9 @@ pub enum Msg {
     Cached(Option<Vec<Pack>>),
     Loaded(Result<Vec<Pack>, String>),
     Art(String, Option<image::Handle>),
+    Banner(String, Option<image::Handle>),
+    Tab(Tab),
+    AllSongs,
     Filter(String),
     Kind(Option<Kind>),
     Toggle(String),
@@ -789,6 +841,26 @@ pub struct Ctx<'a> {
     pub library: Option<&'a std::path::Path>,
     /// True for a chart key that's in the library.
     pub in_library: &'a dyn Fn(&str) -> bool,
+    /// The window's width, and how much of it the open pack takes.
+    pub width: f32,
+    pub pane: f32,
+}
+
+/// How much of a pack is in the library.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Owned {
+    No,
+    Some(usize, usize),
+    /// All of it: how many charts, when that's known.
+    All(Option<usize>),
+}
+
+/// One song of a pack, as its list shows it.
+struct Song {
+    /// The folder it's in inside the pack (a tier, say).
+    group: String,
+    name: String,
+    have: bool,
 }
 
 impl Page {
@@ -844,19 +916,52 @@ impl Page {
         Task::batch([index, cached, Task::perform(fetch_all(), Msg::Loaded)])
     }
 
-    /// How much of a pack is in the library, if the pack index knows its charts.
-    fn page_have(&self, page: &str, cx: &Ctx<'_>) -> Option<crate::pack_index::Have> {
-        // A game setlist installed chart by chart: counted by the charts it installs.
-        if let Some(lists) = page.strip_prefix(crate::game_setlists::KEY_PREFIX).and_then(|t| self.sources.as_ref()?.games.get(t)) {
-            let keys: HashSet<String> = lists.values().flatten().map(|s| s.key()).collect();
-            if !keys.is_empty() {
-                return Some(crate::pack_index::Have { have: keys.iter().filter(|k| (cx.in_library)(k)).count(), total: keys.len() });
+    /// Counts again what of each pack is in the library (`library`: every chart's key and where
+    /// it is). Called when the library or the lists of packs' songs change, not on every redraw.
+    pub fn refresh<'l>(&mut self, library: impl Iterator<Item = (&'l String, &'l std::path::Path)>, pack_folder: Option<&std::path::Path>) {
+        let mut keys: HashSet<&str> = HashSet::new();
+        self.folders.clear();
+        for (k, p) in library {
+            keys.insert(k);
+            let top = pack_folder.and_then(|f| p.strip_prefix(f).ok()).and_then(|r| {
+                let mut parts = r.components();
+                // A chart lying loose in the folder isn't a pack.
+                parts.next().filter(|_| parts.next().is_some())
+            });
+            if let Some(top) = top {
+                *self.folders.entry(top.as_os_str().to_string_lossy().to_lowercase()).or_default() += 1;
             }
         }
-        self.index.as_ref()?.have_page(page, cx.in_library)
+        self.have = self.index.as_ref().map(|i| i.have_pages(&|k| keys.contains(k))).unwrap_or_default();
+        // A game setlist installed chart by chart: counted by the charts it installs.
+        for (game, lists) in self.sources.iter().flat_map(|s| &s.games) {
+            let want: HashSet<String> = lists.values().flatten().map(|s| s.key()).collect();
+            if !want.is_empty() {
+                let have = want.iter().filter(|k| keys.contains(k.as_str())).count();
+                self.have.insert(format!("{}{game}", crate::game_setlists::KEY_PREFIX), crate::pack_index::Have { have, total: want.len() });
+            }
+        }
     }
 
-    /// CSC packs, then the game setlists.
+    /// How much of a pack is in the library: by its songs where they're known, else (a pack
+    /// newer than the index, say) by its folder in the pack downloads folder.
+    fn owned(&self, p: &Pack, cx: &Ctx<'_>) -> Owned {
+        match self.have.get(&p.url) {
+            Some(h) if h.have == h.total => return Owned::All(Some(h.total)),
+            Some(_) if self.game_installed(&p.url, cx) => return Owned::All(None),
+            Some(h) if h.have > 0 => return Owned::Some(h.have, h.total),
+            Some(_) => return Owned::No,
+            None => {}
+        }
+        if p.kind == Kind::Games {
+            return if self.game_installed(&p.url, cx) { Owned::All(None) } else { Owned::No };
+        }
+        match self.folders.get(&crate::download::sanitize_filename(&p.title).to_lowercase()) {
+            Some(n) => Owned::All(Some(*n)),
+            None => Owned::No,
+        }
+    }
+
     /// Every pack shown: the site's (less those with nothing to download) and the game setlists.
     fn all(&self) -> impl Iterator<Item = &Pack> {
         self.packs.iter().filter(|p| !no_download_links(&p.url)).chain(self.games.iter())
@@ -900,6 +1005,18 @@ impl Page {
                 }
                 Task::none()
             }
+            Msg::Banner(url, h) => {
+                self.banner = h.map(|h| (url, h));
+                Task::none()
+            }
+            Msg::Tab(t) => {
+                self.tab = t;
+                Task::none()
+            }
+            Msg::AllSongs => {
+                self.all_songs = true;
+                Task::none()
+            }
             Msg::Filter(s) => {
                 self.filter = s;
                 Task::none()
@@ -915,20 +1032,31 @@ impl Page {
                 }
                 self.open = Some(url.clone());
                 self.install_note = None;
+                self.all_songs = false;
+                let banner = self.packs.iter().find(|p| p.url == url).and_then(|p| p.image.clone());
+                let banner = match banner {
+                    Some(u) if self.banner.as_ref().is_none_or(|(b, _)| *b != u) => {
+                        Task::perform(fetch_art(u.clone(), false), move |h| Msg::Banner(u.clone(), h))
+                    }
+                    _ => Task::none(),
+                };
+                // From the top, however far down the last pack was scrolled.
+                let top = iced::widget::operation::snap_to(DETAILS_ID, scrollable::RelativeOffset::START);
+                let show = Task::batch([banner, top]);
                 // A game's downloads are checked each time it's opened (Drive's download limit
                 // comes and goes); while that's checked the last answer stays up.
                 if let Some(g) = self.game_data.get(&url).cloned() {
                     if !matches!(self.details.get(&url), Some(Some(Ok(_)))) {
                         self.details.insert(url.clone(), None);
                     }
-                    return (Task::perform(game_details(g), move |r| Msg::Details(url.clone(), r)), Out::None);
+                    return (Task::batch([show, Task::perform(game_details(g), move |r| Msg::Details(url.clone(), r))]), Out::None);
                 }
                 // Read once; a failed read is tried again when the pack is opened again.
                 if matches!(self.details.get(&url), Some(None | Some(Ok(_)))) {
-                    return (Task::none(), Out::None);
+                    return (show, Out::None);
                 }
                 self.details.insert(url.clone(), None);
-                Task::perform(fetch_details(url.clone()), move |r| Msg::Details(url.clone(), r))
+                Task::batch([show, Task::perform(fetch_details(url.clone()), move |r| Msg::Details(url.clone(), r))])
             }
             Msg::Details(url, r) => {
                 if let Ok(d) = &r {
@@ -991,7 +1119,7 @@ impl Page {
         Task::run(
             futures::stream::StreamExt::buffered(
                 futures::stream::iter(urls.into_iter().map(|u| async move {
-                    let h = fetch_art(u.clone()).await;
+                    let h = fetch_art(u.clone(), true).await;
                     (u, h)
                 })),
                 6,
@@ -1004,9 +1132,7 @@ impl Page {
         let words: Vec<String> = self.filter.to_lowercase().split_whitespace().map(str::to_string).collect();
         self.all()
             .filter(|p| self.kind.is_none_or(|k| p.kind == k))
-            .filter(|p| {
-                !self.hide_installed || !(self.page_have(&p.url, cx).is_some_and(|h| h.have == h.total) || self.game_installed(&p.url, cx))
-            })
+            .filter(|p| !self.hide_installed || !matches!(self.owned(p, cx), Owned::All(_)))
             .filter(|p| {
                 let t = p.title.to_lowercase();
                 words.iter().all(|w| t.contains(w.as_str()))
@@ -1038,6 +1164,7 @@ impl Page {
             .size(13)
             .width(260)
             .style(crate::style::search_input);
+        let list_w = cx.width - cx.pane;
         let mut status = row![].spacing(10).align_y(Alignment::Center);
         if self.loading {
             status = status.push(text("Checking for new packs…").size(12).style(muted));
@@ -1047,32 +1174,18 @@ impl Page {
                 .push(text(format!("Couldn't read Custom Songs Central: {e}")).size(12).style(danger))
                 .push(button(text("Retry").size(12)).padding([3, 10]).style(crate::style::quiet_button(false)).on_press(Msg::Retry));
         }
-        let link = |label: &'static str, url: &str| {
-            button(text(label).size(12))
-                .padding(0)
-                .style(|t: &Theme, st| button::Style {
-                    background: None,
-                    text_color: if matches!(st, button::Status::Hovered | button::Status::Pressed) {
-                        crate::style::fg(t)
-                    } else {
-                        crate::style::accent(t)
-                    },
-                    ..Default::default()
-                })
-                .on_press(Msg::Open(url.to_string()))
-        };
+        let link = |label: &'static str, url: &str| button(text(label).size(12)).padding(0).style(crate::style::subtle).on_press(Msg::Open(url.to_string()));
         let header = column![
-            row![text("Packs").size(16), space().width(Length::Fill), status, search].spacing(12).align_y(Alignment::Center),
             row![
-                text("Packs are from").size(12).style(muted),
-                link("customsongscentral.com ↗", SITE),
-                text("and game setlists from the").size(12).style(muted),
+                text("Packs").size(16),
+                link("Custom Songs Central ↗", SITE),
                 link("Clone Hero Master List ↗", crate::game_setlists::SHEET_URL),
-                text("— thanks to their pack makers and charters. Click a pack to read about it and download it.").size(12).style(muted),
+                space().width(Length::Fill),
+                status,
+                search
             ]
-            .spacing(4)
-            .align_y(Alignment::Center)
-            .wrap(),
+            .spacing(14)
+            .align_y(Alignment::Center),
             chips.wrap(),
         ]
         .spacing(10);
@@ -1084,43 +1197,55 @@ impl Page {
             } else {
                 "No packs match."
             };
-            container(text(msg).size(13).style(muted)).padding(20).into()
+            container(text(msg).size(13).style(muted)).padding(20).height(Length::Fill).into()
         } else {
-            let rows = shown.into_iter().fold(column![].spacing(2), |col, p| {
-                let col = col.push(self.view_pack(p, cx));
-                if self.open.as_ref() == Some(&p.url) { col.push(self.view_details(p, cx)) } else { col }
+            // As many cards to a row as fit, all as wide.
+            let room = list_w - 1.0 - 10.0 - 18.0;
+            let across = (((room + GAP) / (CARD_MIN + GAP)).floor() as usize).max(1);
+            let card_w = (room - GAP * (across - 1) as f32) / across as f32;
+            let rows = shown.chunks(across).fold(column![].spacing(GAP), |col, chunk| {
+                col.push(row(chunk.iter().map(|p| self.view_card(p, cx, card_w))).spacing(GAP))
             });
-            scrollable(container(rows).padding(list_pad())).height(Length::Fill).into()
+            let pad = iced::Padding { top: 8.0, right: 18.0, bottom: 12.0, left: 10.0 };
+            scrollable(container(rows).padding(pad)).width(Length::Fill).height(Length::Fill).into()
         };
-        column![container(header).padding([14, 18]), crate::style::divider(false), body].height(Length::Fill).into()
+        let pane: Element<'a, Msg> = match self.all().find(|p| self.open.as_ref() == Some(&p.url)) {
+            Some(p) => self.view_details(p, cx),
+            None => iced::widget::center(text("Select a pack").size(14).style(muted)).into(),
+        };
+        column![
+            container(header).padding([14, 18]),
+            crate::style::divider(false),
+            row![container(body).width(Length::Fill), crate::style::divider(true), container(pane).width(cx.pane).height(Length::Fill)].height(Length::Fill),
+        ]
+        .height(Length::Fill)
+        .into()
     }
 
-    fn view_pack<'a>(&'a self, p: &'a Pack, cx: &Ctx<'_>) -> Element<'a, Msg> {
-        let (w, h) = (THUMB_W as f32 / 2.0, THUMB_H as f32 / 2.0);
-        let thumb: Element<'a, Msg> = match p.image.as_ref().and_then(|u| self.art.get(u)) {
-            Some(handle) => image(handle.clone()).width(w).height(h).content_fit(ContentFit::Cover).into(),
-            None => {
-                // Game setlists have no banner: their series' initials ("GH", "RB").
-                let initials: String = if p.kind == Kind::Games { p.age.split_whitespace().filter_map(|w| w.chars().next()).collect() } else { String::new() };
-                container(text(initials).size(20).font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT }).style(muted))
-                    .width(w)
-                    .height(h)
-                    .center(Length::Fixed(w))
-                    .style(|t: &Theme| container::Style { background: Some(crate::style::raised(t).into()), ..Default::default() })
-                    .into()
-            }
-        };
-        let games = p.kind == Kind::Games;
-        let kind = if games { format!("{} · Game setlist", p.age) } else { p.kind.label().to_string() };
-        let info = column![text(&p.title).size(14), text(kind).size(12).style(muted)].spacing(3).width(Length::Fill);
-        let open = self.open.as_ref() == Some(&p.url);
-        let badge: Element<'a, Msg> = match self.page_have(&p.url, cx) {
-            Some(h) if h.have == h.total => text("Installed").size(12).style(success).into(),
-            Some(h) if h.have > 0 => text(format!("{} of {} charts", h.have, h.total)).size(12).style(accent).into(),
-            None if self.game_installed(&p.url, cx) => text("Installed").size(12).style(success).into(),
-            _ => space().width(0).into(),
-        };
-        // This pack's downloads (one per link): a bar while any is waiting or running.
+    /// A pack's banner `w` wide (16:9), or what stands in for one.
+    fn view_banner<'a>(&'a self, p: &'a Pack, w: f32, full: bool) -> Element<'a, Msg> {
+        let h = (w * 9.0 / 16.0).round();
+        let url = p.image.as_ref();
+        let big = self.banner.as_ref().filter(|(u, _)| full && url == Some(u)).map(|(_, h)| h);
+        if let Some(handle) = big.or_else(|| self.art.get(url?)) {
+            return image(handle.clone()).width(w).height(h).content_fit(ContentFit::Cover).border_radius(6).into();
+        }
+        // Game setlists have no banner: their series' initials ("GH", "RB").
+        let initials: String = if p.kind == Kind::Games { p.age.split_whitespace().filter_map(|w| w.chars().next()).collect() } else { String::new() };
+        container(text(initials).size(30).font(crate::BOLD).style(muted))
+            .center_x(w)
+            .center_y(h)
+            .style(|t: &Theme| container::Style {
+                background: Some(crate::style::raised(t).into()),
+                border: iced::Border { color: crate::style::hairline(t), width: 1.0, radius: 6.0.into() },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    /// Where a pack stands, in a few words, and how far its downloads are (0 to 1) while any is
+    /// waiting or running.
+    fn view_state<'a>(&self, p: &Pack, cx: &Ctx<'_>, long: bool) -> (Element<'a, Msg>, Option<f32>) {
         let mine: Vec<&DlState> = cx.downloads.iter().filter(|d| d.page == p.url).map(|d| &d.state).collect();
         let running = mine.iter().any(|s| matches!(s, DlState::Queued | DlState::Active { .. }));
         let progress = running.then(|| {
@@ -1133,197 +1258,366 @@ impl Page {
             };
             mine.iter().map(|s| part(s)).sum::<f32>() / mine.len().max(1) as f32
         });
-        let badge: Element<'a, Msg> = match mine.iter().rev().find(|s| !matches!(s, DlState::Done)) {
-            Some(DlState::Queued) if !mine.iter().any(|s| matches!(s, DlState::Active { .. })) => text("Waiting…").size(12).style(muted).into(),
-            Some(DlState::Active { status, .. }) if status != "Downloading" => text(status.clone()).size(12).style(accent).into(),
-            Some(DlState::Active { .. }) => text(format!("{:.0}%", progress.unwrap_or(0.0) * 100.0)).size(12).style(accent).into(),
-            Some(DlState::Failed) if !running => text("Download failed").size(12).style(danger).into(),
-            _ => badge,
+        let say = |s: String, style: fn(&Theme) -> text::Style| -> Element<'a, Msg> { text(s).size(12).wrapping(text::Wrapping::None).style(style).into() };
+        let state = match mine.iter().rev().find(|s| !matches!(s, DlState::Done)) {
+            Some(DlState::Queued) if !mine.iter().any(|s| matches!(s, DlState::Active { .. })) => say("Waiting…".into(), muted),
+            Some(DlState::Active { status, .. }) if status != "Downloading" => say(status.clone(), accent),
+            Some(DlState::Active { .. }) => say(format!("{:.0}%", progress.unwrap_or(0.0) * 100.0), accent),
+            Some(DlState::Failed) if !running => say("Download failed".into(), danger),
+            _ => match self.owned(p, cx) {
+                Owned::All(Some(n)) if long => say(format!("✓ Installed · {} charts", crate::thousands(n)), in_library),
+                Owned::All(_) => say("✓ Installed".into(), in_library),
+                Owned::Some(have, total) if long => say(format!("{} of {} charts", crate::thousands(have), crate::thousands(total)), accent),
+                Owned::Some(have, total) => say(format!("{} / {}", crate::thousands(have), crate::thousands(total)), accent),
+                Owned::No => match self.have.get(&p.url) {
+                    Some(h) if long => say(format!("{} charts", crate::thousands(h.total)), muted),
+                    _ => space().into(),
+                },
+            },
         };
-        let age = if games { "" } else { p.age.as_str() };
-        let line = row![thumb, info, badge, text(age).size(12).style(muted), text(if open { "▴" } else { "▾" }).size(12).style(muted)]
-            .spacing(14)
-            .align_y(Alignment::Center);
-        let content: Element<'a, Msg> = match progress {
-            Some(f) => column![line, progress_bar(0.0..=1.0, f).girth(3)].spacing(4).into(),
-            None => line.into(),
+        (state, progress)
+    }
+
+    fn view_card<'a>(&'a self, p: &'a Pack, cx: &Ctx<'_>, w: f32) -> Element<'a, Msg> {
+        let open = self.open.as_ref() == Some(&p.url);
+        let (state, progress) = self.view_state(p, cx, false);
+        let bar: Element<'a, Msg> = match progress {
+            Some(f) => progress_bar(0.0..=1.0, f).girth(3).into(),
+            None => space().height(3).into(),
         };
-        button(content)
-            .padding([6, 8])
+        let card = column![
+            self.view_banner(p, w - CARD_PAD * 2.0, false),
+            bar,
+            // Room for two lines, so every card is as tall.
+            container(text(&p.title).size(13).font(SEMIBOLD)).height(35).clip(true),
+            row![text(p.age.as_str()).size(12).style(muted).wrapping(text::Wrapping::None), space().width(Length::Fill), state].spacing(8),
+        ]
+        .spacing(4);
+        button(card).padding(CARD_PAD).width(w).style(crate::style::row_button(open, false)).on_press(Msg::Toggle(p.url.clone())).into()
+    }
+
+    /// The open pack: its banner, its downloads, and its songs or its description.
+    fn view_details<'a>(&'a self, p: &'a Pack, cx: &Ctx<'_>) -> Element<'a, Msg> {
+        const PAD: f32 = 20.0;
+        // Room for the scrollbar, as in the other pages' panes.
+        const BAR: f32 = 16.0;
+        let games = p.kind == Kind::Games;
+        let what = if games { format!("{} · {}", p.kind.one(), p.age) } else if p.age.is_empty() { p.kind.one().to_string() } else { format!("{} · {}", p.kind.one(), p.age) };
+        let (state, progress) = self.view_state(p, cx, true);
+        let details = match self.details.get(&p.url) {
+            Some(Some(r)) => Some(r),
+            _ => None,
+        };
+        let folder = cx.library.and_then(|lib| {
+            let at = if games { crate::game_setlists::folder(&self.game_data.get(&p.url)?.title, crate::game_setlists::MAIN) } else { crate::download::sanitize_filename(&p.title) };
+            Some(lib.join(at)).filter(|f| f.is_dir())
+        });
+        let small = |label: &'static str, url: String| button(text(label).size(12)).padding([5, 12]).style(crate::style::secondary).on_press(Msg::Open(url));
+        let mut links = row![].spacing(8);
+        if let Some(f) = &folder {
+            links = links.push(small("Open folder", f.display().to_string()));
+        }
+        links = links.push(small(if games { "Spreadsheet ↗" } else { "Pack page ↗" }, p.url.clone()));
+
+        let mut col = column![
+            self.view_banner(p, cx.pane - PAD * 2.0 - BAR, true),
+            column![text(&p.title).size(18).font(SEMIBOLD), text(what).size(12).style(muted), state].spacing(4),
+        ]
+        .spacing(14);
+        if let Some(f) = progress {
+            col = col.push(progress_bar(0.0..=1.0, f).girth(4));
+        }
+        col = match details {
+            // As tall as the download button that takes its place, so nothing below moves.
+            None if !matches!(self.owned(p, cx), Owned::All(_)) => {
+                let label = text("Loading…").size(13).width(Length::Fill).align_x(Alignment::Center);
+                col.push(button(label).padding([7, 12]).width(Length::Fill).style(crate::style::secondary))
+            }
+            None => col,
+            Some(Err(e)) => col.push(text(format!("Couldn't read this pack's page: {e}")).size(12).style(danger)),
+            Some(Ok(d)) => col.push(self.view_downloads(p, d, cx)),
+        };
+        col = col.push(links);
+
+        let songs = self.songs(p, cx);
+        let blocks: Vec<&Block> = match details {
+            Some(Ok(d)) if songs.is_empty() => d.blocks.iter().collect(),
+            Some(Ok(d)) => without_song_list(&d.blocks),
+            _ => Vec::new(),
+        };
+        // A tab with nothing in it isn't offered.
+        // (While the page is being read, its description is on the way.)
+        let about = !blocks.is_empty() || (details.is_none() && !games);
+        let tab = match (songs.is_empty(), !about) {
+            (true, _) => Tab::About,
+            (_, true) => Tab::Songs,
+            _ => self.tab,
+        };
+        let mut tabs = row![].spacing(16);
+        if about {
+            tabs = tabs.push(crate::style::tab("About", tab == Tab::About, 13, Msg::Tab(Tab::About)));
+        }
+        if !songs.is_empty() {
+            tabs = tabs.push(crate::style::tab(format!("Songs {}", crate::thousands(songs.len())), tab == Tab::Songs, 13, Msg::Tab(Tab::Songs)));
+        }
+        if !songs.is_empty() || about {
+            col = col.push(column![tabs, crate::style::divider(false)]);
+            col = col.push(match tab {
+                Tab::Songs => self.view_songs(songs),
+                Tab::About if details.is_none() => text("Loading…").size(12).style(muted).into(),
+                Tab::About => view_about(blocks),
+            });
+        }
+        scrollable(container(col).width(Length::Fill).padding(iced::Padding { top: 18.0, right: PAD + BAR, bottom: 18.0, left: PAD }))
+            .id(DETAILS_ID)
             .width(Length::Fill)
-            .style(crate::style::row_button(open, false))
-            .on_press(Msg::Toggle(p.url.clone()))
+            .height(Length::Fill)
             .into()
     }
 
-    /// The expanded pack: its downloads and its description.
-    fn view_details<'a>(&'a self, p: &'a Pack, cx: &Ctx<'_>) -> Element<'a, Msg> {
-        let games = p.kind == Kind::Games;
-        let page_button =
-            button(text(if games { "Open spreadsheet" } else { "Open page" }).size(12)).padding([5, 12]).style(crate::style::quiet_button(false)).on_press(Msg::Open(p.url.clone()));
-        let inner: Element<'a, Msg> = match self.details.get(&p.url) {
-            None | Some(None) => text("Reading the pack's page…").size(13).style(muted).into(),
-            Some(Some(Err(e))) => {
-                column![text(format!("Couldn't read this pack's page: {e}")).size(13).style(danger), page_button].spacing(10).into()
-            }
-            Some(Some(Ok(d))) => {
-                let several = d.links.len() > 1;
-                let mut downloads = column![].spacing(6);
-                for l in &d.links {
-                    let folder =
-                        l.folder.clone().unwrap_or_else(|| crate::download::sanitize_filename(&pack_folder(&p.title, &l.label, several)));
-                    // A patch (GH3's explicit vocals) goes into the game's charts already in the
-                    // library, so it's applied and reverted rather than downloaded as a pack.
-                    if let Some((game, label)) = l.game.as_ref().filter(|(_, lb)| crate::patches::is_patch(lb))
-                        && can_download(&l.url)
-                    {
-                        let busy = self.patch_busy.as_deref() == Some(l.url.as_str());
-                        let applied = self.patched.get(&l.url).copied().unwrap_or(false);
-                        let size = l.size.map(|n| format!(" · {}", human_size(n))).unwrap_or_default();
-                        let what = format!("{label}{size} · replaces or adds audio in the game's charts you have");
-                        let main = button(text(if busy { "Working..." } else if applied { "Patched" } else { "Apply patch" }).size(12))
-                            .padding([5, 12])
-                            .style(crate::style::quiet_button(true));
-                        let main: Element<'a, Msg> = if busy || applied || self.patch_busy.is_some() {
-                            main.into()
-                        } else {
-                            main.on_press(Msg::ApplyPatch(l.url.clone(), game.clone())).into()
-                        };
-                        let mut line = row![main].spacing(10).align_y(Alignment::Center);
-                        if applied {
-                            let revert = button(text("Revert").size(12)).padding([5, 12]).style(crate::style::quiet_button(false));
-                            line = line.push(if busy || self.patch_busy.is_some() { revert } else { revert.on_press(Msg::RevertPatch(l.url.clone())) });
-                        }
-                        line = line.push(text(what).size(12).style(muted));
-                        if let Some(n) = l.note.as_ref().filter(|_| !applied) {
-                            line = line.push(text(n.clone()).size(12).style(danger));
-                        }
-                        downloads = downloads.push(line);
-                        continue;
-                    }
-                    // A game setlist download whose charts can each be got from Chorus (or
-                    // RhythmVerse): installed chart by chart, the archive kept as a fallback.
-                    if let Some((game, label)) = &l.game
-                        && let Some(list) = self.sources.as_ref().and_then(|s| s.get(game, label))
-                    {
-                        let have = list.iter().filter(|s| (cx.in_library)(&s.key())).count();
-                        let rv = list.iter().filter(|s| s.from == "rv").count();
-                        let from = if rv == 0 { "from Chorus".to_string() } else { format!("from Chorus ({rv} from RhythmVerse)") };
-                        let missing: Vec<crate::game_sources::Source> = list.iter().filter(|s| !(cx.in_library)(&s.key())).cloned().collect();
-                        let all_in = missing.is_empty();
-                        let name = if all_in {
-                            format!("Installed ({} charts)", list.len())
-                        } else if have == 0 {
-                            format!("Install {} charts", list.len())
-                        } else {
-                            format!("Install the other {}", missing.len())
-                        };
-                        let b = button(text(name).size(12)).padding([5, 12]).style(crate::style::quiet_button(true));
-                        let b: Element<'a, Msg> = if missing.is_empty() { b.into() } else { b.on_press(Msg::InstallGame(folder.clone(), missing)).into() };
-                        let what = format!("{} · {from}", label);
-                        let mut line = row![b, text(what).size(12).style(muted)].spacing(10).align_y(Alignment::Center);
-                        let state = if have > 0 && !all_in {
-                            format!("You have {have} of its {} charts", list.len())
-                        } else {
-                            String::new()
-                        };
-                        if !state.is_empty() {
-                            line = line.push(text(state).size(12).style(accent));
-                        }
-                        downloads = downloads.push(line);
-                    }
-                    let folder_exists = cx.library.is_some_and(|lib| lib.join(&folder).exists());
-                    // The pack index knows its charts, wherever they are; else the pack's folder.
-                    let have = self.index.as_ref().and_then(|i| i.have(&l.url, cx.in_library));
-                    let in_library = have.map_or(folder_exists, |h| h.have == h.total);
-                    // Fully installed shows on the button itself, so no state text for it here.
-                    let state = cx.status.get(&l.url).cloned().or_else(|| match have {
-                        Some(h) if h.have == h.total => None,
-                        Some(h) if h.have > 0 => Some(format!("You have {} of its {} charts", h.have, h.total)),
-                        Some(_) => None,
-                        None => None,
-                    });
-                    let busy = state.as_deref().is_some_and(|s| s == "Queued" || s.starts_with("Downloading") || s.ends_with("..."));
-                    let label = match l.size {
-                        Some(n) => format!("{} · {}", l.label, human_size(n)),
-                        None => l.label.clone(),
-                    };
-                    let action: Element<'a, Msg> = if can_download(&l.url) {
-                        let job = Job { url: l.url.clone(), folder, page: p.url.clone() };
-                        let per_chart = l.game.as_ref().is_some_and(|(g, lb)| self.sources.as_ref().is_some_and(|s| s.get(g, lb).is_some()));
-                        let name = if in_library {
-                            match have {
-                                Some(h) => format!("Installed ({} charts)", h.total),
-                                None => "Installed".to_string(),
-                            }
-                        } else if per_chart {
-                            "Download archive".to_string()
-                        } else if several {
-                            "Download".to_string()
-                        } else {
-                            "Download pack".to_string()
-                        };
-                        let b = button(text(name).size(12))
-                            .padding([5, 12])
-                            .style(crate::style::quiet_button(true));
-                        if busy || in_library { b.into() } else { b.on_press(Msg::Download(job)).into() }
-                    } else {
-                        let host = l.url.split("//").nth(1).and_then(|r| r.split('/').next()).unwrap_or("").trim_start_matches("www.").to_string();
-                        button(text(format!("Open on {host}")).size(12))
-                            .padding([5, 12])
-                            .style(crate::style::quiet_button(false))
-                            .on_press(Msg::Open(l.url.clone()))
-                            .into()
-                    };
-                    let mut line = row![action, text(label).size(12).style(muted)].spacing(10).align_y(Alignment::Center);
-                    if let Some(n) = l.note.as_ref().filter(|_| state.is_none()) {
-                        line = line.push(text(n.clone()).size(12).style(danger));
-                    }
-                    if let Some(s) = state {
-                        let failed = s.starts_with("Failed");
-                        line = line.push(text(s).size(12).style(move |t: &Theme| {
-                            if failed { danger(t) } else { text::Style { color: Some(crate::style::accent(t)) } }
-                        }));
-                    }
-                    downloads = downloads.push(line);
-                }
-                if d.links.is_empty() {
-                    downloads = downloads.push(text("This page has no download link.").size(12).style(muted));
-                }
-                if let Some(n) = self.install_note.as_ref().filter(|_| d.links.iter().any(|l| l.game.is_some())) {
-                    downloads = downloads.push(text(n.clone()).size(12).style(accent));
-                }
-                let mut desc = column![].spacing(6);
-                for b in &d.blocks {
-                    desc = desc.push(match b {
-                        Block::Heading(t) => Element::from(
-                            text(t).size(14).font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT }),
-                        ),
-                        Block::Para(t) => text(t).size(13).into(),
-                        Block::Item(t) => row![text("•").size(13).style(muted), text(t).size(13)].spacing(8).into(),
-                    });
-                }
-                column![
-                    downloads,
-                    text(if games {
-                        "Downloads go into the Game Setlists folder in your pack downloads folder (set in Settings). A full game is around 1 GB; DLC folders can be much bigger."
-                    } else {
-                        "Downloads go into a folder named after the pack (in your pack downloads folder, set in Settings). Packs can be several GB."
-                    })
-                    .size(11)
-                    .style(muted),
-                    desc,
-                    page_button,
-                ]
-                .spacing(12)
-                .into()
-            }
-        };
-        container(inner)
-            .padding(iced::Padding { top: 10.0, right: 18.0, bottom: 16.0, left: 8.0 + THUMB_W as f32 / 2.0 + 14.0 })
-            .width(Length::Fill)
-            .into()
+    /// A pack's songs, tier by tier, when they're known.
+    fn songs(&self, p: &Pack, cx: &Ctx<'_>) -> Vec<Song> {
+        if let Some(lists) = p.url.strip_prefix(crate::game_setlists::KEY_PREFIX).and_then(|t| self.sources.as_ref()?.games.get(t)) {
+            // In the order the downloads are in: the main setlist first.
+            let order: Vec<&str> = self.game_data.get(&p.url).map(|g| g.links.iter().map(|l| l.label.as_str()).collect()).unwrap_or_default();
+            let mut lists: Vec<_> = lists.iter().collect();
+            lists.sort_by_key(|(label, _)| order.iter().position(|o| o == label).unwrap_or(usize::MAX));
+            return lists
+                .into_iter()
+                .flat_map(|(label, l)| l.iter().map(move |s| (label, s)))
+                .map(|(label, s)| Song { group: label.clone(), name: format!("{} - {}", s.artist, s.name), have: (cx.in_library)(&s.key()) })
+                .collect();
+        }
+        let Some(i) = &self.index else { return Vec::new() };
+        song_list(i.page_charts(&p.url), cx.in_library)
     }
+
+    fn view_songs<'a>(&self, songs: Vec<Song>) -> Element<'a, Msg> {
+        let total = songs.len();
+        let limit = if self.all_songs { usize::MAX } else { SONGS_SHOWN };
+        let mut col = column![].spacing(5);
+        let mut group = String::new();
+        for (n, s) in songs.into_iter().take(limit).enumerate() {
+            if s.group != group {
+                let top = if n == 0 { 0.0 } else { 10.0 };
+                col = col.push(container(text(s.group.clone()).size(12).font(SEMIBOLD).style(accent)).padding(iced::Padding { top, bottom: 2.0, ..iced::Padding::ZERO }));
+                group = s.group;
+            }
+            let mark: Element<'a, Msg> = if s.have { text("✓").size(12).style(in_library).into() } else { space().into() };
+            col = col.push(row![container(mark).width(16), text(s.name).size(12).width(Length::Fill)]);
+        }
+        if total > limit {
+            let more = button(text(format!("Show all {}", crate::thousands(total))).size(12)).padding([5, 12]).style(crate::style::secondary).on_press(Msg::AllSongs);
+            col = col.push(container(more).padding(iced::Padding { top: 8.0, ..iced::Padding::ZERO }));
+        }
+        col.into()
+    }
+
+    /// The open pack's downloads: each a button, with what it is and where it stands.
+    /// (`None`: nothing to say or do.)
+    fn view_downloads<'a>(&'a self, p: &'a Pack, d: &'a Details, cx: &Ctx<'_>) -> Option<Element<'a, Msg>> {
+        let several = d.links.len() > 1;
+        let mut out: Vec<Element<'a, Msg>> = Vec::new();
+        // One download: name it, then a wide button (two side by side for a patch), then notes.
+        let block = |label: Option<String>, buttons: Vec<Element<'a, Msg>>, notes: Vec<Element<'a, Msg>>| -> Element<'a, Msg> {
+            let mut c = column![].spacing(5);
+            if let Some(l) = label {
+                c = c.push(text(l).size(12).style(muted));
+            }
+            c = c.push(row(buttons).spacing(6));
+            for n in notes {
+                c = c.push(n);
+            }
+            c.into()
+        };
+        let wide = |name: String, main: bool, msg: Option<Msg>| -> Element<'a, Msg> {
+            let label = text(name).size(13).width(Length::Fill).align_x(Alignment::Center);
+            let on = msg.is_some();
+            let b = button(label).padding([7, 12]).width(Length::Fill).on_press_maybe(msg);
+            if main && on { b.style(button::primary).into() } else { b.style(crate::style::secondary).into() }
+        };
+        let note = |s: String, style: fn(&Theme) -> text::Style| -> Element<'a, Msg> { text(s).size(12).style(style).into() };
+        // Only the first download still to get stands out.
+        let mut lead = true;
+        for l in &d.links {
+            let folder = l.folder.clone().unwrap_or_else(|| crate::download::sanitize_filename(&pack_folder(&p.title, &l.label, several)));
+            let size = l.size.map(human_size);
+            // A patch (GH3's explicit vocals) goes into the game's charts already in the
+            // library, so it's applied and reverted rather than downloaded as a pack.
+            if let Some((game, label)) = l.game.as_ref().filter(|(_, lb)| crate::patches::is_patch(lb))
+                && can_download(&l.url)
+            {
+                let busy = self.patch_busy.as_deref() == Some(l.url.as_str());
+                let applied = self.patched.get(&l.url).copied().unwrap_or(false);
+                let idle = self.patch_busy.is_none();
+                let name = if busy { "Working…" } else if applied { "✓ Patched" } else { "Apply patch" };
+                let mut buttons = vec![wide(name.into(), false, (idle && !applied).then(|| Msg::ApplyPatch(l.url.clone(), game.clone())))];
+                if applied {
+                    buttons.push(wide("Revert".into(), false, idle.then(|| Msg::RevertPatch(l.url.clone()))));
+                }
+                let notes = l.note.iter().filter(|_| !applied).map(|n| note(n.clone(), danger)).collect();
+                out.push(block(Some([Some(label.clone()), size].into_iter().flatten().collect::<Vec<_>>().join(" · ")), buttons, notes));
+                continue;
+            }
+            // A game setlist download whose charts can each be got from Chorus (or
+            // RhythmVerse): installed chart by chart, the archive kept as a fallback.
+            let list = l.game.as_ref().and_then(|(g, lb)| self.sources.as_ref()?.get(g, lb));
+            let mut buttons: Vec<Element<'a, Msg>> = Vec::new();
+            let mut notes: Vec<Element<'a, Msg>> = Vec::new();
+            if let Some(list) = list {
+                let missing: Vec<crate::game_sources::Source> = list.iter().filter(|s| !(cx.in_library)(&s.key())).cloned().collect();
+                let (name, some) = match (missing.len(), list.len()) {
+                    (0, n) => (format!("✓ Installed · {} charts", crate::thousands(n)), false),
+                    (m, n) if m == n => (format!("Install {} charts", crate::thousands(n)), false),
+                    (m, _) => (format!("Install the other {}", crate::thousands(m)), true),
+                };
+                let msg = (!missing.is_empty()).then(|| Msg::InstallGame(folder.clone(), missing.clone()));
+                let main = msg.is_some() && std::mem::take(&mut lead);
+                buttons.push(wide(name, main, msg));
+                if some {
+                    notes.push(note(format!("{} of {} charts", crate::thousands(list.len() - missing.len()), crate::thousands(list.len())), accent));
+                }
+            }
+            // The pack index knows its charts, wherever they are; else the pack's folder.
+            let have = self.index.as_ref().and_then(|i| i.have(&l.url, cx.in_library));
+            let here = have.map_or_else(|| cx.library.is_some_and(|lib| lib.join(&folder).exists()), |h| h.have == h.total);
+            let state = cx.status.get(&l.url).filter(|s| !(here && *s == "Downloaded"));
+            let busy = state.is_some_and(|s| s == "Queued" || s.starts_with("Downloading") || s.ends_with("..."));
+            // A lone download that's here: the line under the pack's name already says so.
+            if here && !busy && !several && l.game.is_none() {
+                continue;
+            }
+            if can_download(&l.url) {
+                let size = size.as_ref().map(|s| format!(" · {s}")).unwrap_or_default();
+                let name = match state {
+                    Some(s) if busy => s.clone(),
+                    _ if here => "✓ Installed".to_string(),
+                    _ if list.is_some() => format!("Archive{size}"),
+                    _ => format!("Download{size}"),
+                };
+                let job = Job { url: l.url.clone(), folder: folder.clone(), page: p.url.clone() };
+                let msg = (!busy && !here).then_some(Msg::Download(job));
+                let main = list.is_none() && msg.is_some() && std::mem::take(&mut lead);
+                let b = wide(name, main, msg);
+                let into = cx.library.map(|lib| lib.join(&folder).display().to_string()).unwrap_or_default();
+                buttons.push(tip(b, into));
+            } else {
+                let host = l.url.split("//").nth(1).and_then(|r| r.split('/').next()).unwrap_or("").trim_start_matches("www.");
+                buttons.push(wide(format!("Open on {host} ↗"), false, Some(Msg::Open(l.url.clone()))));
+            }
+            if let Some(s) = state.filter(|s| s.starts_with("Failed")) {
+                notes.push(note(s.clone(), danger));
+            } else if let Some(n) = l.note.as_ref().filter(|_| !here && !busy) {
+                notes.push(note(n.clone(), danger));
+            }
+            // With one download, the pack's own line above already says how much is here.
+            if let Some(h) = have.filter(|h| several && list.is_none() && h.have > 0 && h.have < h.total) {
+                notes.push(note(format!("{} of {} charts", crate::thousands(h.have), crate::thousands(h.total)), accent));
+            }
+            let label = l.game.as_ref().map(|(_, lb)| lb.clone()).or_else(|| several.then(|| l.label.clone()));
+            out.push(block(label, buttons, notes));
+        }
+        if d.links.is_empty() {
+            out.push(note("No download link on the pack's page".into(), muted));
+        }
+        if let Some(n) = self.install_note.as_ref().filter(|_| d.links.iter().any(|l| l.game.is_some())) {
+            out.push(note(n.clone(), accent));
+        }
+        (!out.is_empty()).then(|| column(out).spacing(12).into())
+    }
+}
+
+/// `inner` with a note shown while the pointer is on it.
+fn tip<'a>(inner: Element<'a, Msg>, note: String) -> Element<'a, Msg> {
+    if note.is_empty() {
+        return inner;
+    }
+    let note = container(text(note).size(12)).padding([5, 9]).max_width(420).style(crate::style::panel_solid);
+    tooltip(inner, note, tooltip::Position::Bottom).gap(4).into()
+}
+
+/// The songs of a pack from where each chart is in it ("Pack/2. Tier/Artist - Song [charter]"):
+/// grouped by tier, without the folders they're all in.
+fn song_list<'c>(charts: impl Iterator<Item = &'c (String, String)>, in_library: &dyn Fn(&str) -> bool) -> Vec<Song> {
+    let split: Vec<(&str, Vec<&str>)> = charts.map(|(k, at)| (k.as_str(), at.split('/').filter(|s| !s.is_empty()).collect())).collect();
+    // How many folders every chart is in.
+    let mut common = split.iter().map(|(_, at)| at.len().saturating_sub(1)).min().unwrap_or(0);
+    if let Some((_, first)) = split.first() {
+        common = split.iter().map(|(_, at)| at.iter().zip(first).take(common).take_while(|(a, b)| a == b).count()).min().unwrap_or(0);
+    }
+    let mut out: Vec<Song> = split
+        .into_iter()
+        .map(|(key, at)| {
+            let name = match at.last() {
+                Some(n) => n.strip_suffix(".sng").unwrap_or(n).to_string(),
+                // Known only by its key: "artist|song|charter".
+                None => key.splitn(3, '|').take(2).collect::<Vec<_>>().join(" - "),
+            };
+            let group = at.get(common..at.len().saturating_sub(1)).unwrap_or_default().join(" / ");
+            Song { group: group.trim_matches(['-', ' ']).to_string(), name, have: in_library(key) }
+        })
+        .collect();
+    // "2. Tier" before "10. Tier"; songs outside any tier first.
+    out.sort_by(|a, b| natural(&a.group).cmp(&natural(&b.group)).then_with(|| natural(&a.name).cmp(&natural(&b.name))));
+    out
+}
+
+/// A name to sort by, with its numbers in order (2 before 10).
+fn natural(s: &str) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let n = rest[..digits].parse().unwrap_or(if digits > 0 { u64::MAX } else { 0 });
+        rest = &rest[digits..];
+        let word = rest.find(|c: char| c.is_ascii_digit()).unwrap_or(rest.len());
+        out.push((n, rest[..word].to_lowercase()));
+        rest = &rest[word..];
+    }
+    out
+}
+
+/// A pack page's text less its song list (a long table, and the line that names it), for packs
+/// whose songs Truss lists itself.
+fn without_song_list(blocks: &[Block]) -> Vec<&Block> {
+    let mut out: Vec<&Block> = Vec::new();
+    for run in blocks.chunk_by(|a, b| matches!(a, Block::Row(_)) == matches!(b, Block::Row(_))) {
+        if matches!(run[0], Block::Row(_)) && run.len() >= 8 {
+            let names_it = |b: &Block| match b {
+                Block::Heading(t) | Block::Para(t) => {
+                    let t = t.to_lowercase();
+                    t.len() < 40 && ["song list", "songlist", "setlist", "set list", "tracklist", "track list"].iter().any(|w| t.contains(w))
+                }
+                _ => false,
+            };
+            if out.last().is_some_and(|b| names_it(b)) {
+                out.pop();
+            }
+        } else {
+            out.extend(run);
+        }
+    }
+    out
+}
+
+/// A pack's description.
+fn view_about<'a>(blocks: Vec<&'a Block>) -> Element<'a, Msg> {
+    blocks
+        .into_iter()
+        .fold(column![].spacing(8), |col, b| {
+            col.push(match b {
+                Block::Heading(t) => Element::from(text(t).size(14).font(SEMIBOLD)),
+                Block::Para(t) => text(t).size(13).into(),
+                Block::Item(t) => row![text("•").size(13).style(muted), text(t).size(13)].spacing(8).into(),
+                Block::Row(cells) => row(cells.iter().map(|c| text(c).size(12).width(Length::Fill).into())).spacing(10).into(),
+            })
+        })
+        .into()
+}
+
+/// The colour of the "in your library" ticks.
+fn in_library(t: &Theme) -> text::Style {
+    text::Style { color: Some(crate::style::detail(t, crate::style::Detail::InLibrary)) }
 }
 
 /// The library folder a pack's download goes into: the pack's title, plus the file's name when
@@ -1342,20 +1636,12 @@ fn muted(t: &Theme) -> text::Style {
     text::Style { color: Some(crate::style::muted(t)) }
 }
 
-fn success(t: &Theme) -> text::Style {
-    text::Style { color: Some(t.extended_palette().success.base.color) }
-}
-
 fn accent(t: &Theme) -> text::Style {
     text::Style { color: Some(crate::style::accent(t)) }
 }
 
 fn danger(t: &Theme) -> text::Style {
     text::Style { color: Some(t.extended_palette().danger.base.color) }
-}
-
-fn list_pad() -> iced::Padding {
-    iced::Padding { top: 6.0, right: 18.0, bottom: 12.0, left: 10.0 }
 }
 
 #[cfg(test)]
@@ -1402,6 +1688,70 @@ mod tests {
   <span class="m-pagination__text">Page 2 of 29</span>"#;
 
     #[test]
+    fn songs_go_by_tier() {
+        let at = |k: &str, p: &str| (k.to_string(), p.to_string());
+        let charts = [
+            at("d|x|c", "Pack/10. Last/D - X [c]"),
+            at("a|x|c", "Pack/2. First/A - X [c].sng"),
+            at("b|x|c", "Pack/B - X [c]"),
+            at("e|10|c", "Pack/2. First/10. E - 10"),
+            at("e|9|c", "Pack/2. First/9. E - 9"),
+        ];
+        let list = song_list(charts.iter(), &|k| k == "a|x|c");
+        let got: Vec<(&str, &str, bool)> = list.iter().map(|s| (s.group.as_str(), s.name.as_str(), s.have)).collect();
+        assert_eq!(
+            got,
+            [
+                ("", "B - X [c]", false),
+                ("2. First", "A - X [c]", true),
+                ("2. First", "9. E - 9", false),
+                ("2. First", "10. E - 10", false),
+                ("10. Last", "D - X [c]", false),
+            ]
+        );
+        let loose = [at("artist|song|charter", "")];
+        assert_eq!(song_list(loose.iter(), &|_| false)[0].name, "artist - song");
+    }
+
+    #[test]
+    fn a_new_pack_counts_by_its_folder() {
+        let pack = |title: &str, url: &str| Pack { title: title.into(), url: url.into(), image: None, kind: Kind::Other, age: String::new() };
+        let mut page = Page::default();
+        let mut index = crate::pack_index::PackIndex::default();
+        let entry = |keys: &[&str]| crate::pack_index::LinkEntry {
+            page: "old".into(),
+            charts: keys.iter().map(|k| (k.to_string(), String::new())).collect(),
+            ..Default::default()
+        };
+        index.links.insert("old.rar".into(), entry(&["a|1|c", "a|2|c"]));
+        page.index = Some(std::sync::Arc::new(index));
+        let root = std::path::Path::new("Songs").join("Packs");
+        let lib = [
+            ("a|1|c".to_string(), std::path::Path::new("Songs").join("a")),
+            ("n|1|c".to_string(), root.join("New: Pack".replace(':', "꞉")).join("n1")),
+            ("n|2|c".to_string(), root.join("new꞉ pack").join("Tier").join("n2")),
+            ("l|1|c".to_string(), root.join("Loose")),
+        ];
+        page.refresh(lib.iter().map(|(k, p)| (k, p.as_path())), Some(&root));
+        let status = HashMap::new();
+        let cx = Ctx { status: &status, downloads: &[], library: Some(&root), in_library: &|_| false, width: 0.0, pane: 0.0 };
+        assert_eq!(page.owned(&pack("New: Pack", "new"), &cx), Owned::All(Some(2)), "not in the index: its folder says so");
+        assert_eq!(page.owned(&pack("Old", "old"), &cx), Owned::Some(1, 2), "in the index: its songs say so");
+        assert_eq!(page.owned(&pack("Loose", "loose"), &cx), Owned::No, "a single chart isn't a pack");
+        assert_eq!(page.owned(&pack("Other", "other"), &cx), Owned::No);
+    }
+
+    #[test]
+    fn the_song_list_is_shown_once() {
+        let row = |i: usize| Block::Row(vec![format!("Artist {i}"), format!("Song {i}")]);
+        let mut b = vec![Block::Para("Hello".into()), Block::Row(vec!["Organizer".into(), "x".into()]), Block::Para("SONGLIST".into())];
+        b.extend((0..20).map(row));
+        b.push(Block::Para("Bye".into()));
+        let left: Vec<Block> = without_song_list(&b).into_iter().cloned().collect();
+        assert_eq!(left, [Block::Para("Hello".into()), Block::Row(vec!["Organizer".into(), "x".into()]), Block::Para("Bye".into())]);
+    }
+
+    #[test]
     fn reads_cards() {
         let p = parse_cards(CARD);
         assert_eq!(p.len(), 2, "charter profiles are left out");
@@ -1430,7 +1780,7 @@ mod tests {
                 Block::Item("Pro Drums".into()),
                 Block::Heading("Credits".into()),
                 Block::Para("Organizer".into()),
-                Block::Para("fob911 · Yenlow".into()),
+                Block::Row(vec!["fob911".into(), "Yenlow".into()]),
                 Block::Para("other".into()),
             ]
         );

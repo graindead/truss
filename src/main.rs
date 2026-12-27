@@ -1468,8 +1468,17 @@ impl App {
         let mut lp = std::mem::take(&mut self.library_page);
         lp.refresh(&self.library_ctx());
         self.library_page = lp;
+        if self.screen == Screen::Packs {
+            self.refresh_packs();
+        }
         // Advanced search's "my level" pill.
         self.advanced.my_level = self.library_page.level();
+    }
+
+    /// Counts again what of each pack is in the library.
+    fn refresh_packs(&mut self) {
+        let charts = self.library.iter().flat_map(|(k, ps)| ps.iter().map(move |p| (k, &**p)));
+        self.packs_page.refresh(charts, self.settings.pack_folder().as_deref());
     }
 
     /// Starts the (cached) check for which charts have lyrics, once.
@@ -2080,6 +2089,9 @@ impl App {
             });
         }
         self.library_charts = (self.library_charts + after).saturating_sub(before);
+        if self.screen == Screen::Packs {
+            self.refresh_packs();
+        }
         self.catalog_stale = true;
         self.list_rev += 1;
     }
@@ -3831,8 +3843,12 @@ impl App {
                 self.scan_library()
             }
             Message::PacksPage(m) => {
+                let lists = matches!(m, packs::Msg::Index(_) | packs::Msg::Sources(_));
                 let (task, out) = self.packs_page.update(m);
                 let task = task.map(Message::PacksPage);
+                if lists {
+                    self.refresh_packs();
+                }
                 match out {
                     packs::Out::None => task,
                     packs::Out::Download(job) => {
@@ -4038,6 +4054,7 @@ impl App {
                     tasks.push(self.close_preview());
                 }
                 if s == Screen::Packs {
+                    self.refresh_packs();
                     tasks.push(self.packs_page.opened().map(Message::PacksPage));
                 }
                 if s == Screen::Settings {
@@ -4299,7 +4316,14 @@ impl App {
                 let pack_folder = self.settings.pack_folder();
                 let lib = &self.library;
                 let in_library = |k: &str| lib.get(k).is_some_and(|p| !p.is_empty());
-                let cx = packs::Ctx { status: &status, downloads: &downloads, library: pack_folder.as_deref(), in_library: &in_library };
+                let cx = packs::Ctx {
+                    status: &status,
+                    downloads: &downloads,
+                    library: pack_folder.as_deref(),
+                    in_library: &in_library,
+                    width: self.win.width,
+                    pane: self.sidebar_width(),
+                };
                 // The page borrows `status` only while it's built.
                 let page: Element<'_, packs::Msg> = self.packs_page.view(&cx);
                 page.map(Message::PacksPage)

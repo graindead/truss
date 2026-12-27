@@ -3,6 +3,13 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## Unreleased
+
+- **Packs: a new look.** Packs are cards with their banners, and the one you pick opens beside them:
+  its downloads, every song in it (tier by tier, with a tick on the ones you have) and its
+  description. Open folder opens an installed pack.
+- **Packs:** a newly released pack shows as installed once you have it, as older ones do.
+
 ## v0.1.68
 
 - **Whammy pauses (CHOpt-TR, off by default).** While two Star Power sustains are held, keeping the

@@ -58,18 +58,21 @@ impl PackIndex {
         Some(Have { have: keys.iter().filter(|k| in_library(k)).count(), total: keys.len() })
     }
 
-    /// The same for a pack's page, over all its downloads.
-    pub fn have_page(&self, page: &str, in_library: &dyn Fn(&str) -> bool) -> Option<Have> {
-        let keys: std::collections::BTreeSet<&str> = self
-            .links
-            .values()
-            .filter(|e| e.page == page && e.error.is_none())
-            .flat_map(|e| e.charts.iter().map(|(k, _)| k.as_str()))
-            .collect();
-        if keys.is_empty() {
-            return None;
+    /// The same for every pack's page, over all its downloads.
+    pub fn have_pages(&self, in_library: &dyn Fn(&str) -> bool) -> std::collections::HashMap<String, Have> {
+        let mut pages: std::collections::HashMap<&str, std::collections::HashSet<&str>> = Default::default();
+        for e in self.links.values().filter(|e| e.error.is_none() && !e.charts.is_empty()) {
+            pages.entry(&e.page).or_default().extend(e.charts.iter().map(|(k, _)| k.as_str()));
         }
-        Some(Have { have: keys.iter().filter(|k| in_library(k)).count(), total: keys.len() })
+        pages
+            .into_iter()
+            .map(|(p, keys)| (p.to_string(), Have { have: keys.iter().filter(|k| in_library(k)).count(), total: keys.len() }))
+            .collect()
+    }
+
+    /// Every chart of a pack's page, download by download: (key, its folder inside the pack).
+    pub fn page_charts<'a>(&'a self, page: &'a str) -> impl Iterator<Item = &'a (String, String)> {
+        self.links.values().filter(move |e| e.page == page && e.error.is_none()).flat_map(|e| &e.charts)
     }
 }
 
@@ -116,9 +119,11 @@ mod tests {
         i.links.insert("bad.rar".into(), LinkEntry { page: "p2".into(), error: Some("gone".into()), ..Default::default() });
         let lib = |k: &str| k == "x|a|c" || k == "x|d|c";
         assert_eq!(i.have("a.rar", &lib), Some(Have { have: 1, total: 2 }), "a chart listed twice counts once");
-        assert_eq!(i.have_page("p1", &lib), Some(Have { have: 2, total: 3 }));
+        let pages = i.have_pages(&lib);
+        assert_eq!(pages.get("p1"), Some(&Have { have: 2, total: 3 }));
         assert_eq!(i.have("bad.rar", &lib), None);
-        assert_eq!(i.have_page("p2", &lib), None);
+        assert_eq!(pages.get("p2"), None);
+        assert_eq!(i.page_charts("p1").count(), 4);
         assert!(PackIndex::parse(include_bytes!("../data/pack-index.json")).is_some(), "the built-in index parses");
     }
 }
