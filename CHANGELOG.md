@@ -3,7 +3,7 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
-## Unreleased
+## v0.1.69
 
 - **Pathing: your squeezes.** Your play on a path now marks the notes you squeezed and reverse
   squeezed (green) and the ones you failed to (orange), with what each cost. It also says when a
