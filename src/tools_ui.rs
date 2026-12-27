@@ -397,6 +397,12 @@ impl Page {
         self.paths.plays(plays, fst).map(Msg::Paths)
     }
 
+    /// The chart open in Pathing, when that's the tool showing.
+    #[cfg(test)]
+    pub fn pathing(&self) -> Option<&std::path::Path> {
+        (self.tab == Tab::Paths).then(|| self.paths.chart_path()).flatten()
+    }
+
     pub fn update(&mut self, m: Msg, cx: &Ctx) -> (Task<Msg>, Out) {
         let (task, out) = match m {
             Msg::Tab(Tab::Issues) if !ISSUE_SCANNER_ENABLED => (Task::none(), Out::None),

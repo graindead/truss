@@ -129,8 +129,13 @@ impl Search {
     }
 
     fn with_squeeze(&self, percent: u32) -> Self {
+        self.with(percent, (self.settings.early_whammy * 100.0).round() as u32)
+    }
+
+    fn with(&self, squeezed: u32, early_whammy: u32) -> Self {
         let mut settings = self.settings.clone();
-        settings.squeeze = squeeze(percent);
+        settings.squeeze = squeeze(squeezed);
+        settings.early_whammy = early_whammy.min(100) as f64 / 100.0;
         Search { song: self.song.clone(), tm: self.tm.clone(), time_map: self.time_map.clone(), settings }
     }
 
@@ -176,6 +181,38 @@ fn needed_pauses(processed: &mut processed::ProcessedSong, path: processed::Path
     path
 }
 
+const TOO_MANY: &str = "This chart has too many possible paths to look through.";
+
+/// The least squeeze, and with that the least early whammy, a path can have and still score as
+/// much as the best one with all of both.
+pub fn lowest(song: Song, opts: &Options, cancel: &AtomicBool) -> Result<(u32, u32), String> {
+    let Some(track) = song.tracks.get(&(opts.instrument, opts.difficulty)).cloned() else {
+        return Err(format!("This chart has no {} {} part.", opts.difficulty, opts.instrument));
+    };
+    let search = Search::new(song, opts);
+    let score = |squeeze: u32, early_whammy: u32| {
+        let search = search.with(squeeze, early_whammy);
+        let song = search.process(&track);
+        let optimiser = optimiser::Optimiser::new(&song, cancel, &search.settings);
+        optimiser.optimal_path().map(|p| p.score_boost).ok_or_else(|| if optimiser.gave_up() { TOO_MANY } else { "Cancelled" }.to_string())
+    };
+    let best = score(100, 100)?;
+    let least = |good: &dyn Fn(u32) -> Result<bool, String>| {
+        // Often none is needed.
+        if good(0)? {
+            return Ok::<u32, String>(0);
+        }
+        let (mut short, mut enough) = (0, 100);
+        while enough - short > 1 {
+            let mid = (short + enough) / 2;
+            if good(mid)? { enough = mid } else { short = mid }
+        }
+        Ok(enough)
+    };
+    let squeeze = least(&|s| Ok(score(s, 100)? >= best))?;
+    Ok((squeeze, least(&|w| Ok(score(squeeze, w)? >= best))?))
+}
+
 fn squeeze(percent: u32) -> f64 {
     (percent.min(100) as f64 / 100.0).max(0.001)
 }
@@ -204,7 +241,7 @@ pub fn run(song: Song, opts: &Options, cancel: &AtomicBool) -> Result<Output, St
     let mut processed = search.process(&track);
     let optimiser = optimiser::Optimiser::new(&processed, cancel, &search.settings);
     let Some(path) = optimiser.optimal_path() else {
-        return Err(if optimiser.gave_up() { "This chart has too many possible paths to look through." } else { "Cancelled" }.into());
+        return Err(if optimiser.gave_up() { TOO_MANY } else { "Cancelled" }.into());
     };
     let path = if processed.sp_data.pauses.is_empty() { path } else { needed_pauses(&mut processed, path, &search, &track, cancel) };
     let mut summary = processed.path_summary(&path);

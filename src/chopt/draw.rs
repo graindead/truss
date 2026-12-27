@@ -35,6 +35,9 @@ const LIGHT_GREY: Rgb = [224, 224, 224];
 /// Where Star Power was on in a real play, and the notes it missed.
 pub const PLAYED: Rgb = [225, 0, 150];
 const MISSED: Rgb = [220, 0, 0];
+/// The notes it squeezed, and those it failed to.
+pub const SQUEEZED: Rgb = [0, 150, 60];
+pub const UNSQUEEZED: Rgb = [240, 130, 0];
 /// Where a sustain is let go of early.
 const LET_GO: Rgb = [120, 0, 200];
 
@@ -394,11 +397,12 @@ pub fn render(img: &PathImage, y0: u32, y1: u32) -> Option<(u32, u32, Vec<u8>)> 
         draw_arrow(&mut cv, x + 18, y + 16);
         cv.text(x + 34, y, "Whammy pause", LET_GO, 16.0);
     }
-    for pos in &img.missed {
+    let squeezed = img.squeezed.iter().map(|(pos, good)| (pos, if *good { SQUEEZED } else { UNSQUEEZED }));
+    for (pos, colour) in img.missed.iter().map(|pos| (pos, MISSED)).chain(squeezed) {
         let (x, y) = get_xy(img, *pos);
         let (x0, x1, y0, y1) = (x - 10, x + 10, y - 9, y + MEASURE_HEIGHT + 8);
         for (a, b, c, d) in [(x0, y0, x1, y0 + 1), (x0, y1 - 1, x1, y1), (x0, y0, x0 + 1, y1), (x1 - 1, y0, x1, y1)] {
-            cv.rect(a, b, c, d, MISSED, 1.0);
+            cv.rect(a, b, c, d, colour, 1.0);
         }
     }
     let (w, h) = (cv.pix.width(), cv.pix.height());

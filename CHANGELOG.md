@@ -5,6 +5,13 @@ Each release's notes on GitHub are taken from its section here (see
 
 ## Unreleased
 
+- **Pathing: your squeezes.** Your play on a path now marks the notes you squeezed and reverse
+  squeezed (green) and the ones you failed to (orange), with what each cost. It also says when a
+  phrase was saved for the next activation, or should have been. Needs the next FST version, and
+  only songs played with it have them.
+- **Pathing: Lowest for optimal.** Finds the best path with the least squeeze, then the least early
+  whammy, that still score as much as 100% of both, and sets the sliders to them.
+- **Library:** a chart's Path button opens it in Pathing and finds its path.
 - **Packs: a new look.** Packs are cards with their banners, and the one you pick opens beside them:
   its downloads, every song in it (tier by tier, with a tick on the ones you have) and its
   description. Open folder opens an installed pack.

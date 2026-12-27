@@ -14,6 +14,8 @@ pub struct Scoring {
     /// What it's worth again under Star Power.
     pub value: i32,
     pub sustain: bool,
+    /// The last note of a Star Power phrase.
+    pub grants: bool,
 }
 
 /// An activation: the first and last of `Plan::scoring` it's meant to cover, and where it's drawn.
@@ -22,6 +24,8 @@ pub struct Planned {
     pub first: usize,
     pub last: usize,
     pub beats: (f64, f64),
+    /// Where it would run out by itself. Past `beats` when the notes there are to be hit after it.
+    pub ends: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -40,9 +44,9 @@ impl Plan {
             scoring: points
                 .points
                 .iter()
-                .map(|p| Scoring { beat: p.position.beat, at: tempo.beats_to_seconds(p.position.beat), value: p.value, sustain: p.is_hold_point })
+                .map(|p| Scoring { beat: p.position.beat, at: tempo.beats_to_seconds(p.position.beat), value: p.value, sustain: p.is_hold_point, grants: p.is_sp_granting_note })
                 .collect(),
-            activations: path.activations.iter().zip(drawn).map(|(a, d)| Planned { first: a.act_start, last: a.act_end, beats: *d }).collect(),
+            activations: path.activations.iter().zip(drawn).map(|(a, d)| Planned { first: a.act_start, last: a.act_end, beats: *d, ends: a.sp_end }).collect(),
             boost: path.score_boost,
             tempo: tempo.clone(),
         }

@@ -806,3 +806,37 @@ fn dump_activations() {
     }
     std::fs::write(list.with_extension("json"), out).unwrap();
 }
+
+/// The least squeeze and early whammy, checked against every lower value on real charts.
+/// TRUSS_TEST_LIBRARY, CHOPT_N.
+#[test]
+#[ignore]
+fn lowest_is_the_lowest() {
+    let Some(lib) = std::env::var_os("TRUSS_TEST_LIBRARY") else { return };
+    let n: usize = std::env::var("CHOPT_N").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+    let cancel = AtomicBool::new(false);
+    let charts = library_sample(lib, n);
+    let failed = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for part in charts.chunks(charts.len().div_ceil(4).max(1)) {
+            let (cancel, failed) = (&cancel, &failed);
+            s.spawn(move || {
+                for c in part {
+                    let Ok(song) = load_library_chart(c).1 else { continue };
+                    let score = |squeeze, early_whammy| super::run(song.clone(), &super::Options { squeeze, early_whammy, ..Default::default() }, cancel).map(|o| o.plan.boost);
+                    let Ok(best) = score(100, 100) else { continue };
+                    let t = std::time::Instant::now();
+                    let (sq, ew) = super::lowest(song.clone(), &super::Options { squeeze: 30, early_whammy: 40, ..Default::default() }, cancel).unwrap();
+                    let took = t.elapsed();
+                    let ok = score(sq, ew) == Ok(best);
+                    let lower: Vec<_> = (0..sq).filter(|s| score(*s, 100) == Ok(best)).map(|s| (s, 100)).chain((0..ew).filter(|w| score(sq, *w) == Ok(best)).map(|w| (sq, w))).collect();
+                    println!("{:<40} squeeze {sq:>3} early whammy {ew:>3}  {took:.2?}  same score {ok}  lower ones {lower:?}", c.name);
+                    if !ok || !lower.is_empty() {
+                        failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(failed.into_inner(), 0);
+}

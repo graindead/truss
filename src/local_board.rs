@@ -318,6 +318,7 @@ mod tests {
             outcome: (score > 0).then_some(Outcome { score, stars: 6, fc: hit == 1000, pfc: false, detail: None }),
             missed_ticks: None,
             sp: None,
+            squeezed: None,
             alone: false,
         }
     }

@@ -3,7 +3,7 @@
 
 use crate::chopt::{self, More, Slip, Difficulty, Instrument, Options, Output, Song, Version};
 use crate::library::LocalChart;
-use crate::path_play::Comparison;
+use crate::path_play::{Comparison, ON_PATH};
 use crate::sections::{Play, Plays};
 use crate::settings::Settings;
 use iced::widget::{button, column, container, image, mouse_area, pick_list, row, rule, scrollable, slider, text, text_input, toggler};
@@ -202,8 +202,10 @@ impl Result_ {
     /// Draws a path, with a play on it.
     fn new(mut output: Output, opts: Options, play: Option<&Play>, seconds: f64) -> Self {
         let comparison = play.map(|p| Comparison::new(&output.plan, p));
-        output.image.played = comparison.as_ref().map(Comparison::played).unwrap_or_default();
-        output.image.missed = comparison.as_ref().map(|c| c.missed_beats.clone()).unwrap_or_default();
+        match &comparison {
+            Some(c) => c.draw_on(&mut output.image),
+            None => (output.image.played, output.image.missed, output.image.squeezed) = Default::default(),
+        }
         Result_ { strips: render_strips(&output), output, opts, play: play.map(mark), comparison, seconds }
     }
 
@@ -291,6 +293,8 @@ pub struct PathTool {
     running: Option<Arc<AtomicBool>>,
     /// The easier paths and backup plans being worked out, and those of the path showing (CHOpt-TR only).
     looking: Option<Arc<AtomicBool>>,
+    /// The path being found is the best one, with the least squeeze and early whammy it takes.
+    lowest: bool,
     more: Option<Arc<More>>,
     /// The backup plans are open.
     backups: bool,
@@ -316,10 +320,12 @@ pub enum Msg {
     Play(Choice),
     Query(String),
     Pick(Arc<LocalChart>),
+    /// Picks a chart and finds its path.
+    Find(Arc<LocalChart>),
     Change,
     Version(Version),
     /// The chart, read for this CHOpt version.
-    Loaded(Version, Result<Arc<Song>, String>),
+    Loaded(Arc<LocalChart>, Version, Result<Arc<Song>, String>),
     Instrument(Instrument),
     Difficulty(Difficulty),
     Precision(bool),
@@ -346,6 +352,8 @@ pub enum Msg {
     Lazy(String),
     Delay(String),
     Run,
+    /// Finds the best path with the least squeeze and early whammy.
+    Lowest,
     Stop,
     Done(u64, Result<Arc<Result_>, String>),
     /// This run's easier paths and backup plans.
@@ -408,6 +416,11 @@ fn parse_num<T: std::str::FromStr>(s: &str) -> Option<T> {
 }
 
 impl PathTool {
+    #[cfg(test)]
+    pub fn chart_path(&self) -> Option<&std::path::Path> {
+        self.chart.as_ref().map(|c| c.path.as_path())
+    }
+
     fn reset_inputs(&mut self) {
         self.speed = self.opts.speed.to_string();
         self.lazy = self.opts.lazy_whammy_ms.to_string();
@@ -534,7 +547,7 @@ impl PathTool {
         let Some(c) = self.chart.clone() else { return Task::none() };
         self.loading = true;
         let version = self.opts.version;
-        let same = c.clone();
+        let (same, of) = (c.clone(), c.clone());
         let identify = Task::perform(
             async move { tokio::task::spawn_blocking(move || crate::local_scores::notes_md5_text(&same)).await.ok().flatten() },
             {
@@ -546,7 +559,7 @@ impl PathTool {
             async move {
                 tokio::task::spawn_blocking(move || load_chart(&c, version).map(Arc::new)).await.map_err(|e| e.to_string()).and_then(|r| r)
             },
-            move |r| Msg::Loaded(version, r),
+            move |r| Msg::Loaded(of.clone(), version, r),
         );
         Task::batch([identify, read])
     }
@@ -609,6 +622,17 @@ impl PathTool {
                 }
                 return self.read_chart();
             }
+            Msg::Find(c) => {
+                // The one that's open stays as it is, but for a path if it has none.
+                if self.chart.as_ref().is_some_and(|now| now.path == c.path) {
+                    let idle = self.running.is_none() && self.result.is_none();
+                    self.rerun |= self.loading;
+                    return if idle && !self.loading { self.update_inner(Msg::Run, s) } else { Task::none() };
+                }
+                let read = self.update_inner(Msg::Pick(c), s);
+                self.rerun = true;
+                return read;
+            }
             Msg::Version(v) => {
                 if v == self.opts.version || self.chart.is_none() {
                     return Task::none();
@@ -630,8 +654,8 @@ impl PathTool {
                 self.opened = None;
                 self.saved = None;
             }
-            Msg::Loaded(version, r) => {
-                if version != self.opts.version {
+            Msg::Loaded(c, version, r) => {
+                if version != self.opts.version || !self.chart.as_ref().is_some_and(|now| Arc::ptr_eq(now, &c)) {
                     return Task::none();
                 }
                 self.loading = false;
@@ -718,7 +742,8 @@ impl PathTool {
             Msg::Speed(s) => self.speed = s,
             Msg::Lazy(s) => self.lazy = s,
             Msg::Delay(s) => self.delay = s,
-            Msg::Run => {
+            Msg::Run | Msg::Lowest => {
+                let lowest = matches!(m, Msg::Lowest);
                 let Some(Ok(song)) = self.song.clone() else { return Task::none() };
                 self.opts = self.typed_options();
                 self.reset_inputs();
@@ -731,12 +756,16 @@ impl PathTool {
                 self.saved = None;
                 self.run_id += 1;
                 let id = self.run_id;
-                let (song, opts) = ((*song).clone(), self.opts.clone());
+                self.lowest = lowest;
+                let (song, mut opts) = ((*song).clone(), self.opts.clone());
                 let play = self.wanted(&opts).cloned();
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
                             let t = std::time::Instant::now();
+                            if lowest {
+                                (opts.squeeze, opts.early_whammy) = chopt::lowest(song.clone(), &opts, &cancel)?;
+                            }
                             let output = chopt::run(song, &opts, &cancel)?;
                             let seconds = t.elapsed().as_secs_f64();
                             Ok(Arc::new(Result_::new(output, opts, play.as_ref(), seconds)))
@@ -757,6 +786,12 @@ impl PathTool {
                     return Task::none();
                 }
                 self.running = None;
+                if let (true, Ok(res)) = (std::mem::take(&mut self.lowest), &r) {
+                    let used = self.gauge;
+                    self.set_gauge(Gauge::Squeeze, res.opts.squeeze, false);
+                    self.set_gauge(Gauge::EarlyWhammy, res.opts.early_whammy, false);
+                    self.gauge = used;
+                }
                 self.result = Some(r);
                 self.opened = None;
                 // The slider may have moved, or a song been played, while the path was being found.
@@ -1078,7 +1113,7 @@ impl PathTool {
             match &c.activations {
                 None => col = col.push(text("Activation times weren't recorded").size(12).style(muted)),
                 Some(acts) => {
-                    let swatch = |[r, g, b]: [u8; 3], label: &'static str| {
+                    let swatch = |[r, g, b]: [u8; 3], label: String| {
                         let dot = container(iced::widget::space()).width(9).height(9).style(move |_| container::background(iced::Color::from_rgb8(r, g, b)));
                         container(row![dot, text(label).size(12).style(muted)].spacing(6).align_y(Alignment::Center)).width(130)
                     };
@@ -1092,8 +1127,8 @@ impl PathTool {
                     };
                     let mut table = column![row![
                         text("").size(12).width(24),
-                        swatch([0, 0, 255], "Path"),
-                        swatch(chopt::draw::PLAYED, "You"),
+                        swatch([0, 0, 255], "Path".into()),
+                        swatch(chopt::draw::PLAYED, "You".into()),
                         text("").size(12).width(Length::Fill),
                         text("Points").size(12).style(muted).width(70).align_x(Alignment::End),
                     ]
@@ -1101,7 +1136,7 @@ impl PathTool {
                     .align_y(Alignment::Center)]
                     .spacing(5);
                     for a in acts {
-                        let quiet = a.number.is_some() && a.late + a.short == 0 && a.played.is_some();
+                        let quiet = a.result() == ON_PATH;
                         let style = move |t: &iced::Theme| if quiet { crate::style::muted_text(t) } else { text::Style::default() };
                         table = table.push(
                             row![
@@ -1113,6 +1148,19 @@ impl PathTool {
                             ]
                             .spacing(8),
                         );
+                        for s in &a.squeezes {
+                            let colour = if s.kind.good() { chopt::draw::SQUEEZED } else { chopt::draw::UNSQUEEZED };
+                            let points = if s.points == 0 { String::new() } else { signed(s.points) };
+                            table = table.push(
+                                row![
+                                    text("").size(12).width(24 + 8 + 130),
+                                    swatch(colour, place(Some((s.beat, s.beat)))),
+                                    text(s.kind.label()).size(12).style(muted).width(Length::Fill),
+                                    text(points).size(12).style(muted).width(70).align_x(Alignment::End),
+                                ]
+                                .spacing(8),
+                            );
+                        }
                     }
                     col = col.push(table);
                 }
@@ -1199,7 +1247,12 @@ impl PathTool {
             .align_y(Alignment::Center)
             .into()
         } else {
-            button(text("Find path").size(14)).padding([8, 16]).on_press(Msg::Run).into()
+            row![
+                button(text("Find path").size(14)).padding([8, 16]).on_press(Msg::Run),
+                button(text("Lowest for optimal").size(14)).padding([8, 14]).style(crate::style::secondary).on_press(Msg::Lowest),
+            ]
+            .spacing(8)
+            .into()
         };
         column![
             row![label("Instrument"), pick_list(insts, Some(o.instrument), Msg::Instrument).width(Length::Fill)].spacing(8).align_y(Alignment::Center),
@@ -1359,6 +1412,9 @@ mod tests {
         let mut sp: Vec<(i64, i64)> = acts.map(|(i, a)| (a.beats, if i == 1 { 3.0 } else { 0.0 })).map(|((a, b), by)| (((a + by) * res) as i64, ((b + by) * res) as i64)).collect();
         sp.push(((2.0 * res) as i64, (8.0 * res) as i64));
         let mut play = crate::path_play::tests::play("2026-12-26T09:33:49Z", Some(sp), &[]);
+        // The first one's last note reverse squeezed, the third one's too late.
+        let last = |i: usize| (output.plan.scoring[output.plan.activations[i].last].beat * res).round() as i64;
+        play.squeezed = Some(crate::sections::Squeezed { into: vec![last(0)], out: vec![last(2)] });
         let detail = crate::sections::Detail { sp: i64::from(output.plan.boost) - 9000, phrases: (7, 8), ..Default::default() };
         play.outcome = Some(crate::sections::Outcome { score: i64::from(output.image.total_score) - 12345, stars: 6, fc: false, pfc: false, detail: Some(detail) });
         let more = chopt::more(song.clone(), &opts, &AtomicBool::new(false)).map(Arc::new);
@@ -1383,6 +1439,33 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_chart_finds_its_path() {
+        let s = Settings::default();
+        let song = || Ok(Arc::new(chopt::load(b"[Song]\n{\n  Resolution = 192\n}\n[SyncTrack]\n{\n  0 = B 120000\n}\n[ExpertSingle]\n{\n  0 = N 0 0\n}\n", false, b"", Version::default()).unwrap()));
+        let chart = |n: &str| Arc::new(crate::library::test_chart("Me", n, 0));
+        let mut tool = PathTool::default();
+        let (one, two, three) = (chart("One"), chart("Two"), chart("Three"));
+        let _ = tool.update(Msg::Find(one.clone()), &s);
+        assert!(tool.loading && tool.running.is_none());
+        let version = tool.opts.version;
+        let _ = tool.update(Msg::Loaded(one.clone(), version, song()), &s);
+        assert!(tool.running.is_some(), "found once it's read");
+        // Again: nothing starts over. Another chart does.
+        let id = tool.run_id;
+        let _ = tool.update(Msg::Find(one.clone()), &s);
+        assert_eq!((tool.run_id, tool.running.is_some()), (id, true));
+        let _ = tool.update(Msg::Find(two), &s);
+        assert!(tool.loading && tool.running.is_none() && tool.chart.as_ref().unwrap().name == "Two");
+        // The first one's, read again meanwhile, is not the second's.
+        let _ = tool.update(Msg::Loaded(one, version, song()), &s);
+        assert!(tool.loading && tool.song.is_none() && tool.running.is_none());
+        // Picked from the list, it waits for Find path.
+        let _ = tool.update(Msg::Pick(three.clone()), &s);
+        let _ = tool.update(Msg::Loaded(three, version, song()), &s);
+        assert!(tool.running.is_none());
+    }
+
+    #[test]
     fn easier_paths_are_only_for_chopt_tr() {
         let s = Settings::default();
         for version in Version::ALL {
@@ -1401,6 +1484,27 @@ mod tests {
             let _ = tool.update(Msg::Easier(50), &s);
             assert!(tool.opts.squeeze == 50 && tool.more.is_none() && tool.running.is_some());
         }
+    }
+
+    #[test]
+    fn the_lowest_values_move_the_sliders() {
+        let s = Settings::default();
+        let song = chopt::load(b"[Song]\n{\n  Resolution = 192\n}\n[SyncTrack]\n{\n  0 = B 120000\n}\n[ExpertSingle]\n{\n  0 = N 0 0\n}\n", false, b"", Version::default()).unwrap();
+        let mut tool = PathTool { song: Some(Ok(Arc::new(song.clone()))), ..Default::default() };
+        let opts = Options { squeeze: 0, early_whammy: 0, ..Options::default() };
+        assert_eq!(chopt::lowest(song.clone(), &Options::default(), &AtomicBool::new(false)), Ok((0, 0)));
+        let found = |id| Msg::Done(id, Ok(Arc::new(Result_::new(chopt::run(song.clone(), &opts, &AtomicBool::new(false)).unwrap(), opts.clone(), None, 0.1))));
+        let _ = tool.update(Msg::Lowest, &s);
+        assert!(tool.running.is_some());
+        let _ = tool.update(found(1), &s);
+        assert_eq!((tool.opts.squeeze, tool.opts.early_whammy, tool.gauge_text[0].as_str(), tool.gauge_text[1].as_str()), (0, 0, "0", "0"));
+        // Stopped, then an ordinary one: they stay where they're put.
+        let _ = tool.update(Msg::Lowest, &s);
+        let _ = tool.update(Msg::Stop, &s);
+        let _ = tool.update(Msg::Squeeze(60), &s);
+        let _ = tool.update(Msg::Run, &s);
+        let _ = tool.update(found(3), &s);
+        assert_eq!((tool.opts.squeeze, tool.gauge_text[0].as_str()), (60, "60"));
     }
 
     #[test]
@@ -1472,15 +1576,15 @@ mod tests {
         }
         s.keep_chopt(Version::V1_13);
         // A chart still being read for the other version is dropped.
-        let _ = tool.update(Msg::Loaded(Version::V1_19, song(Version::V1_19)), &s);
+        let _ = tool.update(Msg::Loaded(tool.chart.clone().unwrap(), Version::V1_19, song(Version::V1_19)), &s);
         assert!(tool.running.is_none());
-        let _ = tool.update(Msg::Loaded(Version::V1_13, song(Version::V1_13)), &s);
+        let _ = tool.update(Msg::Loaded(tool.chart.clone().unwrap(), Version::V1_13, song(Version::V1_13)), &s);
         assert!(tool.running.is_some(), "the path showing is found again");
         assert_eq!(tool.song.as_ref().unwrap().as_ref().unwrap().version, Version::V1_13);
         // With no path showing, nothing's found until it's asked for.
         let mut tool = PathTool { chart: Some(Arc::new(crate::library::test_chart("Me", "Test", 0))), ..Default::default() };
         let _ = tool.update(Msg::Version(Version::V1_13), &s);
-        let _ = tool.update(Msg::Loaded(Version::V1_13, song(Version::V1_13)), &s);
+        let _ = tool.update(Msg::Loaded(tool.chart.clone().unwrap(), Version::V1_13, song(Version::V1_13)), &s);
         assert!(tool.running.is_none() && tool.song.is_some());
     }
 

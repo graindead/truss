@@ -105,9 +105,21 @@ pub struct Play {
     /// Where Star Power was switched on and off, as ticks in the chart: from FST. None: not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sp: Option<Vec<(i64, i64)>>,
+    /// The notes whose timing decided whether Star Power counted: from FST. None: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squeezed: Option<Squeezed>,
     /// The only one playing (plays kept before Truss noted it may not say so).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alone: bool,
+}
+
+/// Notes the game marked as it scored them, as ticks in the chart.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Squeezed {
+    /// Hit while Star Power was on, though they're before or after it.
+    pub into: Vec<i64>,
+    /// Hit without it, right around where it ended.
+    pub out: Vec<i64>,
 }
 
 impl Play {
@@ -177,6 +189,10 @@ fn parse(bytes: &[u8]) -> Option<Vec<Play>> {
         ticks: Vec<i64>,
         #[serde(default)]
         sp: Option<Vec<(i64, i64)>>,
+        #[serde(default)]
+        squeezed_in: Option<Vec<i64>>,
+        #[serde(default)]
+        squeezed_out: Option<Vec<i64>>,
     }
     #[derive(Deserialize)]
     struct Player {
@@ -274,9 +290,9 @@ fn parse(bytes: &[u8]) -> Option<Vec<Play>> {
     };
     // Only of a song played alone.
     let alone = f.players.len() == 1;
-    let sp = match f.fst_missed.as_slice() {
-        [one] if alone => one.sp.clone(),
-        _ => None,
+    let (sp, squeezed) = match f.fst_missed.as_slice() {
+        [one] if alone => (one.sp.clone(), one.squeezed_in.clone().zip(one.squeezed_out.clone()).map(|(into, out)| Squeezed { into, out })),
+        _ => (None, None),
     };
     let plays = f.players.into_iter().enumerate().filter(|(_, p)| !p.remote_network_player && !p.is_bot);
     Some(
@@ -292,6 +308,7 @@ fn parse(bytes: &[u8]) -> Option<Vec<Play>> {
                 speed: f.playback_speed,
                 missed_ticks: missed(&p.section_stats),
                 sp: sp.clone(),
+                squeezed: squeezed.clone(),
                 alone,
                 sections: p.section_stats.into_iter().map(|s| Section { name: s.section_name, hit: s.notes_hit, notes: s.notes_count }).collect(),
                 outcome: p.score.map(|score| Outcome { score, stars: p.stars, fc: p.is_fc || p.is_pfc, pfc: p.is_pfc, detail: Some(p.numbers.detail(&p.controller_type, &p.instrument, p.modifiers)) }),
@@ -310,7 +327,7 @@ fn kept(file: &Path) -> Vec<Play> {
     let mut plays: Vec<Play> = Vec::new();
     for p in bytes.split(|c| *c == b'\n').filter_map(|l| serde_json::from_slice::<Play>(l).ok()) {
         match at.entry((p.chart.clone(), p.at.clone(), p.player)) {
-            Entry::Occupied(e) if p.outcome.is_some() || p.missed_ticks.is_some() || p.sp.is_some() || p.alone => plays[*e.get()] = p,
+            Entry::Occupied(e) if p.outcome.is_some() || p.missed_ticks.is_some() || p.sp.is_some() || p.squeezed.is_some() || p.alone => plays[*e.get()] = p,
             Entry::Occupied(_) => {}
             Entry::Vacant(e) => {
                 e.insert(plays.len());
@@ -384,9 +401,13 @@ impl Store {
                     if sp {
                         h.sp = p.sp;
                     }
+                    let squeezed = p.squeezed.is_some() && h.squeezed.is_none();
+                    if squeezed {
+                        h.squeezed = p.squeezed;
+                    }
                     let alone = p.alone && !h.alone;
                     h.alone |= p.alone;
-                    if score || notes || sp || alone {
+                    if score || notes || sp || squeezed || alone {
                         new.push(h.clone());
                     }
                 }
@@ -676,6 +697,12 @@ mod tests {
         // From an FST before it was kept, and with someone else in the song.
         assert_eq!(read(&[player], r#"{"notes":60,"hit":60,"ticks":[]}"#), [(true, None)]);
         assert_eq!(read(&[player, player], fst), [(false, None), (false, None)]);
+        // The squeezed notes come with it.
+        let marked = fst.replace("}", r#","squeezed_in":[1919],"squeezed_out":[7300,7301]}"#);
+        let line = format!(r#"{{"checksum":"ab","score_timestamp":"x","playback_speed":100,"players":[{player}],"fst_missed":[{marked}]}}"#);
+        let p = parse(line.as_bytes()).unwrap();
+        assert_eq!(p[0].squeezed, Some(Squeezed { into: vec![1919], out: vec![7300, 7301] }));
+        assert_eq!(serde_json::from_str::<Play>(&serde_json::to_string(&p[0]).unwrap()).unwrap(), p[0]);
     }
 
     #[test]

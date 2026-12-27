@@ -357,6 +357,7 @@ pub enum LibTab {
 
 /// A library chart opened on the Library page (`chart` once its song.ini is read).
 struct LibDetails {
+    local: Arc<library::LocalChart>,
     path: PathBuf,
     /// Its `chart_hash`, and the song's length (ms; 0 when unknown).
     hash: Option<String>,
@@ -730,6 +731,8 @@ enum Message {
     Sections(sections::Msg),
     /// Preview the library chart whose details are open.
     OpenLocalPreview,
+    /// Find the open Library chart's Star Power path (Tools > Pathing).
+    LibraryPath,
     /// The open Library chart's Delete button (once to arm, again to send it to the Recycle Bin).
     DeleteLibraryChart,
     /// Five seconds after a Delete button was armed (which one): back to Delete if not confirmed.
@@ -1713,7 +1716,7 @@ impl App {
             return close;
         };
         let path = c.path.clone();
-        self.lib_details = Some(LibDetails { path: path.clone(), hash: c.chart_hash.clone(), length: c.song_length_ms, chart: None, art: None, patterns: None, notes_md5: None, starts: Vec::new() });
+        self.lib_details = Some(LibDetails { local: c.clone(), path: path.clone(), hash: c.chart_hash.clone(), length: c.song_length_ms, chart: None, art: None, patterns: None, notes_md5: None, starts: Vec::new() });
         self.sections_view.reset();
         self.lib_more = false;
         // From the top, however far down the last chart was scrolled.
@@ -1826,7 +1829,7 @@ impl App {
         let quiet = |s: String| -> Element<'a, Message> { text(s).size(13).style(style::muted_text).into() };
         // The difficulties go beside the rest where there's room, else under it.
         let beside = inner - left_w - GAP;
-        let (stacked, wide) = (beside < 280.0, beside >= 300.0 + GAP + TIERS);
+        let (stacked, wide) = (beside < 350.0, beside >= 300.0 + GAP + TIERS);
         let info_w = if stacked { inner } else { beside };
         // The longest names get lines of their own where they'd wrap.
         let tight = info_w < 400.0;
@@ -1865,6 +1868,7 @@ impl App {
                 .padding([7, 16])
                 .style(button::primary)
                 .on_press(if previewing.is_some() { Message::Preview(preview_panel::Msg::Close) } else { Message::OpenLocalPreview }),
+            button(text("Path").size(13)).padding([7, 14]).style(style::secondary).on_press(Message::LibraryPath),
             button(text("Open folder").size(13)).padding([7, 14]).style(style::secondary).on_press(Message::OpenPath(open_path)),
             drop_down::DropDown::new(more, menu).min_width(220.0).max_height(120.0).on_dismiss(Message::LibraryMore),
         ]
@@ -4035,6 +4039,13 @@ impl App {
                 }
                 self.save_settings()
             }
+            Message::LibraryPath => {
+                let Some(c) = self.lib_details.as_ref().map(|d| d.local.clone()) else { return Task::none() };
+                let show = self.update(Message::ShowScreen(Screen::Tools));
+                let tab = self.update(Message::ToolsPage(tools_ui::Msg::Tab(tools_ui::Tab::Paths)));
+                let open = self.update(Message::ToolsPage(tools_ui::Msg::Paths(path_ui::Msg::Find(c))));
+                Task::batch([show, tab, open])
+            }
             Message::ShowScreen(s) => {
                 let changed = s != self.screen;
                 if changed && self.screen == Screen::Tools {
@@ -6144,6 +6155,41 @@ fn search_link<'a>(v: String, size: u32) -> Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Presses an open Library chart's Path button, and saves pictures of its header.
+    /// TRUSS_TEST_SONG: a chart's folder. TRUSS_PLAY_OUT: where the pictures go.
+    #[test]
+    #[ignore]
+    fn library_path_button() {
+        use iced::advanced::{Layout, Renderer as _, layout, renderer, renderer::Headless, widget::Tree};
+        let local = Arc::new(library::LocalChart { path: std::env::var("TRUSS_TEST_SONG").unwrap().into(), ..library::test_chart("Archspire", "Golden Mouth of Ruin", 0) });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in = rt.enter();
+        // Starting clears the preview files, so not with the real folders.
+        assert!(std::env::var_os("TRUSS_CACHE_DIR").is_some() && std::env::var_os("TRUSS_CONFIG_DIR").is_some());
+        let (mut app, _) = App::boot();
+        let _ = app.open_library_details(Some(local.clone()));
+        let (chart, art) = library::details(&local);
+        let chart = Arc::new(chart);
+        let d = app.lib_details.as_mut().unwrap();
+        (d.chart, d.art) = (Some(chart.clone()), art.map(image::Handle::from_bytes));
+        let theme = themes::bridge_dark();
+        for w in [420u32, 580, 680, 1000] {
+            let size = iced::Size::new(w as f32, 480.0);
+            let mut r = futures::executor::block_on(<iced::Renderer as Headless>::new(iced::Font::DEFAULT, iced::Pixels(16.0), Some("tiny-skia"))).unwrap();
+            let mut page = app.library_header(app.lib_details.as_ref().unwrap(), &chart, size.width);
+            let mut tree = Tree::new(&page);
+            let node = page.as_widget_mut().layout(&mut tree, &r, &layout::Limits::new(iced::Size::ZERO, size));
+            let all = iced::Rectangle::with_size(size);
+            r.reset(all);
+            page.as_widget().draw(&tree, &mut r, &theme, &renderer::Style { text_color: theme.palette().text }, Layout::new(&node), iced::mouse::Cursor::Unavailable, &all);
+            let pixels = r.screenshot(iced::Size::new(w, 480), 1.0, theme.palette().background);
+            ::image::save_buffer(PathBuf::from(std::env::var("TRUSS_PLAY_OUT").unwrap()).join(format!("header-{w}.png")), &pixels, w, 480, ::image::ColorType::Rgba8).unwrap();
+        }
+        let _ = app.update(Message::LibraryPath);
+        assert!(app.screen == Screen::Tools);
+        assert_eq!(app.tools_page.pathing(), Some(local.path.as_path()));
+    }
 
     #[test]
     fn picks_whose_scores_to_show() {

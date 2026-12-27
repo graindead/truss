@@ -569,6 +569,7 @@ mod tests {
             outcome: None,
             missed_ticks: Some(missed.to_vec()),
             sp: None,
+            squeezed: None,
             alone: false,
         }
     }
