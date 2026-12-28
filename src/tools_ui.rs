@@ -474,6 +474,20 @@ impl Page {
         self.players.view(cx.account).map(Msg::Players)
     }
 
+    /// The Stats page, tabs and all, over the player's picture.
+    pub fn on_backdrop<'a, M: 'a>(&'a self, page: Element<'a, M>) -> Element<'a, M> {
+        self.players.on_backdrop(page)
+    }
+
+    /// A player's card about to be saved, over the page.
+    pub fn card_preview(&self, window: iced::Size) -> Option<Element<'_, Msg>> {
+        Some(self.players.preview(window)?.map(Msg::Players))
+    }
+
+    pub fn close_card_preview(&mut self) {
+        self.players.close_preview();
+    }
+
     /// The Stats tab was opened: the player page loads the account's stats.
     pub fn stats_shown(&mut self, account: Option<u64>) -> Task<Msg> {
         self.players.opened(account).map(Msg::Players)

@@ -46,8 +46,13 @@ pub fn runs(scores: &[open_chl_api::Score]) -> Runs {
 /// The way players judge a run: a full combo first, then accuracy as the leaderboard shows it
 /// (to a tenth of a percent, so 99.41% and 99.38% are level), then score.
 fn better(a: &Run, b: &Run) -> Ordering {
+    cleaner(a, b).then_with(|| a.score.cmp(&b.score))
+}
+
+/// The same without the score.
+fn cleaner(a: &Run, b: &Run) -> Ordering {
     let shown = |r: &Run| (r.accuracy * 10.0).round() as i64;
-    a.fc.cmp(&b.fc).then_with(|| shown(a).cmp(&shown(b))).then_with(|| a.score.cmp(&b.score))
+    a.fc.cmp(&b.fc).then_with(|| shown(a).cmp(&shown(b)))
 }
 
 /// A chart both have played.
@@ -70,7 +75,7 @@ pub struct Versus {
     pub a_wins: usize,
     pub b_wins: usize,
     pub ties: usize,
-    /// Charts each is furthest ahead on, by accuracy.
+    /// Charts each is furthest ahead on, by accuracy (not the ones won by score alone).
     pub a_leads: Vec<Shared>,
     pub b_leads: Vec<Shared>,
 }
@@ -92,14 +97,15 @@ pub fn compare(a: &Runs, b: &Runs, list: usize) -> Versus {
             a: (ra.accuracy, ra.fc),
             b: (rb.accuracy, rb.fc),
         };
+        let lead = cleaner(ra, rb).is_ne();
         match better(ra, rb) {
             Ordering::Greater => {
                 v.a_wins += 1;
-                v.a_leads.push(s());
+                v.a_leads.extend(lead.then(s));
             }
             Ordering::Less => {
                 v.b_wins += 1;
-                v.b_leads.push(s());
+                v.b_leads.extend(lead.then(s));
             }
             Ordering::Equal => v.ties += 1,
         }
@@ -129,6 +135,13 @@ mod tests {
             speed,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn won_by_score_alone() {
+        // It counts, but neither is ahead by anything to list.
+        let v = compare(&runs(&[score("x", 900, 99, 100)]), &runs(&[score("x", 800, 99, 100)]), 10);
+        assert_eq!((v.a_wins, v.a_leads.len(), v.b_leads.len()), (1, 0, 0));
     }
 
     #[test]

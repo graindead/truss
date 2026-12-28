@@ -290,6 +290,11 @@ pub fn build(p: &Player, ratings: &Ratings) -> Value {
 
     let mut fcs: Vec<&Run> = runs.iter().filter(|r| r.s.is_fc && r.rating.is_some() && r.at_least()).collect();
     hardest(&mut fcs);
+    // How many of each tier (at the speed played), easiest first.
+    let mut fc_tiers: BTreeMap<u32, u32> = BTreeMap::new();
+    for r in &fcs {
+        *fc_tiers.entry(r.tier).or_default() += 1;
+    }
     let fcs_unrated = runs.iter().filter(|r| r.s.is_fc && r.rating.is_none()).count();
     let mut passes: Vec<&Run> = runs.iter().filter(|r| r.rating.is_some() && r.at_least() && r.acc.is_some_and(|a| a >= 80.0)).collect();
     hardest(&mut passes);
@@ -353,6 +358,7 @@ pub fn build(p: &Player, ratings: &Ratings) -> Value {
         "hardestFcNormal": fcs.iter().find(|r| r.s.speed == 100).map(|r| r.row()),
         "hardestFcFaster": fcs.iter().find(|r| r.s.speed > 100).map(|r| r.row()),
         "hardestFcs": top(fcs, 10), "fcsUnrated": fcs_unrated,
+        "fcTiers": fc_tiers.into_iter().collect::<Vec<_>>(),
         "bestPasses": top(passes, 10),
         "nearFcs": top(near, 10), "nearFcCount": near_count, "nearFcLimit": NEAR_FC,
         "longestFcs": top(longest, 5), "mostPlayed": most_played(p),

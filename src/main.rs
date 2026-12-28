@@ -3369,6 +3369,7 @@ impl App {
             }
             Message::CloseScore => {
                 self.score_card = None;
+                self.tools_page.close_card_preview();
                 Task::none()
             }
             Message::FwRated(md5, result) => self.fw_rated(md5, result),
@@ -4266,7 +4267,7 @@ impl App {
             Screen::Library => self.library_page.view(&self.library_ctx(), self.win.width, self.update_button(), self.library_details_view()),
             Screen::Tools => self.tools_page.view(&self.tools_ctx()).map(Message::ToolsPage),
             // Weak spots is for those with FST, which records the missed notes.
-            Screen::Stats if !self.has_fst() => self.tools_page.stats_view(&self.tools_ctx()).map(Message::ToolsPage),
+            Screen::Stats if !self.has_fst() => self.tools_page.on_backdrop(self.tools_page.stats_view(&self.tools_ctx()).map(Message::ToolsPage)),
             Screen::Stats => {
                 let tab = |label: &'static str, weak: bool| style::tab(label, self.weak_page.shown == weak, 14, Message::Weak(weak::Msg::Show(weak)));
                 let page = if self.weak_page.shown {
@@ -4274,7 +4275,8 @@ impl App {
                 } else {
                     self.tools_page.stats_view(&self.tools_ctx()).map(Message::ToolsPage)
                 };
-                column![container(row![tab("Players", false), tab("Weak spots", true)].spacing(6)).padding([8, 20]), page].into()
+                let page = column![container(row![tab("Players", false), tab("Weak spots", true)].spacing(6)).padding([8, 20]), page].into();
+                if self.weak_page.shown { page } else { self.tools_page.on_backdrop(page) }
             }
             Screen::Watched => {
                 let pane = container(self.watch_details_view()).width(self.sidebar_width()).height(Length::Fill).padding([18, 20]);
@@ -4328,7 +4330,8 @@ impl App {
         // The Library has a search and buttons of its own.
         let topbar = if self.screen == Screen::Library { none() } else { self.view_topbar() };
         let base = column![topbar, advanced, offer, body];
-        iced::widget::stack![base, self.view_corner().unwrap_or_else(none), self.view_score().unwrap_or_else(none)].into()
+        let card = self.tools_page.card_preview(self.win).filter(|_| self.screen == Screen::Stats).map(|c| c.map(Message::ToolsPage));
+        iced::widget::stack![base, self.view_corner().unwrap_or_else(none), self.view_score().or(card).unwrap_or_else(none)].into()
     }
 
     /// The page tabs, in the title bar (nothing while first-run setup is showing).

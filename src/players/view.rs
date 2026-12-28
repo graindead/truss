@@ -6,7 +6,7 @@ use super::{Loaded, Msg, PlayersTool, Search, Side, Slot, State};
 use crate::style;
 use iced::widget::canvas::{self, Canvas, Frame, Path, Stroke, Text};
 use iced::widget::{button, column, container, image, progress_bar, row, scrollable, space, text, text_input};
-use iced::{Alignment, Border, Color, Element, Length, Point, Rectangle, Renderer, Theme, mouse};
+use iced::{Alignment, Border, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, mouse};
 use serde_json::Value;
 
 type El<'a> = Element<'a, Msg>;
@@ -24,6 +24,8 @@ const TIERS: [Color; 7] = [
     Color::from_rgb8(0xb6, 0x7c, 0xf2),
 ];
 const CHIP_TEXT: Color = Color::from_rgb8(0x13, 0x19, 0x24);
+/// Full combos, as on a score's card.
+const GOLD: Color = Color::from_rgb8(0xe0, 0xb0, 0x40);
 
 // ---------- Numbers and words ----------
 
@@ -114,6 +116,11 @@ fn difficulty(d: &str) -> &str {
 
 // ---------- Pieces ----------
 
+/// Gold words: darker on a light theme, to read on it.
+fn gold(t: &Theme) -> text::Style {
+    text::Style { color: Some(if t.extended_palette().is_dark { GOLD } else { Color::from_rgb8(0x9a, 0x6c, 0x08) }) }
+}
+
 fn muted(t: &Theme) -> text::Style {
     text::Style { color: Some(style::muted(t)) }
 }
@@ -135,45 +142,112 @@ fn note<'a>(s: impl Into<String>) -> El<'a> {
     text(s.into()).size(12).style(muted).into()
 }
 
-fn panel<'a>(c: impl Into<El<'a>>) -> El<'a> {
-    container(c).padding(14).width(Length::Fill).style(raised).into()
+/// The text colour, mostly see-through: what boxes, bars and lines are drawn in on a card.
+fn wash(t: &Theme, alpha: f32) -> Color {
+    style::fg(t).scale_alpha(alpha)
 }
 
-fn raised(t: &Theme) -> container::Style {
-    container::Style { background: Some(style::raised(t).into()), ..style::panel(t) }
-}
-
-fn section<'a>(title: &'a str, about: impl Into<String>, body: impl Into<El<'a>>) -> El<'a> {
-    let about: String = about.into();
-    let mut c = column![text(title).size(16).font(crate::BOLD)].spacing(8);
-    if !about.is_empty() {
-        c = c.push(note(about));
-    }
-    c.push(body).into()
-}
-
-fn tile<'a>(value: String, label: String) -> El<'a> {
-    container(column![line(value, 22).font(crate::BOLD), line(label, 12).style(muted)].spacing(2))
-        .padding([10, 12])
+/// A thin line between the page's parts.
+fn hairline<'a>() -> El<'a> {
+    container(space())
         .width(Length::Fill)
-        .clip(true)
-        .style(raised)
+        .height(1)
+        .style(|t: &Theme| container::Style { background: Some(wash(t, 0.14).into()), ..Default::default() })
         .into()
 }
 
-/// A tile that shows something else when clicked (`hint` says what).
-fn switch_tile<'a>(value: String, label: String, hint: &'static str, msg: Msg) -> El<'a> {
-    let top = row![line(value, 22).font(crate::BOLD).width(Length::Fill), line(hint, 11).style(muted)].spacing(6);
-    let t = container(column![top, line(label, 12).style(muted)].spacing(2)).padding([10, 12]).width(Length::Fill).clip(true).style(raised);
-    iced::widget::mouse_area(t).on_press(msg).interaction(mouse::Interaction::Pointer).into()
+/// What something is, shown when it's pointed at.
+fn hint<'a>(c: impl Into<El<'a>>, tip: impl Into<String>) -> El<'a> {
+    let tip = container(text(tip.into()).size(12)).padding([6, 10]).max_width(380).style(style::panel_solid);
+    iced::widget::tooltip(c, tip, iced::widget::tooltip::Position::Bottom).into()
 }
 
-/// Tiles in rows of `across`.
+/// A part of the page: its name (with what it counts, when pointed at), then what's in it.
+fn section<'a>(title: &'a str, about: impl Into<String>, body: impl Into<El<'a>>) -> El<'a> {
+    let about: String = about.into();
+    let title = text(title).size(18).font(crate::BOLD);
+    let head: El = if about.is_empty() {
+        title.into()
+    } else {
+        hint(row![title, text("ⓘ").size(12).style(muted)].spacing(6).align_y(Alignment::Center), about)
+    };
+    column![hairline(), head, body.into()].spacing(16).into()
+}
+
+/// "full combos" -> "Full combos".
+pub(super) fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+/// A number over what it is, with no box round it. A rank after the label ("stars  ·  #12")
+/// goes beside the number.
+fn tile<'a>(value: String, label: String) -> El<'a> {
+    let (label, rank) = label.split_once("  ·  #").map_or((label.as_str(), None), |(l, r)| (l, Some(format!("#{r}"))));
+    figure(value, rank, line(capital(label), 12).style(muted))
+}
+
+fn figure<'a>(value: String, rank: Option<String>, label: impl Into<El<'a>>) -> El<'a> {
+    let top = row![line(value, 24).line_height(1.2).font(crate::BOLD)].push(rank.map(|r| container(line(r, 14).style(muted)).padding(iced::Padding::ZERO.bottom(2)))).spacing(6).align_y(Alignment::End);
+    container(column![top, container(label).center_y(18)].spacing(2)).width(Length::Fill).clip(true).into()
+}
+
+/// How full something is.
+fn bar<'a>(part: f32, girth: f32, colour: impl Fn(&Theme) -> Color + 'a) -> El<'a> {
+    progress_bar(0.0..=1.0, part.clamp(0.0, 1.0))
+        .girth(girth)
+        .style(move |t: &Theme| progress_bar::Style {
+            background: wash(t, 0.13).into(),
+            bar: colour(t).into(),
+            border: Border::default().rounded(girth / 2.0),
+        })
+        .into()
+}
+
+/// A name and its number over a thin bar, as a score's card shows where its points came from.
+fn part<'a>(name: impl Into<String>, number: String, share: f32) -> El<'a> {
+    let top = row![cell(line(name, 14), Length::Fill), line(number, 14).font(crate::BOLD)].spacing(8);
+    column![top, bar(share, 4.0, style::accent)].spacing(5).width(Length::Fill).into()
+}
+
+/// A word in a shaded box.
+fn tag<'a>(s: impl Into<String>) -> El<'a> {
+    container(line(s, 12))
+        .padding([4, 9])
+        .style(|t: &Theme| container::Style {
+            background: Some(wash(t, 0.1).into()),
+            border: Border::default().rounded(6),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Two things to switch between, the one shown in a shaded box.
+fn switch<'a>(names: [El<'a>; 2], second: bool, msg: Msg) -> El<'a> {
+    let mut out = row![].spacing(2);
+    for (i, name) in names.into_iter().enumerate() {
+        let on = (i == 1) == second;
+        out = out.push(
+            button(name)
+                .padding([1, 7])
+                .style(move |t: &Theme, s| button::Style {
+                    background: on.then(|| wash(t, 0.12).into()),
+                    text_color: if on || s == button::Status::Hovered { style::fg(t) } else { style::muted(t) },
+                    border: Border::default().rounded(5),
+                    ..Default::default()
+                })
+                .on_press_maybe((!on).then(|| msg.clone())),
+        );
+    }
+    out.into()
+}
+
+/// Things of the same width in rows of `across`.
 fn tiles<'a>(across: usize, all: Vec<El<'a>>) -> El<'a> {
-    let mut out = column![].spacing(8);
+    let mut out = column![].spacing(18);
     let mut all = all.into_iter().peekable();
     while all.peek().is_some() {
-        let mut r = row![].spacing(8);
+        let mut r = row![].spacing(18);
         for _ in 0..across {
             r = r.push(all.next().unwrap_or_else(|| space().width(Length::Fill).into()));
         }
@@ -197,109 +271,204 @@ fn chip<'a>(tier: Option<f64>, size: f32) -> El<'a> {
 }
 
 fn small_button<'a>(label: impl Into<String>, msg: Option<Msg>) -> El<'a> {
-    button(text(label.into()).size(13)).padding([6, 12]).style(style::secondary).on_press_maybe(msg).into()
+    button(text(label.into()).size(13)).padding([6, 12]).style(shaded).on_press_maybe(msg).into()
 }
 
-// ---------- The card ----------
+/// A button as a shaded box, like the words on a score's card, so the picture shows through.
+fn shaded(t: &Theme, s: button::Status) -> button::Style {
+    let (alpha, text) = match s {
+        button::Status::Hovered | button::Status::Pressed => (0.2, style::fg(t)),
+        button::Status::Disabled => (0.05, style::muted(t)),
+        button::Status::Active => (0.1, style::fg(t)),
+    };
+    button::Style { background: Some(wash(t, alpha).into()), text_color: text, border: Border::default().rounded(6), ..Default::default() }
+}
 
-/// The player card. `across`: tiles in a row (fewer when two cards are side by side).
-/// `side`: which player it is, and `other_fc`: its hardest FC box shows the other speed's. `open`: on
-/// your card, how long the game has been open, and whether the hours box shows that.
-fn card<'a>(l: &'a Loaded, across: usize, side: Side, other_fc: bool, open: Option<(&'a OpenTime, bool)>) -> El<'a> {
-    let s = &l.stats;
-    let picture: El = match &l.picture {
-        Some(h) => image(h.clone()).width(84).height(84).content_fit(iced::ContentFit::Cover).border_radius(12).into(),
+/// A row of a list: only shaded when it's pointed at.
+fn row_style(t: &Theme, s: button::Status) -> button::Style {
+    let on = matches!(s, button::Status::Hovered | button::Status::Pressed);
+    button::Style { background: on.then(|| wash(t, 0.08).into()), text_color: style::fg(t), border: Border::default().rounded(6), ..Default::default() }
+}
+
+fn input(t: &Theme, s: text_input::Status) -> text_input::Style {
+    let mut st = style::search_input(t, s);
+    st.background = wash(t, 0.08).into();
+    if !matches!(s, text_input::Status::Focused { .. }) {
+        st.border.color = Color::TRANSPARENT;
+    }
+    st
+}
+
+// ---------- The player ----------
+
+/// A player's picture, or the first letter of their name.
+fn face<'a>(l: &'a Loaded, size: f32) -> El<'a> {
+    match &l.picture {
+        Some(h) => image(h.clone()).width(size).height(size).content_fit(iced::ContentFit::Cover).border_radius(10).into(),
         None => {
             let first = l.name.chars().next().map_or("?".to_string(), |c| c.to_uppercase().to_string());
-            container(text(first).size(44).font(crate::BOLD).style(accent)).center(84).style(style::panel).into()
+            container(text(first).size(size * 0.5).font(crate::BOLD).style(accent))
+                .center(size)
+                .style(|t: &Theme| container::Style {
+                    background: Some(wash(t, 0.08).into()),
+                    border: Border::default().rounded(10),
+                    ..Default::default()
+                })
+                .into()
         }
+    }
+}
+
+fn since(s: &Value) -> El<'_> {
+    let since = chrono::NaiveDate::parse_from_str(word(s, "/player/since"), "%Y-%m-%d").map(|d| d.format("Member since %B %Y").to_string());
+    line(since.unwrap_or_default(), 13).style(muted).into()
+}
+
+/// Their name, and their rank by total score beside it. (A long name is written smaller, as on a
+/// score's card.)
+fn name_and_rank(l: &Loaded, size: u32, room: usize) -> El<'_> {
+    let size = if l.name.chars().count() > room { size * 2 / 3 } else { size };
+    let rank = num(&l.stats, "/player/ranks/totalScore")
+        .map(|r| hint(line(format!("#{}", thousands(r)), size * 2 / 3).font(crate::BOLD).style(accent), "Rank by total score"));
+    cell(row![line(l.name.clone(), size).font(crate::BOLD)].push(rank).spacing(9).align_y(Alignment::Center), Length::Fill)
+}
+
+/// The big number, and what it is.
+fn rating(s: &Value, size: u32) -> Option<El<'_>> {
+    let p = num(s, "/skill/best")?;
+    let label = format!("Truss Rating on {}", instrument(word(s, "/skill/bestInstrument")).to_lowercase());
+    Some(column![line(thousands(p), size).line_height(1.1).font(crate::BOLD), line(label, 15).style(muted)].into())
+}
+
+/// How many full combos of each tier (at the speed played), easiest first, on rated charts.
+pub(super) fn fc_tiers(s: &Value) -> Vec<(f64, f64)> {
+    list(s, "/fcTiers").iter().filter_map(|t| Some((num(t, "/0")?, num(t, "/1")?))).collect()
+}
+
+/// Full combos by tier: a bar in the tiers' colours, then how many of each.
+fn combos(s: &Value) -> Option<El<'_>> {
+    let tiers = fc_tiers(s);
+    let all: f64 = tiers.iter().map(|t| t.1).sum();
+    if all == 0.0 {
+        return None;
+    }
+    let part = |(tier, n): &(f64, f64)| -> El<'_> {
+        let colour = TIERS[(*tier as usize).min(6)];
+        // (Every tier shows, however few there are of it.)
+        let share = (n / all * 1000.0).max(8.0) as u16;
+        let piece = container(space()).height(10).width(Length::Fill).style(move |_: &Theme| container::Style {
+            background: Some(colour.into()),
+            border: Border::default().rounded(5),
+            ..Default::default()
+        });
+        container(piece).width(Length::FillPortion(share)).into()
     };
-    let since = word(s, "/player/since");
-    let since = chrono::NaiveDate::parse_from_str(since, "%Y-%m-%d").map(|d| d.format("member since %B %Y").to_string()).unwrap_or_default();
-    let main = list(s, "/player/instruments").first().map(|i| format!("{} player", instrument(word(i, "/instrument")))).unwrap_or_default();
-    // On two lines, as next to the Truss Rating and the rank there's no room for one (comparing).
-    // Comparing, each card links to its player's page (one player's has a button above it).
-    let page = (across < 4).then(|| {
-        button(line("Leaderboard page ↗", 13)).padding(0).style(style::nav_button(false)).on_press(Msg::Open(word(s, "/player/page").to_string()))
-    });
-    let about = column![line(main, 13).style(muted), line(since, 13).style(muted)].push(page).spacing(1);
-    let mut head = row![
-        picture,
-        cell(column![line(l.name.clone(), 28).font(crate::BOLD), about].spacing(4), Length::Fill),
+    let each = |(tier, n): &(f64, f64)| -> El<'_> { row![chip(Some(*tier), 20.0), line(thousands(*n), 14).font(crate::BOLD)].spacing(6).align_y(Alignment::Center).into() };
+    let counts = row(tiers.iter().map(each)).spacing(14).wrap().vertical_spacing(6);
+    let whole = column![row(tiers.iter().map(part)).spacing(2), counts].spacing(10);
+    Some(hint(whole, format!("{} on rated charts by tier, at normal speed or faster", plural(all, "full combo"))))
+}
+
+/// An FC on one line of the page. (A sped-up one's speed goes on the right, where a long artist
+/// can't push it out.)
+fn fc_row(f: &Value) -> El<'_> {
+    let about = super::card_png::with_instrument(f, super::card_png::fc_credit(f));
+    let speed = num(f, "/speed").filter(|v| *v != 100.0).map(|v| tag(format!("{v:.0}%")));
+    row![
+        chip(num(f, "/tier"), 42.0),
+        cell(column![line(song(f), 16).font(crate::BOLD), line(about, 12).style(muted)].spacing(2), Length::Fill),
     ]
-    .spacing(16)
-    .align_y(Alignment::Center);
-    if let Some(p) = num(s, "/skill/best") {
-        let label = format!("TRUSS RATING  ·  {}", instrument(word(s, "/skill/bestInstrument")).to_uppercase());
-        head = head.push(column![line(label, 11).style(muted), line(truss_rating(p), 28).font(crate::BOLD).style(accent)].align_x(Alignment::End));
+    .push(speed)
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn no_fc<'a>() -> El<'a> {
+    note("No FC on a rated chart yet")
+}
+
+/// The hardest FCs: at 100% and sped up, or the one there is.
+fn hardest_fcs(s: &Value) -> El<'_> {
+    let label = |t: &'static str| line(t, 12).style(muted);
+    match both_fcs(s) {
+        Some([normal, faster]) => column![label("Hardest FCs"), fc_row(normal), fc_row(faster)].spacing(10).into(),
+        None => column![label("Hardest FC"), hardest_fc(s, false).0.map_or_else(no_fc, fc_row)].spacing(10).into(),
     }
-    if let Some(r) = num(s, "/player/ranks/totalScore") {
-        head = head.push(
-            column![line("SCORE RANK", 11).style(muted), line(format!("#{}", thousands(r)), 28).font(crate::BOLD).style(accent)].align_x(Alignment::End),
-        );
-    }
-    let head = container(head).padding(16).width(Length::Fill).style(|t: &Theme| container::Style {
-        background: Some(style::accent_tint(t, 0.10).into()),
-        border: Border { radius: 8.0.into(), ..Default::default() },
-        ..Default::default()
-    });
-    let numbers = card_numbers(s, open.filter(|(_, shown)| *shown).map(|(t, _)| t));
-    let grid = tiles(
-        across,
-        numbers
-            .into_iter()
-            .enumerate()
-            .map(|(i, (n, label))| match open {
-                Some((_, shown)) if i == HOURS => switch_tile(n, label, if shown { "Click for hours played" } else { "Click for hours open" }, Msg::SwitchHours),
-                _ => tile(n, label),
-            })
-            .collect(),
-    );
-    let (fc, title) = hardest_fc(s, other_fc);
-    let hardest: El = match fc {
-        Some(f) => row![
-            chip(num(f, "/tier"), 46.0),
-            cell(column![line(song(f), 16).font(crate::BOLD), line(song_about(f), 12).style(muted)].spacing(3), Length::Fill),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .into(),
-        None => note("No FC on a rated chart yet"),
-    };
+}
+
+fn top_artists(s: &Value, most_shown: usize) -> El<'_> {
     let artists = list(s, "/player/topArtists");
-    let mut top = column![].spacing(4);
-    for a in artists.iter().take(3) {
-        top = top.push(
-            row![cell(line(word(a, "/artist"), 14), Length::Fill), line(plural(num(a, "/plays").unwrap_or(0.0), "play"), 12).style(muted)]
-                .spacing(8)
-                .align_y(Alignment::Center),
-        );
+    let most = artists.first().and_then(|a| num(a, "/plays")).unwrap_or(1.0).max(1.0);
+    let mut top = column![line("Top artists", 12).style(muted)].spacing(10).width(Length::Fill);
+    for a in artists.iter().take(most_shown) {
+        let plays = num(a, "/plays").unwrap_or(0.0);
+        top = top.push(part(word(a, "/artist"), plural(plays, "play"), (plays / most) as f32));
     }
     if artists.is_empty() {
         top = top.push(note("None yet"));
     }
-    let label = |s: &'static str| line(s, 11).style(muted);
-    // With FCs at both speeds, a click shows the other one.
-    let both = s.pointer("/hardestFcNormal").is_some_and(|v| !v.is_null()) && s.pointer("/hardestFcFaster").is_some_and(|v| !v.is_null());
-    let mut fc_head = row![label(title)].spacing(6).align_y(Alignment::Center);
-    if both {
-        fc_head = fc_head.push(space().width(Length::Fill)).push(line(if title.contains("SPED") { "Click for 100%" } else { "Click for sped up" }, 11).style(muted));
-    }
-    // Side by side, the FC's box and the top artists' are the same height: room for three artists.
-    let wide = across >= 4;
-    let height = if wide { Length::Fixed(114.0) } else { Length::Shrink };
-    let boxed = |e: El<'a>| -> El<'a> { container(e).padding(14).width(Length::Fill).height(height).style(raised).into() };
-    // The FC sits in the middle of what its heading leaves.
-    let body = container(hardest).height(if wide { Length::Fill } else { Length::Shrink }).align_y(Alignment::Center);
-    let hardest = boxed(column![fc_head, body].spacing(8).into());
-    let hardest: El = if both {
-        iced::widget::mouse_area(hardest).on_press(Msg::SwitchFc(side)).interaction(mouse::Interaction::Pointer).into()
+    top.into()
+}
+
+/// The eight numbers. `open`: for your own, how long the game has been open, and whether the
+/// hours are those.
+fn numbers<'a>(s: &'a Value, open: Option<(&'a OpenTime, bool)>) -> El<'a> {
+    let shown = open.filter(|(_, shown)| *shown).map(|(t, _)| t);
+    let all = card_numbers(s, shown).into_iter().enumerate().map(|(i, (n, label))| match open {
+        Some((o, second)) if i == HOURS => {
+            let rank = label.split_once("  ·  #").map(|(_, r)| format!("#{r}"));
+            let names = [line("played", 12).into(), hint(line("open", 12), format!("With the game open since {}", o.since))];
+            figure(n, rank, row![line("Hours", 12).style(muted), switch(names, second, Msg::SwitchHours)].spacing(3).align_y(Alignment::Center))
+        }
+        _ => tile(n, label),
+    });
+    tiles(4, all.collect())
+}
+
+/// The left of the page, as the song is on a score's card: who it is, their artists, and what
+/// can be done. It never scrolls: the picture takes the height the rest leaves it, up to the
+/// column's width. In a low window it's a small one beside the name, with as many artists as fit.
+/// `size`: the column's width, and the height there is for it.
+fn side_column<'a>(l: &'a Loaded, size: Size, actions: Vec<El<'a>>) -> El<'a> {
+    let s = &l.stats;
+    let Size { width, height } = size;
+    // Heights of what's under the picture: the buttons (two on a line, or one in a slim column),
+    // an artist, and everything else.
+    let lines = if width > 250.0 { actions.len().div_ceil(2) } else { actions.len() };
+    let buttons = 35.0 * lines as f32;
+    const ARTIST: f32 = 38.0;
+    let played: Vec<&str> = list(s, "/player/instruments").iter().take(3).map(|i| instrument(word(i, "/instrument"))).collect();
+    let tags = if played.iter().map(|i| i.len() as f32 * 7.0 + 24.0).sum::<f32>() > width { 60.0 } else { 30.0 };
+    // What that leaves for the picture.
+    let room = height - buttons - tags - 3.0 * ARTIST - 183.0;
+    let small = room < 110.0;
+    let actions = row(actions).spacing(6).wrap().vertical_spacing(6);
+    let all = if small {
+        let fit = ((height - buttons - 195.0) / ARTIST).clamp(0.0, 3.0) as usize;
+        column![row![face(l, 72.0), name_and_rank(l, 24, 6)].spacing(12).align_y(Alignment::Center), since(s)]
+            .push((fit > 0).then(|| top_artists(s, fit)))
+            .push(actions)
+            .push(note(fetched(l)))
+            .spacing(12)
     } else {
-        hardest
+        // (Short of the full width, it's measured, so it fits to the pixel.)
+        let picture: El = if room >= width {
+            face(l, width)
+        } else {
+            iced::widget::responsive(move |room| face(l, room.width.min(room.height))).into()
+        };
+        column![
+            picture,
+            column![name_and_rank(l, 30, if width > 250.0 { 11 } else { 7 }), since(s)].spacing(2),
+            row(played.into_iter().map(tag)).spacing(6).wrap().vertical_spacing(6),
+            top_artists(s, 3),
+            actions,
+            note(fetched(l)),
+        ]
+        .spacing(18)
     };
-    let top = boxed(column![label("TOP ARTISTS"), top].spacing(8).into());
-    let foot: El = if wide { row![hardest, top].spacing(8).into() } else { column![hardest, top].spacing(8).into() };
-    column![head, grid, foot].spacing(8).width(Length::Fill).into()
+    container(all.width(width)).padding(iced::Padding::ZERO.bottom(14)).height(Length::Fill).clip(true).into()
 }
 
 /// A Truss Rating as shown: whole points.
@@ -307,18 +476,16 @@ pub(super) fn truss_rating(p: f64) -> String {
     format!("{} TR", thousands(p.round()))
 }
 
-/// Each instrument's Truss Rating, and the best instrument's top runs.
+/// Each instrument's Truss Rating.
 fn skill(s: &Value) -> El<'_> {
     let all = list(s, "/skill/instruments");
-    if all.is_empty() {
-        return note("No rated runs to count yet.");
-    }
-    let mut totals = Vec::new();
-    for i in all.iter().take(4) {
-        let label = format!("{}, {}", instrument(word(i, "/instrument")), plural(num(i, "/runs").unwrap_or(0.0), "run"));
-        totals.push(tile(num(i, "/total").map_or(String::new(), truss_rating), label));
-    }
-    tiles(4, totals)
+    let most = all.first().and_then(|i| num(i, "/total")).unwrap_or(1.0).max(1.0);
+    let parts = all.iter().take(4).map(|i| {
+        let total = num(i, "/total").unwrap_or(0.0);
+        let name = format!("{}, {}", instrument(word(i, "/instrument")), plural(num(i, "/runs").unwrap_or(0.0), "run"));
+        part(name, truss_rating(total), (total / most) as f32)
+    });
+    tiles(2, parts.collect())
 }
 
 /// Which list of runs the Top runs section shows.
@@ -362,73 +529,72 @@ fn top_runs<'a>(s: &'a Value, shown: RunList, places: &'a super::Places, played:
         ("Overstrums", "overstrums")
     };
     let best = list(s, "/skill/instruments").first();
-    let (about, table): (String, El) = match shown {
-        RunList::Skill => (
-            match best {
-                Some(b) => format!(
-                    "The runs worth the most TR on {}. Like osu!'s pp: harder charts and cleaner runs earn more, and the best runs count most. Formula {}.",
-                    instrument(word(b, "/instrument")).to_lowercase(),
-                    word(s, "/skill/version"),
-                ),
-                None => "No rated runs to count yet.".into(),
-            },
-            run_table(best.map_or(&[][..], |b| list(b, "/top")), &[("Accuracy", acc), ("", fc), ("TR", pts)]),
+    let table: El = match shown {
+        RunList::Skill => run_table(best.map_or(&[][..], |b| list(b, "/top")), &[("Accuracy", acc), ("", fc), ("TR", pts)]),
+        RunList::Hardest => run_table(list(s, "/hardestFcs"), &[("Harder than", harder), ("Notes", notes), ("Date", date)]),
+        RunList::Passes => run_table(list(s, "/bestPasses"), &[("Harder than", harder), ("Accuracy", acc), ("Date", date)]),
+        RunList::Near => run_table(near, &[("Missed", missed), (over_head, over), ("Accuracy", acc)]),
+        RunList::Longest => run_table(list(s, "/longestFcs"), &[("Notes", notes), ("Duration", time), ("Date", date)]),
+        RunList::Played => most_played(s, played, open),
+        RunList::Firsts => first_places(s, places),
+    };
+    let unrated = match num(s, "/fcsUnrated").filter(|n| *n > 0.0) {
+        Some(n) => format!(" {} on unrated charts aren't ranked.", plural(n, "FC")),
+        None => String::new(),
+    };
+    let tab = |label: &'static str, l: RunList, about: String| hint(crate::style::tab(label, shown == l, 14, Msg::Runs(l)), about);
+    let tabs = row![
+        tab("Truss Rating", RunList::Skill, match best {
+            Some(b) => format!(
+                "The runs worth the most TR on {}. Like osu!'s pp: harder charts and cleaner runs earn more, and the best runs count most. Formula {}.",
+                instrument(word(b, "/instrument")).to_lowercase(),
+                word(s, "/skill/version"),
+            ),
+            None => "The runs worth the most TR.".into(),
+        }),
+        tab(
+            "Hardest FCs",
+            RunList::Hardest,
+            format!("Rated charts, normal speed or faster; sped-up runs count as harder. \u{201c}Harder than\u{201d}: the share of rated charts that are easier.{unrated}"),
         ),
-        RunList::Hardest => {
-            let unrated = match num(s, "/fcsUnrated").filter(|n| *n > 0.0) {
-                Some(n) => format!(" {} on unrated charts aren't ranked.", plural(n, "FC")),
-                None => String::new(),
-            };
-            (
-                format!("Rated charts, normal speed or faster; sped-up runs count as harder. \u{201c}Harder than\u{201d}: the share of rated charts that are easier.{unrated}"),
-                run_table(list(s, "/hardestFcs"), &[("Harder than", harder), ("Notes", notes), ("Date", date)]),
-            )
-        }
-        RunList::Passes => (
-            "The hardest rated charts finished with at least 80% accuracy.".into(),
-            run_table(list(s, "/bestPasses"), &[("Harder than", harder), ("Accuracy", acc), ("Date", date)]),
-        ),
-        RunList::Near => (
+        tab("Best passes", RunList::Passes, "The hardest rated charts finished with at least 80% accuracy.".into()),
+        tab(
+            "Near-FCs",
+            RunList::Near,
             format!(
                 "Never full-comboed, {} or fewer misses and {over_word} ({} in all). Closest first.",
                 count(num(s, "/nearFcLimit")),
                 count(num(s, "/nearFcCount"))
             ),
-            run_table(near, &[("Missed", missed), (over_head, over), ("Accuracy", acc)]),
         ),
-        RunList::Longest => ("By number of notes, rated or not.".into(), run_table(list(s, "/longestFcs"), &[("Notes", notes), ("Duration", time), ("Date", date)])),
-        RunList::Played => most_played(s, played, open),
-        RunList::Firsts => first_places(s, places),
-    };
-    let tab = |label: &'static str, l: RunList| crate::style::tab(label, shown == l, 14, Msg::Runs(l));
-    let tabs = row![
-        tab("Truss Rating", RunList::Skill),
-        tab("Hardest FCs", RunList::Hardest),
-        tab("Best passes", RunList::Passes),
-        tab("Near-FCs", RunList::Near),
-        tab("Longest FCs", RunList::Longest),
-        tab("Most played", RunList::Played),
-        tab("First places", RunList::Firsts),
+        tab("Longest FCs", RunList::Longest, "By number of notes, rated or not.".into()),
+        tab("Most played", RunList::Played, "The songs with the most runs.".into()),
+        tab(
+            "First places",
+            RunList::Firsts,
+            "Charts this player is #1 on, on the leaderboard the game shows (at the speed of their best run on each). Clone Hero can't list them, so Truss checks each chart, one at a time, as fast as Clone Hero's servers allow. You can keep using Truss meanwhile.".into(),
+        ),
     ]
-    .spacing(6);
-    column![tabs].push((!about.is_empty()).then(|| note(about))).push(table).spacing(8).into()
+    .spacing(6)
+    .wrap();
+    column![tabs, table].spacing(14).into()
 }
 
 /// The Most played tab: what every run adds up to, or the server's own list until they've been
 /// read, with a button to read them (or the new ones). `open`: how long the game has been open,
 /// for your own.
-fn most_played<'a>(s: &'a Value, played: &'a super::MostPlayed, open: Option<&'a OpenTime>) -> (String, El<'a>) {
+fn most_played<'a>(s: &'a Value, played: &'a super::MostPlayed, open: Option<&'a OpenTime>) -> El<'a> {
     let plays = |r: &Value| count(num(r, "/plays"));
     let time = |r: &Value| show(num(r, "/time"), |ms| crate::api::play_time(ms as u64));
     let mut totals = Vec::new();
-    let (about, rows) = match &played.found {
+    let rows = match &played.found {
         Some(f) => {
             totals.push(tile(crate::api::play_time(f.ms), "in submitted runs".into()));
             totals.push(tile(count(Some(f.runs as f64)), "submitted runs".into()));
             totals.push(tile(count(Some(f.songs as f64)), "songs".into()));
-            (String::new(), f.rows.as_slice())
+            f.rows.as_slice()
         }
-        None => (format!("The {} with the most runs.", plural(list(s, "/mostPlayed").len() as f64, "song")), list(s, "/mostPlayed")),
+        None => list(s, "/mostPlayed"),
     };
     if let Some(o) = open {
         totals.push(tile(crate::api::play_time(o.ms), format!("with the game open since {}", o.since)));
@@ -436,65 +602,62 @@ fn most_played<'a>(s: &'a Value, played: &'a super::MostPlayed, open: Option<&'a
     let totals = (!totals.is_empty()).then(|| tiles(4, totals));
     let control: El = match played.reading {
         Some((_, 0)) => row![note("Reading runs…"), small_button("Stop", Some(Msg::StopPlayed))].spacing(10).align_y(Alignment::Center).into(),
-        Some((done, total)) => row![progress_bar(0.0..=1.0, done as f32 / total as f32).girth(6), small_button("Stop", Some(Msg::StopPlayed))]
+        Some((done, total)) => row![bar(done as f32 / total as f32, 6.0, style::accent), small_button("Stop", Some(Msg::StopPlayed))]
             .spacing(10)
             .align_y(Alignment::Center)
             .into(),
         None => small_button(if played.found.is_some() { "Update" } else { "Read every run" }, Some(Msg::FindPlayed)),
     };
     let failed = played.error.as_ref().map(|e| text(e.clone()).size(12).style(text::danger));
-    (about, column![].push(totals).push(control).push(failed).push(scrolling_table(rows, &[("Runs", plays), ("Time", time)])).spacing(8).into())
+    column![].push(totals).push(control).push(failed).push(scrolling_table(rows, &[("Runs", plays), ("Time", time)])).spacing(14).into()
 }
 
 /// The First places tab: a button to look them up (each chart's leaderboard, one at a time),
 /// progress while that runs, then the charts the player is #1 on.
-fn first_places<'a>(s: &'a Value, places: &'a super::Places) -> (String, El<'a>) {
+fn first_places<'a>(s: &'a Value, places: &'a super::Places) -> El<'a> {
     use super::Places;
     let charts = num(s, "/overall/charts").unwrap_or(0.0);
     // The server allows about 50 requests a minute (its rate-limit headers), and Truss keeps to it.
     let minutes = (charts / 50.0).ceil().max(1.0);
-    let ask = format!(
-        "Charts this player is #1 on, on the leaderboard the game shows (at the speed of their best run on each). Clone Hero can't list them, so Truss checks each of the {} charts, one at a time, as fast as Clone Hero's servers allow (about 50 a minute): about {} minutes. You can keep using Truss meanwhile.",
-        count(Some(charts)),
-        count(Some(minutes)),
-    );
+    let ask = || note(format!("{}, about {}", plural(charts, "chart"), plural(minutes, "minute")));
     let acc = |r: &Value| pct1(num(r, "/accuracy"));
     let fc = |r: &Value| if r.pointer("/fc").and_then(Value::as_bool) == Some(true) { "FC".to_string() } else { String::new() };
     let date = |r: &Value| word(r, "/date").to_string();
     match places {
-        Places::None => (ask, small_button("Find first places", Some(Msg::FindPlaces))),
+        Places::None => row![small_button("Find first places", Some(Msg::FindPlaces)), ask()].spacing(10).align_y(Alignment::Center).into(),
         // Carries on from what was kept, if anything was.
-        Places::Failed(e) => (ask, column![text(e.clone()).size(12).style(text::danger), small_button("Try again", Some(Msg::FindPlaces))].spacing(8).into()),
-        Places::Finding(_, 0, _) => ("Reading their newest scores…".into(), small_button("Stop", Some(Msg::StopPlaces))),
+        Places::Failed(e) => column![
+            text(e.clone()).size(12).style(text::danger),
+            row![small_button("Try again", Some(Msg::FindPlaces)), ask()].spacing(10).align_y(Alignment::Center),
+        ]
+        .spacing(8)
+        .into(),
+        Places::Finding(_, 0, _) => row![note("Reading their newest scores…"), small_button("Stop", Some(Msg::StopPlaces))].spacing(10).align_y(Alignment::Center).into(),
         Places::Finding(done, total, firsts) => {
-            let share = *done as f32 / *total as f32;
             let left = (f64::from(total.saturating_sub(*done)) / 50.0).ceil();
-            (
-                format!(
-                    "Checked {} of {} charts, {} so far. About {} left.",
-                    count(Some(f64::from(*done))),
-                    count(Some(f64::from(*total))),
-                    plural(f64::from(*firsts), "first place"),
-                    plural(left.max(1.0), "minute"),
-                ),
-                row![progress_bar(0.0..=1.0, share).girth(6), small_button("Stop", Some(Msg::StopPlaces))].spacing(10).align_y(Alignment::Center).into(),
-            )
+            let so_far = format!(
+                "Checked {} of {} charts, {} so far. About {} left.",
+                count(Some(f64::from(*done))),
+                count(Some(f64::from(*total))),
+                plural(f64::from(*firsts), "first place"),
+                plural(left.max(1.0), "minute"),
+            );
+            let stop = small_button("Stop", Some(Msg::StopPlaces));
+            column![note(so_far), row![bar(*done as f32 / *total as f32, 6.0, style::accent), stop].spacing(10).align_y(Alignment::Center)].spacing(8).into()
         }
         Places::Found(found) => {
             let when = found.places.checked_at.get(..10).unwrap_or("");
-            (
-                format!(
-                    "#1 on {} of the {} charts checked (last on {when}).",
-                    count(Some(found.places.firsts() as f64)),
-                    count(Some(f64::from(found.places.checked))),
-                ),
-                column![
-                    small_button("Update", Some(Msg::FindPlaces)),
-                    scrolling_table(&found.rows, &[("Accuracy", acc), ("", fc), ("Date", date)]),
-                ]
-                .spacing(8)
-                .into(),
-            )
+            let totals = vec![
+                tile(count(Some(found.places.firsts() as f64)), "first places".into()),
+                tile(count(Some(f64::from(found.places.checked))), format!("charts checked, last on {when}")),
+            ];
+            column![
+                tiles(4, totals),
+                small_button("Update", Some(Msg::FindPlaces)),
+                scrolling_table(&found.rows, &[("Accuracy", acc), ("", fc), ("Date", date)]),
+            ]
+            .spacing(14)
+            .into()
         }
     }
 }
@@ -589,7 +752,7 @@ fn run_table<'a>(rows: &'a [Value], cols: Cols) -> El<'a> {
     if rows.is_empty() {
         return note("None yet.");
     }
-    panel(column![table_head(cols), table_rows(rows, cols)].spacing(8))
+    column![table_head(cols), table_rows(rows, cols)].spacing(8).into()
 }
 
 /// The same for a long list: the rows scroll in a box of their own, under the headings.
@@ -601,7 +764,7 @@ fn scrolling_table<'a>(rows: &'a [Value], cols: Cols) -> El<'a> {
         return note("None yet.");
     }
     let list = scrollable(container(table_rows(rows, cols)).padding(BAR)).width(Length::Fill);
-    panel(column![container(table_head(cols)).padding(BAR), container(list).max_height(HEIGHT)].spacing(8))
+    column![container(table_head(cols)).padding(BAR), container(list).max_height(HEIGHT)].spacing(8).into()
 }
 
 fn table_head<'a>(cols: Cols) -> El<'a> {
@@ -629,11 +792,18 @@ fn table_rows<'a>(rows: &'a [Value], cols: Cols) -> El<'a> {
         let mut l = row![lead, cell(column![name, line(song_about(r), 11).style(muted)].spacing(1), Length::Fill)]
             .spacing(12)
             .align_y(Alignment::Center);
-        for (_, f) in cols {
-            l = l.push(line(f(r), 13).width(90).align_x(Alignment::End));
+        for (name, f) in cols {
+            let shown = f(r);
+            let full = shown == "FC";
+            let mut t = line(shown, 13).width(90).align_x(Alignment::End);
+            // What a list goes by, and full combos, stand out.
+            if full || *name == "TR" {
+                t = t.font(crate::BOLD);
+            }
+            l = l.push(if full { t.style(gold) } else { t });
         }
         out = match run {
-            Some(id) => out.push(button(l.padding([4, 0])).padding(0).width(Length::Fill).style(style::row_button(false, false)).on_press(Msg::Card(id))),
+            Some(id) => out.push(button(l.padding([4, 0])).padding(0).width(Length::Fill).style(row_style).on_press(Msg::Card(id))),
             None => out.push(l),
         };
     }
@@ -646,33 +816,35 @@ fn tier_panel(t: &Value) -> El<'_> {
     let tiers = list(t, "/tiers");
     let lowest = tiers.iter().filter_map(|x| num(x, "/accuracy")).fold(100.0, f64::min);
     let lo = ((lowest / 10.0).floor() * 10.0).min(90.0);
-    let mut out = column![text(instrument(word(t, "/instrument"))).size(14).font(crate::BOLD)].spacing(6);
+    // The instrument, and where its bars start and end.
+    let head = row![text(instrument(word(t, "/instrument"))).size(15).font(crate::BOLD).width(Length::Fill), line(format!("{lo:.0}–100%"), 12).style(muted)];
+    let mut out = column![head.align_y(Alignment::Center)].spacing(9);
     for x in tiers {
         let acc = num(x, "/accuracy").unwrap_or(0.0);
+        let colour = TIERS[(num(x, "/tier").unwrap_or(0.0) as usize).min(6)];
         out = out.push(
             row![
                 chip(num(x, "/tier"), 22.0),
-                container(progress_bar(lo as f32..=100.0, acc as f32).girth(8)).width(Length::Fill),
-                line(pct1(Some(acc)), 13).width(52).align_x(Alignment::End),
+                container(bar(((acc - lo) / (100.0 - lo)) as f32, 6.0, move |_| colour)).width(Length::Fill),
+                line(pct1(Some(acc)), 13).font(crate::BOLD).width(52).align_x(Alignment::End),
                 line(format!("{}, {}", plural(num(x, "/count").unwrap_or(0.0), "chart"), plural(num(x, "/fcs").unwrap_or(0.0), "FC")), 12)
                     .style(muted)
-                    .width(140),
+                    .width(120),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
         );
     }
-    let mut n = format!("Bars start at {lo:.0}%. ");
-    if let Some(c) = num(t, "/comfort") {
-        n += &format!("Comfortable up to tier {c:.0} (95% or better). ");
+    let mut marks = Vec::new();
+    for (at, label) in [("/comfort", "comfortable up to"), ("/fcZone", "FCs up to"), ("/wall", "under 90% from")] {
+        if let Some(c) = num(t, at) {
+            marks.push(tile(format!("Tier {c:.0}"), label.into()));
+        }
     }
-    if let Some(c) = num(t, "/fcZone") {
-        n += &format!("FCs at least a quarter of charts up to tier {c:.0}. ");
+    if !marks.is_empty() {
+        out = out.push(container(tiles(3, marks)).padding(iced::Padding::ZERO.top(8)));
     }
-    if let Some(c) = num(t, "/wall") {
-        n += &format!("Drops under 90% from tier {c:.0}. ");
-    }
-    panel(out.push(note(n + "These need 5 charts in a tier.")))
+    out.into()
 }
 
 /// Average accuracy by month.
@@ -704,6 +876,19 @@ impl canvas::Program<Msg> for Trend {
                 if i == 0 { b.move_to(p) } else { b.line_to(p) }
             }
         });
+        // Shaded underneath, fading out towards the bottom.
+        let under = Path::new(|b| {
+            b.move_to(Point::new(x(0), y(lo)));
+            for (i, m) in self.0.iter().enumerate() {
+                b.line_to(Point::new(x(i), y(m.1)));
+            }
+            b.line_to(Point::new(x(self.0.len() - 1), y(lo)));
+            b.close();
+        });
+        let fade = canvas::gradient::Linear::new(Point::new(0.0, top), Point::new(0.0, h - bottom))
+            .add_stop(0.0, style::accent(theme).scale_alpha(0.28))
+            .add_stop(1.0, style::accent(theme).scale_alpha(0.0));
+        f.fill(&under, fade);
         f.stroke(&path, Stroke::default().with_color(style::accent(theme)).with_width(2.0));
         let step = self.0.len().div_ceil(8);
         for (i, m) in self.0.iter().enumerate() {
@@ -727,19 +912,19 @@ fn form(s: &Value) -> El<'_> {
     let chart: El = if recent.len() < 2 {
         note("Not enough data: scores from at least two months are needed.")
     } else {
-        panel(Canvas::new(Trend(recent)).width(Length::Fill).height(200))
+        Canvas::new(Trend(recent)).width(Length::Fill).height(200).into()
     };
-    let n = match num(s, "/form/recent/change") {
-        Some(c) => format!(
-            "Allowing for difficulty, the newest {} best runs average {} points against the {} before them{}",
+    let change = num(s, "/form/recent/change").map(|c| {
+        let clear = s.pointer("/form/recent/clear") == Some(&Value::Bool(true));
+        let label = format!(
+            "newest {} best runs against the {} before{}",
             count(num(s, "/form/recent/recent")),
-            signed(c),
             count(num(s, "/form/recent/before")),
-            if s.pointer("/form/recent/clear") == Some(&Value::Bool(true)) { "." } else { ", which is too close to call." }
-        ),
-        None => "Not enough rated runs to compare recent form.".into(),
-    };
-    column![chart, note(n)].spacing(8).into()
+            if clear { "" } else { " (too close to call)" }
+        );
+        tile(format!("{} points", signed(c)), label)
+    });
+    column![chart].push(change).spacing(14).into()
 }
 
 fn boards(s: &Value) -> El<'_> {
@@ -753,7 +938,7 @@ fn boards(s: &Value) -> El<'_> {
         }
         r
     };
-    let mut out = column![line_of(head.map(String::from).to_vec(), true)].spacing(6);
+    let mut out = column![line_of(head.map(String::from).to_vec(), true)].spacing(8);
     for b in list(s, "/boards") {
         out = out.push(line_of(
             vec![
@@ -768,22 +953,23 @@ fn boards(s: &Value) -> El<'_> {
             false,
         ));
     }
-    panel(out)
+    out.into()
 }
 
-fn details<'a>(l: &'a Loaded, runs: RunList, places: &'a super::Places, played: &'a super::MostPlayed, open: Option<&'a OpenTime>) -> El<'a> {
+/// Everything about one player, down the right of the page. `narrow`: too little room for two
+/// instruments' tiers side by side.
+fn details<'a>(l: &'a Loaded, narrow: bool, hours: Option<(&'a OpenTime, bool)>, runs: RunList, places: &'a super::Places, played: &'a super::MostPlayed, open: Option<&'a OpenTime>) -> El<'a> {
     let s = &l.stats;
     let mut averages = vec![
-        tile(pct(num(s, "/overall/simple")), "average (each chart counts once)".into()),
-        tile(pct(num(s, "/overall/weighted")), "by notes (long charts count more)".into()),
-        tile(
-            pct1(num(s, "/overall/fcRate")),
-            format!("FC rate: {} of {}", count(num(s, "/overall/fcs")), count(num(s, "/overall/charts"))),
-        ),
+        tile(pct(num(s, "/overall/simple")), "average accuracy".into()),
+        tile(pct(num(s, "/overall/weighted")), "accuracy by notes".into()),
     ];
     if let Some(n) = num(s, "/overall/expert/charts").filter(|n| *n > 0.0) {
         averages.push(tile(pct(num(s, "/overall/expert/simple")), format!("Expert only, {}", plural(n, "chart"))));
     }
+    // (With one instrument and difficulty, the table would only say the same again.)
+    let table = (list(s, "/boards").len() > 1).then(|| boards(s));
+    let averages = column![tiles(3, averages)].push(table).spacing(18);
     let (matched, ratable) = (num(s, "/match/matched"), num(s, "/match/ratable"));
     let share = matched.zip(ratable).filter(|(_, r)| *r > 0.0).map(|(m, r)| 100.0 * m / r);
     let own = match num(s, "/match/local").filter(|n| *n > 0.0) {
@@ -791,7 +977,7 @@ fn details<'a>(l: &'a Loaded, runs: RunList, places: &'a super::Places, played: 
         None => String::new(),
     };
     let rated = format!(
-        "{} of {} Expert charts ({}) have a Fretwork rating ({} by their notes, {} by name{own}); the rest are left out of the rated stats.",
+        "Expert, normal speed, no modifiers, on rated charts, for tiers with at least 5. Comfortable: 95% accuracy or better. FCs: at least a quarter of the charts. {} of {} Expert charts ({}) have a Fretwork rating ({} by their notes, {} by name{own}); the rest are left out of the rated stats.",
         count(matched),
         count(ratable),
         show(share, |s| format!("{s:.0}%")),
@@ -803,7 +989,7 @@ fn details<'a>(l: &'a Loaded, runs: RunList, places: &'a super::Places, played: 
     let by_tier = match tiers.len() {
         0 => note("Not enough data."),
         1 => tiers.into_iter().next().unwrap(),
-        _ => tiles(2, tiers),
+        _ => tiles(if narrow { 1 } else { 2 }, tiers),
     };
     // The best instrument's Truss Rating is in the card's header; the rest only matter for
     // someone with points on more than one (an empty stand-in otherwise keeps the layout's shape).
@@ -812,14 +998,24 @@ fn details<'a>(l: &'a Loaded, runs: RunList, places: &'a super::Places, played: 
     } else {
         space().width(0).height(0).into()
     };
+    let top = row![container(rating(s, 72).unwrap_or_else(|| space().into())).width(Length::FillPortion(5)), container(hardest_fcs(s)).width(Length::FillPortion(6))]
+        .spacing(24)
+        .align_y(Alignment::End);
+    let hero = column![top].push(combos(s)).spacing(22);
     column![
-        section("Averages", "Best run per chart, all instruments, difficulties and speeds.", column![tiles(4, averages), boards(s), note(rated)].spacing(8)),
+        hero,
+        column![hairline(), numbers(s, hours)].spacing(20),
+        section(
+            "Averages",
+            "The best run on each chart, on every instrument, difficulty and speed. By notes, long charts count for more.",
+            averages,
+        ),
         per_instrument,
         section("Top runs", "", top_runs(s, runs, places, played, open)),
-        section("Accuracy by tier", "Normal speed, no modifiers, Expert, rated charts.", by_tier),
-        section("Form", "When the standing best runs were set.", form(s)),
+        section("Accuracy by tier", rated, by_tier),
+        section("Form", "Average accuracy by the month the standing best runs were set. The change allows for how hard the charts are.", form(s)),
     ]
-    .spacing(22)
+    .spacing(26)
     .into()
 }
 
@@ -849,96 +1045,288 @@ fn shared_list<'a>(title: String, rows: Vec<Shared>, flip: bool) -> El<'a> {
             .align_y(Alignment::Center),
         );
     }
-    panel(out)
+    out.width(Length::Fill).into()
 }
 
-/// Both players' numbers, the better one of each lit.
-fn table<'a>(a: &Loaded, b: &Loaded) -> El<'a> {
-    let (x, y) = (&a.stats, &b.stats);
-    // (what, where it is, how it's shown, 1 if higher is better, -1 if lower is, 0 if neither)
-    type Row = (&'static str, &'static str, fn(Option<f64>) -> String, i8);
+/// One number of both players', for the bar they share.
+#[derive(Debug, Clone)]
+pub(super) struct Duel {
+    pub label: &'static str,
+    pub shown: [String; 2],
+    /// Who's better: 1 the first, -1 the second, 0 neither (or it isn't a contest).
+    pub lead: i8,
+    /// The first's part of the bar, 0 to 1.
+    pub share: f32,
+}
+
+/// Both players' numbers. (Their Truss Ratings and ranks are up with their names.)
+pub(super) fn duels(x: &Value, y: &Value) -> Vec<Duel> {
+    /// What a bar is shared by: the numbers themselves, or for accuracy, what each one missed
+    /// (99% against 98% is half as many misses, and nearly the same number).
+    #[derive(PartialEq)]
+    enum By {
+        Number,
+        Misses,
+    }
+    // (what, where it is, how it's shown, whether more is better or it's no contest, the bar)
+    type Row = (&'static str, &'static str, fn(Option<f64>) -> String, bool, By);
     let bigs: fn(Option<f64>) -> String = |n| show(n, big);
-    let rank: fn(Option<f64>) -> String = |n| show(n, |n| format!("#{}", thousands(n)));
-    let tier: fn(Option<f64>) -> String = |n| show(n, |n| format!("tier {n:.0}"));
-    let tr: fn(Option<f64>) -> String = |n| show(n, truss_rating);
-    let rows: [Row; 14] = [
-        ("Truss Rating", "/skill/best", tr, 1),
-        ("Score rank", "/player/ranks/totalScore", rank, -1),
-        ("Total score", "/player/stats/totalScore", bigs, 1),
-        ("Average accuracy", "/overall/simple", pct, 1),
-        ("Expert accuracy", "/overall/expert/simple", pct, 1),
-        ("Accuracy by notes", "/overall/weighted", pct, 1),
-        ("Full combos", "/player/stats/totalFcs", count, 1),
-        ("FC rate", "/overall/fcRate", pct1, 1),
-        ("Hardest FC at 100%", "/hardestFcNormal/tier", tier, 1),
-        ("Stars", "/player/stats/totalStarsEarned", count, 1),
-        ("Notes hit", "/player/stats/notesHit", bigs, 1),
-        ("Highest combo", "/player/stats/highestCombo", count, 1),
-        ("Songs played", "/player/stats/songsPlayed", count, 0),
-        ("Hours played", "/player/stats/totalTimePlayedMs", hours, 0),
+    let tier: fn(Option<f64>) -> String = |n| show(n, |n| format!("Tier {n:.0}"));
+    let rows: [Row; 12] = [
+        ("Average accuracy", "/overall/simple", pct, true, By::Misses),
+        ("Full combos", "/player/stats/totalFcs", count, true, By::Number),
+        ("Expert accuracy", "/overall/expert/simple", pct, true, By::Misses),
+        ("FC rate", "/overall/fcRate", pct1, true, By::Number),
+        ("Accuracy by notes", "/overall/weighted", pct, true, By::Misses),
+        ("Hardest FC at 100%", "/hardestFcNormal/tier", tier, true, By::Number),
+        ("Total score", "/player/stats/totalScore", bigs, true, By::Number),
+        ("Stars", "/player/stats/totalStarsEarned", count, true, By::Number),
+        ("Notes hit", "/player/stats/notesHit", bigs, true, By::Number),
+        ("Highest combo", "/player/stats/highestCombo", count, true, By::Number),
+        ("Songs played", "/player/stats/songsPlayed", count, false, By::Number),
+        ("Hours played", "/player/stats/totalTimePlayedMs", hours, false, By::Number),
     ];
-    let mut out = column![row![
-        cell(line(a.name.clone(), 14).font(crate::BOLD), Length::FillPortion(3)),
-        space().width(Length::FillPortion(2)),
-        container(line(b.name.clone(), 14).font(crate::BOLD)).width(Length::FillPortion(3)).align_right(Length::FillPortion(3)).clip(true),
-    ]]
-    .spacing(9);
-    for (label, path, f, good) in rows {
+    let one = |(label, path, f, contest, by): Row| {
         let (p, q) = (num(x, path), num(y, path));
-        let (sp, sq) = (f(p), f(q));
+        let shown = [f(p), f(q)];
         // Equal as shown counts as equal.
         let lead = match (p, q) {
-            (Some(p), Some(q)) if sp != sq => (p - q).signum() * f64::from(good),
-            _ => 0.0,
+            (Some(p), Some(q)) if contest && shown[0] != shown[1] => if p > q { 1 } else { -1 },
+            _ => 0,
         };
-        let side = |s: String, best: bool| {
-            let t = line(s, 15);
-            if best { t.font(crate::BOLD).style(accent) } else { t }
-        };
-        out = out.push(
-            row![
-                side(sp, lead > 0.0).width(Length::FillPortion(3)),
-                line(label, 12).style(muted).width(Length::FillPortion(2)).align_x(Alignment::Center),
-                side(sq, lead < 0.0).width(Length::FillPortion(3)).align_x(Alignment::End),
-            ]
-            .align_y(Alignment::Center),
-        );
-    }
-    panel(out)
+        let (p, q) = (p.unwrap_or(0.0), q.unwrap_or(0.0));
+        let (a, b) = if by == By::Misses { ((100.0 - q).max(0.0), (100.0 - p).max(0.0)) } else { (p, q) };
+        let share = if a + b > 0.0 { (a / (a + b)) as f32 } else { 0.5 };
+        Duel { label, shown, lead, share: share.clamp(0.02, 0.98) }
+    };
+    rows.map(one).into()
 }
 
-/// `other_fc`: each one's hardest FC box shows the other speed's. `open`: as `card` takes it.
-fn comparison<'a>(a: &'a Loaded, b: &'a Loaded, other_fc: [bool; 2], open: [Option<(&'a OpenTime, bool)>; 2]) -> El<'a> {
+/// The better number in the accent colour, the other fainter; both plain when they're level.
+fn ahead(t: iced::widget::Text<'_>, o: std::cmp::Ordering) -> iced::widget::Text<'_> {
+    match o {
+        std::cmp::Ordering::Greater => t.style(accent),
+        std::cmp::Ordering::Equal => t,
+        std::cmp::Ordering::Less => t.style(muted),
+    }
+}
+
+/// A duel's numbers either side of what they are, over the bar.
+fn duel<'a>(d: Duel) -> El<'a> {
+    let side = |s: &str, o| ahead(line(s.to_string(), 17).font(crate::BOLD), o);
+    let words = row![
+        side(&d.shown[0], d.lead.cmp(&0)).width(Length::FillPortion(2)),
+        line(d.label, 12).style(muted).width(Length::FillPortion(3)).align_x(Alignment::Center),
+        side(&d.shown[1], 0.cmp(&d.lead)).width(Length::FillPortion(2)).align_x(Alignment::End),
+    ]
+    .align_y(Alignment::Center);
+    let cut = (d.share * 1000.0) as u16;
+    let bar = row![piece(cut, 5.0, d.lead > 0, 0.22), piece(1000 - cut, 5.0, d.lead < 0, 0.22)].spacing(3);
+    column![words, bar].spacing(6).width(Length::Fill).into()
+}
+
+/// A part of a bar: in the accent colour, or plain.
+fn piece<'a>(share: u16, high: f32, lit: bool, alpha: f32) -> El<'a> {
+    container(space())
+        .height(high)
+        .width(Length::FillPortion(share.max(1)))
+        .style(move |t: &Theme| container::Style {
+            background: Some(if lit { style::accent(t) } else { wash(t, alpha) }.into()),
+            border: Border::default().rounded(high / 2.0),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Who a player is, at their end of the page: the second one's is the other way round, so they
+/// face each other.
+fn contender<'a>(l: &'a Loaded, second: bool, narrow: bool) -> El<'a> {
+    let s = &l.stats;
+    let page = button(line("Leaderboard page ↗", 13)).padding(0).style(style::nav_button(false)).on_press(Msg::Open(word(s, "/player/page").to_string()));
+    let size = match l.name.chars().count() * if narrow { 8 } else { 5 } {
+        0..=90 => 30,
+        91..=136 => 20,
+        _ => 15,
+    };
+    let name = line(l.name.clone(), size).font(crate::BOLD);
+    let rank = num(s, "/player/ranks/totalScore")
+        .map(|r| hint(line(format!("#{}", thousands(r)), size * 2 / 3).font(crate::BOLD).style(accent), "Rank by total score"));
+    let side = if second { Alignment::End } else { Alignment::Start };
+    let name = match rank {
+        Some(r) if second => row![r, name],
+        Some(r) => row![name, r],
+        None => row![name],
+    };
+    let words = column![name.spacing(9).align_y(Alignment::Center), since(s), page].spacing(3).align_x(side);
+    let words = container(words).width(Length::Fill).align_x(side).clip(true);
+    let face = face(l, if narrow { 96.0 } else { 124.0 });
+    if second { row![words, face] } else { row![face, words] }.spacing(18).align_y(Alignment::Center).width(Length::Fill).into()
+}
+
+/// Their Truss Rating, at their end too.
+fn contender_rating(l: &Loaded, second: bool, narrow: bool) -> El<'_> {
+    let s = &l.stats;
+    let side = if second { Alignment::End } else { Alignment::Start };
+    let words = num(s, "/skill/best").map(|p| {
+        let label = format!("Truss Rating on {}", instrument(word(s, "/skill/bestInstrument")).to_lowercase());
+        column![line(thousands(p), if narrow { 48 } else { 68 }).line_height(1.1).font(crate::BOLD), line(label, 14).style(muted)].align_x(side)
+    });
+    container(column![].push(words)).width(Length::FillPortion(3)).align_x(side).into()
+}
+
+/// One player's hardest FC, full combos by tier and artists. `other_fc`: their hardest FC is the
+/// other speed's (the saved comparison's too).
+fn half<'a>(l: &'a Loaded, side: Side, other_fc: bool) -> El<'a> {
+    let s = &l.stats;
+    let speeds = both_fcs(s).map(|_| switch([line("100%", 12).into(), line("Sped up", 12).into()], other_fc, Msg::SwitchFc(side)));
+    let head = row![line("Hardest FC", 12).style(muted)].push(speeds).spacing(8).height(20).align_y(Alignment::Center);
+    let hardest = column![head, hardest_fc(s, other_fc).0.map_or_else(no_fc, fc_row)].spacing(8);
+    let combos = column![line("Full combos by tier", 12).style(muted)].push(combos(s)).spacing(10);
+    column![hardest, combos, top_artists(s, 3)].spacing(22).width(Length::Fill).into()
+}
+
+/// Two players: facing each other at the top with the score between them, then every number as a
+/// bar they share, then each one's own.
+fn comparison<'a>(a: &'a Loaded, b: &'a Loaded, other_fc: [bool; 2], narrow: bool) -> El<'a> {
     let v = versus::compare(&a.runs, &b.runs, LEADS);
-    let mut about = format!(
-        "{} played by both: {} ahead on {}, {} ahead on {}, {} tied. Each one's best run, at the same speed and with the same modifiers.",
-        plural(v.shared as f64, "chart"),
-        a.name,
-        thousands(v.a_wins as f64),
-        b.name,
-        thousands(v.b_wins as f64),
-        thousands(v.ties as f64),
-    );
+    let mut about = "Charts each one is ahead on, of those both have played at the same speed and with the same modifiers.".to_string();
     if v.unlike > 0 {
         about += &format!(" {} more were played at other speeds or with other modifiers, so they aren't counted.", thousands(v.unlike as f64));
     }
-    let lists: El = if v.shared == 0 {
-        space().into()
-    } else {
+    let gap = if narrow { 32 } else { 56 };
+    let size = if narrow { 40 } else { 56 };
+    let wins = |n: usize, other: usize| ahead(line(thousands(n as f64), size).line_height(1.1).font(crate::BOLD), n.cmp(&other));
+    let shared = match (v.shared, v.ties) {
+        (0, _) => "No charts in common".to_string(),
+        (n, 0) => format!("{} in common", plural(n as f64, "chart")),
+        (n, t) => format!("{} in common  ·  {} tied", plural(n as f64, "chart"), thousands(t as f64)),
+    };
+    let score = column![
         row![
+            wins(v.a_wins, v.b_wins).width(Length::Fill).align_x(Alignment::End),
+            line("–", size).line_height(1.1).style(muted),
+            wins(v.b_wins, v.a_wins).width(Length::Fill),
+        ]
+        .spacing(14),
+        line(shared, 14).style(muted),
+    ]
+    .align_x(Alignment::Center);
+    let score = container(hint(score, about)).center_x(Length::FillPortion(4));
+    let of = |n: usize| (n.min(60_000)) as u16;
+    let mut bar = row![].spacing(3);
+    for (n, lit, alpha) in [(v.a_wins, v.a_wins > v.b_wins, 0.45), (v.ties, false, 0.13), (v.b_wins, v.b_wins > v.a_wins, 0.45)] {
+        bar = bar.push((n > 0).then(|| piece(of(n), 10.0, lit, alpha)));
+    }
+    let top = column![
+        row![contender(a, false, narrow), contender(b, true, narrow)].spacing(gap),
+        row![contender_rating(a, false, narrow), score, contender_rating(b, true, narrow)].align_y(Alignment::Center),
+        bar,
+    ]
+    .spacing(22);
+    let all = duels(&a.stats, &b.stats).into_iter().map(duel).collect();
+    let mut out = column![
+        top,
+        hairline(),
+        pairs(all, gap),
+        hairline(),
+        row![half(a, Side::Main, other_fc[0]), half(b, Side::Other, other_fc[1])].spacing(gap),
+    ]
+    .spacing(26);
+    if v.shared > 0 {
+        let leads = row![
             shared_list(format!("{} is furthest ahead", a.name), v.a_leads, false),
             shared_list(format!("{} is furthest ahead", b.name), v.b_leads, true),
-        ]
-        .spacing(8)
-        .into()
+        ];
+        out = out.push(hairline()).push(leads.spacing(gap));
+    }
+    out.into()
+}
+
+/// Two on a line, in line with the two players' halves.
+fn pairs<'a>(all: Vec<El<'a>>, gap: u32) -> El<'a> {
+    let mut out = column![].spacing(20);
+    let mut all = all.into_iter();
+    while let Some(one) = all.next() {
+        out = out.push(row![one, all.next().unwrap_or_else(|| space().width(Length::Fill).into())].spacing(gap));
+    }
+    out.into()
+}
+
+// ---------- Saving a card ----------
+
+/// The card to be saved, over the dimmed page: every layout to choose from, and the chosen one
+/// big. Clicking beside it closes it, as Esc does.
+pub(super) fn preview(p: &super::Preview, window: Size) -> El<'_> {
+    use super::card_layouts::Layout;
+    const THUMB: f32 = 74.0;
+    let room = Size::new((window.width - 80.0).clamp(320.0, 1100.0), (window.height - THUMB - 190.0).max(120.0));
+    let fit = |l: Layout, room: Size| {
+        let (w, h) = l.size();
+        let k = (room.width / w).min(room.height / h);
+        Size::new(w * k, h * k)
     };
-    column![
-        row![card(a, 2, Side::Main, other_fc[0], open[0]), card(b, 2, Side::Other, other_fc[1], open[1])].spacing(16),
-        section("Side by side", "", table(a, b)),
-        section("Head to head", about, lists),
-    ]
-    .spacing(26)
-    .into()
+    // As big as the widest layout needs, so nothing moves when another's picked.
+    let most = Layout::ALL.map(|l| fit(l, room));
+    let area = Size::new(room.width, most.iter().fold(0.0f32, |h, s| h.max(s.height)));
+    let size = fit(p.layout, area);
+    let ready = matches!(p.drawn.get(&p.layout), Some(Some(_)));
+    let shown: El = match p.drawn.get(&p.layout) {
+        Some(Some(d)) => {
+            let img = image(d.shown.clone()).width(size.width).height(size.height).filter_method(image::FilterMethod::Linear).border_radius(8);
+            // A picture this big takes a moment to get to the graphics card: the small one, under
+            // it, shows until then.
+            let under = image(d.small.clone()).width(size.width).height(size.height).filter_method(image::FilterMethod::Linear).border_radius(8);
+            iced::widget::mouse_area(iced::widget::stack![under, img]).on_right_press(Msg::CopyCard).into()
+        }
+        Some(None) => note("Couldn't draw this card."),
+        None => note("Drawing…"),
+    };
+    let shown = container(shown).center_x(area.width).center_y(area.height);
+    let choice = |l: Layout| -> El {
+        let on = p.layout == l;
+        let s = fit(l, Size::new(150.0, THUMB));
+        let small: El = match p.drawn.get(&l) {
+            Some(Some(d)) => image(d.small.clone()).width(s.width).height(s.height).border_radius(4).into(),
+            _ => space().width(s.width).height(s.height).into(),
+        };
+        let words = line(l.label(), 12);
+        button(column![container(small).center_y(THUMB), words].spacing(5).align_x(Alignment::Center))
+            .padding([8, 12])
+            .style(move |t: &Theme, s| button::Style {
+                background: (on || s == button::Status::Hovered).then(|| wash(t, 0.08).into()),
+                text_color: if on || s == button::Status::Hovered { style::fg(t) } else { style::muted(t) },
+                border: Border { color: if on { style::accent(t) } else { Color::TRANSPARENT }, width: 1.5, radius: 8.0.into() },
+                ..Default::default()
+            })
+            .on_press(Msg::CardLayout(l))
+            .into()
+    };
+    let choices = container(row(Layout::ALL.map(choice)).spacing(8)).center_x(area.width);
+    let word = match &p.note {
+        Some(Ok(n)) => text(n.clone()).style(text::success),
+        Some(Err(e)) => text(e.clone()).style(text::danger),
+        None => text(""),
+    };
+    let buttons = row![word.size(12).width(Length::Fill)]
+        .push(p.saved.is_some().then(|| small_button("Show in folder", Some(Msg::ShowSaved))))
+        .push(small_button("Copy", ready.then_some(Msg::CopyCard)))
+        .push(button(text("Save as PNG").size(13)).padding([6, 14]).on_press_maybe(ready.then_some(Msg::WriteCard)))
+        .push(small_button("Close", Some(Msg::CloseCard)))
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(area.width);
+    let panel = container(column![shown, choices, buttons].spacing(12)).padding(14).style(|t: &Theme| container::Style {
+        border: Border { radius: 12.0.into(), ..style::panel_solid(t).border },
+        ..style::panel_solid(t)
+    });
+    iced::widget::opaque(
+        iced::widget::mouse_area(
+            container(iced::widget::opaque(panel))
+                .center(Length::Fill)
+                .style(|_: &Theme| container::Style { background: Some(Color::from_rgba8(0, 0, 0, 0.6).into()), ..Default::default() }),
+        )
+        .on_press(Msg::CloseCard),
+    )
 }
 
 // ---------- The page ----------
@@ -953,10 +1341,10 @@ fn search_box<'a>(s: &'a Search, side: Side, hint: &'a str, label: &'a str) -> E
                 .size(14)
                 .padding([7, 12])
                 .width(260)
-                .style(style::search_input),
+                .style(input),
             button(text(if s.running { "Looking…" } else { label }).size(13))
                 .padding([7, 14])
-                .style(button::primary)
+                .style(shaded)
                 .on_press_maybe(ready.then_some(Msg::Find(side))),
         ]
         .spacing(8)
@@ -1002,77 +1390,119 @@ fn fetched(l: &Loaded) -> String {
 
 impl PlayersTool {
     pub fn view<'a>(&'a self, me: Option<u64>) -> El<'a> {
+        iced::widget::responsive(move |size| self.page(me, size)).into()
+    }
+
+    /// The whole page is one card, laid out like a score's: this puts the player's picture,
+    /// blurred, behind all of it (and the tabs above).
+    pub fn on_backdrop<'a, M: 'a>(&'a self, page: Element<'a, M>) -> Element<'a, M> {
+        let of = |s: &'a Option<Slot>, i: usize| s.as_ref().and_then(Slot::ready).and_then(|l| l.backdrop.as_ref()).map(|b| &b[i]);
+        // Two players' pictures fade into each other.
+        let behind = if self.other.is_none() { [of(&self.main, 0), None] } else { [of(&self.main, 1), of(&self.other, 2)] };
+        let mut all = iced::widget::Stack::new().push(container(page).width(Length::Fill).height(Length::Fill));
+        for b in behind.into_iter().flatten() {
+            all = all.push_under(image(b.clone()).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Fill));
+        }
+        all.into()
+    }
+
+    fn page<'a>(&'a self, me: Option<u64>, size: Size) -> El<'a> {
+        let narrow = size.width < 1050.0;
         let is_me = |s: &Slot| Some(s.id) == me;
         let mut top = row![search_box(&self.find, Side::Main, "Clone Hero username", "Find player")].spacing(24);
         if self.main.is_some() {
             top = top.push(search_box(&self.find_other, Side::Other, "Compare with…", "Compare"));
         }
-        let mut actions = row![].spacing(8).align_y(Alignment::Center);
+        let mut actions: Vec<El> = Vec::new();
+        let mut under = None;
         if let Some(m) = &self.main {
             let ready = m.ready();
-            if me.is_some() && !is_me(m) {
-                if self.other.is_none() {
-                    actions = actions.push(small_button("Compare with me", Some(Msg::WithMe)));
-                }
-                actions = actions.push(small_button("My card", Some(Msg::Me)));
-            }
-            let save = |label: &'a str| {
-                button(text(if self.saving { "Saving…" } else { label }).size(13))
-                    .padding([6, 12])
-                    .style(button::primary)
-                    .on_press_maybe((!self.saving).then_some(Msg::SaveCard))
-            };
+            let save = |label: &'static str| small_button(label, Some(Msg::SaveCard));
             if self.other.is_some() {
-                actions = actions.push(small_button("Stop comparing", Some(Msg::StopCompare)));
+                actions.push(small_button("Stop comparing", Some(Msg::StopCompare)));
                 if self.other.as_ref().is_some_and(|o| o.ready().is_some()) {
-                    actions = actions.push(small_button("Refresh both", ready.map(|_| Msg::RefreshBoth)));
+                    actions.push(small_button("Refresh both", ready.map(|_| Msg::RefreshBoth)));
                     if ready.is_some() {
-                        actions = actions.push(save("Save comparison as PNG"));
+                        actions.push(save("Save as PNG"));
                     }
                 }
             } else {
-                actions = actions.push(small_button("Refresh", ready.map(|_| Msg::Refresh(Side::Main))));
+                actions.push(small_button("Refresh", ready.map(|_| Msg::Refresh(Side::Main))));
             }
             if let Some(l) = ready.filter(|_| self.other.is_none()) {
-                actions = actions.push(save("Save card as PNG"));
-                actions = actions.push(small_button("Leaderboard page ↗", Some(Msg::Open(word(&l.stats, "/player/page").to_string()))));
-                actions = actions.push(note(fetched(l)));
+                actions.push(save("Save as PNG"));
+                actions.push(small_button("Leaderboard page ↗", Some(Msg::Open(word(&l.stats, "/player/page").to_string()))));
+            }
+            if me.is_some() && !is_me(m) {
+                if self.other.is_none() {
+                    // Beside the search boxes, or under them where there's no room.
+                    let go = |label: &'static str, msg| button(text(label).size(13)).padding([7, 14]).style(shaded).on_press(msg);
+                    let go = row![go("Compare with me", Msg::WithMe), go("My card", Msg::Me)].spacing(8);
+                    if size.width < 1010.0 {
+                        under = Some(go);
+                    } else {
+                        top = top.push(go);
+                    }
+                } else {
+                    actions.push(small_button("My card", Some(Msg::Me)));
+                }
             }
         }
-        let body: El = match (&self.main, &self.other) {
-            (None, _) => note(
-                "Type a Clone Hero username for a player card, averages, hardest FCs and Truss Rating. Load a leaderboard in Clone Hero while signed in, and your own card shows here by itself.",
-            ),
-            (Some(m), None) => match m.ready() {
-                Some(l) => column![card(l, 4, Side::Main, m.other_fc, self.open_time_of(m.id).map(|t| (t, self.show_open))), details(l, self.runs, self.places.get(&m.id).unwrap_or(&NO_PLACES), self.played.get(&m.id).unwrap_or(&NO_PLAYED), self.open_time_of(m.id))].spacing(22).into(),
-                None => waiting(m, Side::Main),
-            },
-            (Some(m), Some(o)) => match (m.ready(), o.ready()) {
-                (Some(a), Some(b)) => comparison(a, b, [m.other_fc, o.other_fc], [m.id, o.id].map(|id| self.open_time_of(id).map(|t| (t, self.show_open)))),
-                _ => column![waiting(m, Side::Main), waiting(o, Side::Other)].spacing(12).into(),
-            },
+        // (The search boxes and the space around them take 71.)
+        let above = if under.is_some() { 114.0 } else { 71.0 };
+        let top = column![top].push(under).spacing(12);
+        let credit = || {
+            note(
+                "Scores come from Clone Hero's leaderboards, read by open-chl-api, an unofficial client not affiliated with Clone Hero. Difficulty is worked out with Fretwork by Staycation, for charts on Chorus Encore and RhythmVerse.",
+            )
         };
-        let credit = note(
-            "Scores come from Clone Hero's leaderboards, read by open-chl-api, an unofficial client not affiliated with Clone Hero. Difficulty is worked out with Fretwork by Staycation, for charts on Chorus Encore and RhythmVerse.",
-        );
-        let saved: Option<El> = self.saved.as_ref().map(|r| match r {
-            Ok(p) => row![
-                note(format!("Card saved: {}", p.display())),
-                small_button("Show in folder", Some(Msg::ShowSaved)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
+        // Room for the scroll bar, beside what scrolls.
+        let bar = iced::Padding { top: 0.0, right: 24.0, bottom: 20.0, left: 0.0 };
+        let scrolls = |c: El<'a>| scrollable(container(column![c, credit()].spacing(26)).padding(bar)).width(Length::Fill).height(Length::Fill);
+        let buttons = |actions: Vec<El<'a>>| row(actions).spacing(8).wrap().vertical_spacing(8);
+        let body: El = match (&self.main, &self.other) {
+            (None, _) => scrolls(note(
+                "Type a Clone Hero username for a player card, averages, hardest FCs and Truss Rating. Load a leaderboard in Clone Hero while signed in, and your own card shows here by itself.",
+            ))
             .into(),
-            Err(e) => text(format!("Couldn't save the card: {e}")).size(12).style(text::danger).into(),
-        });
-        let page = column![top, actions].push(saved).push(body).push(credit).spacing(16).max_width(1200);
-        scrollable(container(page).padding(20).center_x(Length::Fill)).height(Length::Fill).into()
+            (Some(m), None) => match m.ready() {
+                Some(l) => {
+                    let open = self.open_time_of(m.id);
+                    let side = Size::new(if narrow { 190.0 } else { 270.0 }, size.height - above);
+                    let places = self.places.get(&m.id).unwrap_or(&NO_PLACES);
+                    let played = self.played.get(&m.id).unwrap_or(&NO_PLAYED);
+                    let right = details(l, narrow, open.map(|t| (t, self.show_open)), self.runs, places, played, open);
+                    row![side_column(l, side, actions), scrolls(right)].spacing(if narrow { 28 } else { 44 }).into()
+                }
+                None => column![buttons(actions), waiting(m, Side::Main)].spacing(16).into(),
+            },
+            (Some(m), Some(o)) => {
+                let both: El = match (m.ready(), o.ready()) {
+                    (Some(a), Some(b)) => scrolls(comparison(a, b, [m.other_fc, o.other_fc], narrow)).into(),
+                    _ => column![waiting(m, Side::Main), waiting(o, Side::Other)].spacing(12).into(),
+                };
+                column![buttons(actions), both].spacing(20).into()
+            }
+        };
+        let page = column![top, body].spacing(20).max_width(1400);
+        container(page).padding(iced::Padding { top: 20.0, right: 8.0, bottom: 0.0, left: 28.0 }).center_x(Length::Fill).height(Length::Fill).into()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bars_shared_by_two_players() {
+        let of = |acc: f64, fcs: u32| serde_json::json!({ "overall": { "simple": acc }, "player": { "stats": { "totalFcs": fcs, "songsPlayed": fcs } } });
+        let all = duels(&of(99.0, 30), &of(98.0, 10));
+        let get = |l: &str| all.iter().find(|d| d.label == l).map(|d| (d.lead, (d.share * 100.0).round())).unwrap();
+        // Half the misses is two thirds of the bar.
+        assert_eq!((get("Average accuracy"), get("Full combos")), ((1, 67.0), (1, 75.0)));
+        // More songs isn't better, and nothing known is even.
+        assert_eq!((get("Songs played"), get("Stars")), ((0, 75.0), (0, 50.0)));
+    }
 
     #[test]
     fn the_hours_box_can_show_how_long_the_game_was_open() {

@@ -1,6 +1,7 @@
 //! Tools > Player Stats: any Clone Hero player's card and stats (your own to start with), and two
 //! players side by side. The fetching, ratings and maths are ported from Truss Stats.
 
+mod card_layouts;
 pub(crate) mod card_png;
 pub(crate) mod fetch;
 mod places;
@@ -47,6 +48,9 @@ pub struct Loaded {
     picture: Option<image::Handle>,
     /// The same picture's pixels (width, height, RGBA), for the saved card.
     picture_rgba: Option<(u32, u32, Vec<u8>)>,
+    /// The picture blurred, to go behind the page: all across it, and fading out towards the
+    /// right and the left (for the two players of a comparison).
+    backdrop: Option<[image::Handle; 3]>,
     /// Their best run of each chart, to compare with another player's.
     runs: versus::Runs,
 }
@@ -85,8 +89,15 @@ pub enum Msg {
     Card(u64),
     /// Its score, for the app to show.
     CardFound(Box<open_chl_api::Score>),
-    /// Save the card of the player shown as a picture.
+    /// Show the card of the player shown (or the two compared) as pictures to choose from.
     SaveCard,
+    /// One of them was drawn, for the preview opened that many-th.
+    CardDrawn(u32, card_layouts::Layout, Option<Drawn>),
+    CardLayout(card_layouts::Layout),
+    WriteCard,
+    CopyCard,
+    CardCopied(Result<(), String>),
+    CloseCard,
     CardSaved(Option<Result<std::path::PathBuf, String>>),
     ShowSaved,
     /// A player's hardest FC box: switch between the hardest sped-up FC and the hardest at 100%.
@@ -170,15 +181,54 @@ struct Search {
     note: Option<String>,
 }
 
+/// A card drawn in one layout: the picture itself, and to show, big and small.
+#[derive(Clone)]
+pub struct Drawn {
+    picture: Arc<score_card::Picture>,
+    shown: image::Handle,
+    small: image::Handle,
+}
+
+impl std::fmt::Debug for Drawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Drawn({}x{})", self.picture.0, self.picture.1)
+    }
+}
+
+impl Drawn {
+    fn new(picture: score_card::Picture) -> Option<Drawn> {
+        let (w, h, px) = &picture;
+        let shown = image::Handle::from_rgba(*w, *h, px.clone());
+        let small = ::image::RgbaImage::from_raw(*w, *h, px.clone())?;
+        let small = ::image::imageops::thumbnail(&small, *w / 8, *h / 8);
+        let small = image::Handle::from_rgba(small.width(), small.height(), small.into_raw());
+        Some(Drawn { picture: Arc::new(picture), shown, small })
+    }
+}
+
+/// A card about to be saved, in every layout.
+struct Preview {
+    number: u32,
+    layout: card_layouts::Layout,
+    /// The ones drawn so far (None in it: it couldn't be).
+    drawn: HashMap<card_layouts::Layout, Option<Drawn>>,
+    /// What to call the file.
+    name: String,
+    /// What the last copy or save did, and where the last save went.
+    note: Option<Result<String, String>>,
+    saved: Option<std::path::PathBuf>,
+}
+
 #[derive(Default)]
 pub struct PlayersTool {
     main: Option<Slot>,
     other: Option<Slot>,
     find: Search,
     find_other: Search,
-    /// A card being saved, and where the last one went.
-    saving: bool,
-    saved: Option<Result<std::path::PathBuf, String>>,
+    /// The card about to be saved, over the page. How many have been, and the layout last picked.
+    preview: Option<Preview>,
+    previews: u32,
+    layout: card_layouts::Layout,
     /// The list of runs shown under Top runs.
     runs: view::RunList,
     /// First places by player, and the look-up under way (stopped when dropped).
@@ -210,10 +260,11 @@ async fn prepare(p: fetch::Player) -> Result<Arc<Loaded>, String> {
             (i.width(), i.height(), i.into_raw())
         });
         let picture = picture_rgba.as_ref().map(|(w, h, px)| image::Handle::from_rgba(*w, *h, px.clone()));
+        let backdrop = picture_rgba.as_ref().and_then(card_png::backdrop);
         let stats = stats::build(&p, &ratings::Ratings::bundled().with_local(crate::library_fretwork::local_ratings()));
         let runs = versus::runs(&p.scores);
         let name = ratings::strip_tags(&p.profile.username);
-        Arc::new(Loaded { name, stats, picture, picture_rgba, runs })
+        Arc::new(Loaded { name, stats, picture, picture_rgba, backdrop, runs })
     })
     .await
     .map_err(|e| e.to_string())
@@ -264,7 +315,27 @@ fn load(id: u64, refresh: bool) -> impl futures::Stream<Item = Event> {
     })
 }
 
+impl Preview {
+    /// The picture showing, to save or copy, and what to call it.
+    fn take(&mut self) -> Option<(Arc<score_card::Picture>, String)> {
+        let picture = self.drawn.get(&self.layout)?.as_ref()?.picture.clone();
+        self.note = None;
+        self.saved = None;
+        Some((picture, self.name.clone()))
+    }
+}
+
 impl PlayersTool {
+    /// The card about to be saved, over the page.
+    pub fn preview(&self, window: iced::Size) -> Option<iced::Element<'_, Msg>> {
+        self.preview.as_ref().map(|p| view::preview(p, window))
+    }
+
+    /// Closes it.
+    pub fn close_preview(&mut self) {
+        self.preview = None;
+    }
+
     /// The tab was opened: your own card, unless a player is showing already.
     pub fn opened(&mut self, me: Option<u64>) -> Task<Msg> {
         match me {
@@ -312,9 +383,6 @@ impl PlayersTool {
 
     /// Loads a player into a side.
     fn start(&mut self, side: Side, id: u64, refresh: bool) -> Task<Msg> {
-        if side == Side::Main {
-            self.saved = None;
-        }
         let s = self.search(side);
         s.picks.clear();
         s.note = None;
@@ -555,42 +623,85 @@ impl PlayersTool {
                 let shown = |s: &Option<Slot>| s.as_ref().and_then(|s| s.ready().cloned().map(|l| (l, s.other_fc)));
                 let Some((l, fc)) = shown(&self.main) else { return (Task::none(), None) };
                 let open = self.main.as_ref().and_then(|m| self.open_time_of(m.id)).cloned();
-                // With another player loaded, the comparison card; else this player's own.
+                // With another player loaded, the comparison; else this player's own card.
                 let versus = shown(&self.other);
-                self.saving = true;
-                self.saved = None;
                 let safe = |n: &str| {
                     let n: String = n.chars().map(|c| if c.is_alphanumeric() || " ._-".contains(c) { c } else { '_' }).collect();
                     if n.trim().is_empty() { "player".to_string() } else { n.trim().to_string() }
                 };
-                let (title, name) = match &versus {
-                    Some((o, _)) => ("Save comparison card", format!("{} vs {}.png", safe(&l.name), safe(&o.name))),
-                    None => ("Save player card", format!("{} - player card.png", safe(&l.name))),
+                let name = match &versus {
+                    Some((o, _)) => format!("{} vs {}.png", safe(&l.name), safe(&o.name)),
+                    None => format!("{} - player card.png", safe(&l.name)),
                 };
-                // Worked out here, from the theme in use, before the save runs on its own.
+                self.previews += 1;
+                let number = self.previews;
+                self.preview = Some(Preview { number, layout: self.layout, drawn: HashMap::new(), name, note: None, saved: None });
                 let colors = card_png::Colors::from_theme(theme);
+                Task::batch(card_layouts::Layout::ALL.map(|layout| {
+                    let (l, versus, open) = (l.clone(), versus.clone(), open.clone());
+                    let draw = move || {
+                        let picture = match versus {
+                            Some((o, ofc)) => card_layouts::draw_versus(layout, &l, &o, [fc, ofc], colors),
+                            None => card_layouts::draw(layout, &l, open.as_ref(), colors),
+                        };
+                        picture.and_then(Drawn::new)
+                    };
+                    Task::perform(async move { tokio::task::spawn_blocking(draw).await.ok().flatten() }, move |d| Msg::CardDrawn(number, layout, d))
+                }))
+            }
+            Msg::CardDrawn(number, layout, d) => {
+                if let Some(p) = self.preview.as_mut().filter(|p| p.number == number) {
+                    p.drawn.insert(layout, d);
+                }
+                Task::none()
+            }
+            Msg::CardLayout(layout) => {
+                self.layout = layout;
+                if let Some(p) = &mut self.preview {
+                    p.layout = layout;
+                    p.note = None;
+                    p.saved = None;
+                }
+                Task::none()
+            }
+            Msg::WriteCard => {
+                let Some((picture, name)) = self.preview.as_mut().and_then(Preview::take) else { return (Task::none(), None) };
                 Task::perform(
                     async move {
-                        let file = rfd::AsyncFileDialog::new().set_title(title).set_file_name(name).add_filter("PNG image", &["png"]).save_file().await?;
+                        let file = rfd::AsyncFileDialog::new().set_title("Save card").set_file_name(name).add_filter("PNG image", &["png"]).save_file().await?;
                         let path = file.path().to_path_buf();
                         let p = path.clone();
-                        let draw = move || match versus {
-                            Some((o, ofc)) => card_png::save_versus(&l, &o, [fc, ofc], colors, &p),
-                            None => card_png::save(&l, open.as_ref(), colors, &p),
-                        };
-                        Some(tokio::task::spawn_blocking(draw).await.map_err(|e| e.to_string()).and_then(|r| r).map(|_| path))
+                        let saved = tokio::task::spawn_blocking(move || score_card::save(Arc::unwrap_or_clone(picture), &p)).await;
+                        Some(saved.map_err(|e| e.to_string()).and_then(|r| r).map(|()| path))
                     },
                     Msg::CardSaved,
                 )
             }
             Msg::CardSaved(r) => {
-                self.saving = false;
-                self.saved = r;
+                if let Some((p, r)) = self.preview.as_mut().zip(r) {
+                    p.saved = r.as_ref().ok().cloned();
+                    p.note = Some(r.map(|path| format!("Saved to {}", path.display())).map_err(|e| format!("Couldn't save it: {e}")));
+                }
                 Task::none()
             }
-            Msg::ShowSaved => match &self.saved {
-                Some(Ok(p)) => return (Task::none(), p.parent().map(|d| d.display().to_string())),
-                _ => Task::none(),
+            Msg::CopyCard => {
+                let Some((picture, _)) = self.preview.as_mut().and_then(Preview::take) else { return (Task::none(), None) };
+                let copy = move || score_card::copy(&picture);
+                Task::perform(async move { tokio::task::spawn_blocking(copy).await.map_err(|e| e.to_string()).and_then(|r| r) }, Msg::CardCopied)
+            }
+            Msg::CardCopied(r) => {
+                if let Some(p) = &mut self.preview {
+                    p.note = Some(r.map(|()| "Copied".to_string()).map_err(|e| format!("Couldn't copy it: {e}")));
+                }
+                Task::none()
+            }
+            Msg::CloseCard => {
+                self.preview = None;
+                Task::none()
+            }
+            Msg::ShowSaved => match self.preview.as_ref().and_then(|p| p.saved.as_ref()) {
+                Some(p) => return (Task::none(), p.parent().map(|d| d.display().to_string())),
+                None => Task::none(),
             },
         };
         (task, None)
@@ -636,6 +747,28 @@ mod tests {
         assert_eq!((t.main.as_ref().map(|s| s.id), t.other.as_ref().map(|s| s.id)), (Some(1), Some(5)));
         let _ = t.update(Msg::StopCompare, Some(1), &crate::themes::kusha_theme());
         assert!(t.other.is_none());
+    }
+
+    #[test]
+    fn a_card_to_save() {
+        use card_layouts::Layout;
+        let theme = crate::themes::kusha_theme();
+        let l = Arc::new(Loaded { name: "A/B".into(), stats: serde_json::json!({}), picture: None, picture_rgba: None, backdrop: None, runs: Default::default() });
+        let slot = Slot { id: 1, state: State::Ready(l), _load: None, other_fc: false };
+        let mut t = PlayersTool { main: Some(slot), ..Default::default() };
+        let small = || Drawn::new((8, 8, vec![0; 256]));
+        let _ = t.update(Msg::SaveCard, None, &theme);
+        // Nothing to save until it's drawn; an earlier preview's picture isn't this one's.
+        let _ = t.update(Msg::CardDrawn(0, Layout::Wide, small()), None, &theme);
+        assert!(t.preview.as_mut().unwrap().take().is_none());
+        let _ = t.update(Msg::CardDrawn(1, Layout::Tall, small()), None, &theme);
+        let _ = t.update(Msg::CardLayout(Layout::Tall), None, &theme);
+        assert_eq!(t.preview.as_mut().unwrap().take().unwrap().1, "A_B - player card.png");
+        // The layout picked is remembered.
+        let _ = t.update(Msg::CloseCard, None, &theme);
+        assert!(t.preview.is_none());
+        let _ = t.update(Msg::SaveCard, None, &theme);
+        assert_eq!(t.preview.as_ref().unwrap().layout, Layout::Tall);
     }
 
     #[test]

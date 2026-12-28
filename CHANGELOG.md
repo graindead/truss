@@ -7,6 +7,13 @@ Each release's notes on GitHub are taken from its section here (see
 
 - **Leaderboards:** a Refresh button on every one, in Browse, Library and Watched. The scores stay up
   while it checks, and if it can't it says why.
+- **Stats: a new look.** The whole page is laid out like a score card, with your picture blurred behind
+  it. Your Truss Rating is the big number, your full combos are a bar split by tier, and both hardest
+  FCs show at once. What each part counts is shown when you point at its name.
+- **Stats: comparing players.** The two face each other with the charts each is ahead on between them,
+  and every number is a bar they share. "Furthest ahead" leaves out charts won by score alone.
+- **Stats: pick a layout before saving a card.** Save as PNG opens a preview of it as Wide, Tall,
+  Banner or Classic, to copy or save. Comparisons have the same four.
 
 ## v0.1.70
 

@@ -12,7 +12,7 @@ const H: f32 = 630.0;
 /// Saved at twice the size it's laid out at.
 const SCALE: f32 = 2.0;
 
-type Rgb = [u8; 3];
+pub(super) type Rgb = [u8; 3];
 /// The card's colours: the theme in use's (`from_theme`). Tier chips keep their own colours
 /// (`TIERS`) on every theme.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -82,6 +82,11 @@ const TIERS: [Rgb; 7] = [
     [0xb6, 0x7c, 0xf2],
 ];
 
+/// A tier's colour, as on its chip.
+pub(super) fn tier_colour(tier: f64) -> Rgb {
+    TIERS[(tier as usize).min(6)]
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Align {
     Left,
@@ -91,7 +96,7 @@ pub(super) enum Align {
 
 pub(super) struct Card {
     pix: Pixmap,
-    k: Colors,
+    pub(super) k: Colors,
 }
 
 fn paint(c: Rgb) -> Paint<'static> {
@@ -123,6 +128,28 @@ fn middle(img: &image::RgbaImage, shape: f32) -> image::RgbaImage {
     let (w, h) = (img.width().max(1), img.height().max(1));
     let (cw, ch) = if w as f32 / h as f32 > shape { (((h as f32 * shape) as u32).max(1), h) } else { (w, ((w as f32 / shape) as u32).max(1)) };
     image::imageops::crop_imm(img, (w - cw.min(w)) / 2, (h - ch.min(h)) / 2, cw, ch).to_image()
+}
+
+/// A player's picture, blurred like the cover behind a score's card, for behind their page
+/// (stretched to its shape there). Mostly see-through, as the page's colour is under it. Three of
+/// them: even, fading out towards the right, and towards the left.
+pub(super) fn backdrop((w, h, px): &(u32, u32, Vec<u8>)) -> Option<[iced::widget::image::Handle; 3]> {
+    const SIZE: (u32, u32) = (600, 360);
+    let img = image::RgbaImage::from_raw(*w, *h, px.clone())?;
+    let small = image::imageops::resize(&middle(&img, 1.67), 150, 90, image::imageops::FilterType::Triangle);
+    let big = image::imageops::resize(&image::imageops::blur(&small, 11.0), SIZE.0, SIZE.1, image::imageops::FilterType::CatmullRom);
+    let fades: [fn(f32) -> f32; 3] = [|_| 1.0, |x| 1.0 - x, |x| x];
+    Some(fades.map(|fade| {
+        let mut one = big.clone();
+        for (x, y, p) in one.enumerate_pixels_mut() {
+            // (Level near its own side, gone by the other.)
+            let part = (fade(x as f32 / SIZE.0 as f32) * 1.6 - 0.3).clamp(0.0, 1.0);
+            // Fades in from the top, so there's no edge under the bar above the page.
+            let down = (y as f32 / SIZE.1 as f32 / 0.3).min(1.0);
+            p[3] = (56.0 * part * down * down * (3.0 - 2.0 * down)).round() as u8;
+        }
+        iced::widget::image::Handle::from_rgba(SIZE.0, SIZE.1, one.into_raw())
+    }))
 }
 
 impl Card {
@@ -182,16 +209,43 @@ impl Card {
         self.picture((px, px, img.as_raw()), x, y, side, r);
     }
 
-    /// A cover, blurred, over the whole card.
-    pub(super) fn blurred(&mut self, img: &image::RgbaImage) {
+    /// A picture, blurred, at the card's size.
+    fn blur(&self, img: &image::RgbaImage) -> image::RgbaImage {
         let (w, h) = (self.pix.width(), self.pix.height());
         // Blurred small, then stretched: the same to look at, and much quicker.
         let (sw, sh) = (150, 150 * h / w.max(1));
         let small = image::imageops::resize(&middle(img, w as f32 / h as f32), sw, sh.max(1), image::imageops::FilterType::Triangle);
         let small = image::imageops::blur(&small, 9.0);
-        let big = image::imageops::resize(&small, w, h, image::imageops::FilterType::CatmullRom);
+        image::imageops::resize(&small, w, h, image::imageops::FilterType::CatmullRom)
+    }
+
+    /// A cover, blurred, over the whole card.
+    pub(super) fn blurred(&mut self, img: &image::RgbaImage) {
+        let big = self.blur(img);
         for (to, from) in self.pix.data_mut().chunks_exact_mut(4).zip(big.pixels()) {
             to.copy_from_slice(&[from[0], from[1], from[2], 255]);
+        }
+    }
+
+    /// The background of a player's card: their picture, blurred and faint over the theme's
+    /// colour. Two players' fade into each other across it.
+    pub(super) fn behind(&mut self, pictures: [Option<&(u32, u32, Vec<u8>)>; 2]) {
+        const FAINT: f32 = 0.2;
+        let two = pictures[1].is_some();
+        let bg = self.k.bg;
+        let (w, h) = (self.pix.width(), self.pix.height());
+        self.rect(0.0, 0.0, w as f32 / SCALE, h as f32 / SCALE, bg);
+        let one = |p: Option<&(u32, u32, Vec<u8>)>| p.and_then(|(w, h, px)| image::RgbaImage::from_raw(*w, *h, px.clone())).map(|i| self.blur(&i));
+        let big = pictures.map(one);
+        for (side, big) in big.iter().enumerate() {
+            let Some(big) = big else { continue };
+            for (i, (to, from)) in self.pix.data_mut().chunks_exact_mut(4).zip(big.pixels()).enumerate() {
+                let x = (i as u32 % w) as f32 / w as f32;
+                let part = if !two && side == 0 { 1.0 } else { ((if side == 0 { 1.0 - x } else { x }) * 1.6 - 0.3).clamp(0.0, 1.0) };
+                for c in 0..3 {
+                    to[c] = (f32::from(to[c]) + (f32::from(from[c]) - f32::from(to[c])) * FAINT * part).round() as u8;
+                }
+            }
         }
     }
 
@@ -252,7 +306,7 @@ impl Card {
     }
 
     /// The player's picture in a rounded square, or the first letter of their name.
-    fn face(&mut self, l: &Loaded, x: f32, y: f32, side: f32, r: f32, fill: Rgb) {
+    pub(super) fn face(&mut self, l: &Loaded, x: f32, y: f32, side: f32, r: f32, fill: Rgb) {
         self.rounded(x, y, side, side, r, fill, Some(self.k.line));
         match &l.picture_rgba {
             Some((w, h, px)) => self.picture((*w, *h, px), x, y, side, r),
@@ -264,13 +318,13 @@ impl Card {
     }
 
     /// A tier's number on a square in its colour.
-    fn chip(&mut self, tier: f64, x: f32, y: f32, side: f32, r: f32) {
+    pub(super) fn chip(&mut self, tier: f64, x: f32, y: f32, side: f32, r: f32) {
         self.rounded(x, y, side, side, r, TIERS[(tier as usize).min(6)], None);
         self.text(&format!("{tier:.0}"), x + side / 2.0, y + side * 0.72, side * 0.6, true, self.k.chip_text, side - 4.0, Align::Center);
     }
 
     /// The size at which text fits in `max`: `size`, or smaller down to `least`.
-    fn size_to_fit(&self, s: &str, size: f32, least: f32, bold: bool, max: f32) -> f32 {
+    pub(super) fn size_to_fit(&self, s: &str, size: f32, least: f32, bold: bool, max: f32) -> f32 {
         let width = self.width(s, size, bold);
         // A hair smaller than it works out to, as letters don't scale perfectly evenly.
         if width <= max { size } else { (size * max / width * 0.99).max(least) }
@@ -279,7 +333,7 @@ impl Card {
     /// Text from `x` that's drawn smaller when it's too long for `max`, down to `sizes.1`, before
     /// any of it is cut off. How wide it came out.
     #[allow(clippy::too_many_arguments)]
-    fn fitted(&mut self, s: &str, x: f32, y: f32, sizes: (f32, f32), bold: bool, c: Rgb, max: f32) -> f32 {
+    pub(super) fn fitted(&mut self, s: &str, x: f32, y: f32, sizes: (f32, f32), bold: bool, c: Rgb, max: f32) -> f32 {
         let size = self.size_to_fit(s, sizes.0, sizes.1, bold, max);
         self.text(s, x, y, size, bold, c, max, Align::Left)
     }
@@ -435,7 +489,7 @@ const ROW: f32 = 36.0;
 const NEXT: usize = 3;
 
 /// A song's name, or a stand-in for one the leaderboards hide.
-fn song_name(f: &Value) -> &str {
+pub(super) fn song_name(f: &Value) -> &str {
     match super::view::word(f, "/name") {
         "" => "Hidden song",
         n => n,
@@ -443,14 +497,14 @@ fn song_name(f: &Value) -> &str {
 }
 
 /// What's said under an FC's name, with the instrument after the artist.
-fn with_instrument(f: &Value, mut about: Vec<String>) -> String {
+pub(super) fn with_instrument(f: &Value, mut about: Vec<String>) -> String {
     let artist = !super::view::word(f, "/artist").is_empty();
     about.insert(usize::from(artist), super::view::instrument(super::view::word(f, "/instrument")).to_string());
     about.join("  ·  ")
 }
 
 /// An FC's artist, and any modifiers it was played with.
-fn fc_credit(f: &Value) -> Vec<String> {
+pub(super) fn fc_credit(f: &Value) -> Vec<String> {
     let mods = f.pointer("/modifiers").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
     std::iter::once(super::view::word(f, "/artist")).chain(mods).filter(|t| !t.is_empty()).map(String::from).collect()
 }
@@ -643,18 +697,9 @@ pub(super) fn write_png((w, h, px): (u32, u32, Vec<u8>), path: &std::path::Path)
     img.save_with_format(path, image::ImageFormat::Png).map_err(|e| e.to_string())
 }
 
-/// Saves a player's card as a PNG. `open`: how long the game has been open, for your own.
-pub fn save(l: &Loaded, open: Option<&OpenTime>, k: Colors, path: &std::path::Path) -> Result<(), String> {
-    write_png(draw(l, open, k).ok_or("Couldn't draw the card.")?, path)
-}
-
-/// Saves two players' comparison card as a PNG.
-pub fn save_versus(a: &Loaded, b: &Loaded, other_fc: [bool; 2], k: Colors, path: &std::path::Path) -> Result<(), String> {
-    write_png(draw_versus(a, b, other_fc, k).ok_or("Couldn't draw the card.")?, path)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::card_layouts::{self, Layout};
     use super::*;
 
     /// A player kept by the players tab, and their numbers.
@@ -671,11 +716,15 @@ mod tests {
         let (p, stats) = kept(&file);
         // A stand-in picture (wider than tall, to check the crop).
         let px: Vec<u8> = (0..300u32 * 200).flat_map(|i| [(i % 300) as u8, (i / 300) as u8, 200, 255]).collect();
-        let l = Loaded { name: p.profile.username.clone(), stats, picture: None, picture_rgba: Some((300, 200, px)), runs: Default::default() };
+        let l = Loaded { name: p.profile.username.clone(), stats, picture: None, picture_rgba: Some((300, 200, px)), backdrop: None, runs: Default::default() };
         let out = std::path::Path::new(&file).with_extension("png");
-        save(&l, None, Colors::KUSHA, &out).unwrap();
+        write_png(draw(&l, None, Colors::KUSHA).unwrap(), &out).unwrap();
         let open = OpenTime { ms: 1_614_780_000, since: "2026-06-22".into() };
-        save(&l, Some(&open), Colors::KUSHA, &out.with_extension("open.png")).unwrap();
+        for layout in Layout::ALL {
+            let picture = card_layouts::draw(layout, &l, Some(&open), Colors::KUSHA).unwrap();
+            assert_eq!((picture.0 as f32, picture.1 as f32), (layout.size().0 * SCALE, layout.size().1 * SCALE));
+            write_png(picture, &out.with_extension(format!("{}.png", layout.label()))).unwrap();
+        }
         println!("SAVED {}", out.display());
     }
 
@@ -687,13 +736,13 @@ mod tests {
         let load = |f: &str| {
             let (p, stats) = kept(f);
             let runs = super::super::versus::runs(&p.scores);
-            Loaded { name: super::super::ratings::strip_tags(&p.profile.username), stats, picture: None, picture_rgba: None, runs }
+            Loaded { name: super::super::ratings::strip_tags(&p.profile.username), stats, picture: None, picture_rgba: None, backdrop: None, runs }
         };
         let (a, b) = files.split_once(';').unwrap();
         // Once in Kusha, as Truss Stats draws it, and once in Scallop to see another theme.
         for (ext, k) in [("versus.png", Colors::KUSHA), ("versus-scallop.png", Colors::from_theme(&crate::themes::scallop_theme()))] {
             let out = std::path::Path::new(a).with_extension(ext);
-            save_versus(&load(a), &load(b), [false, false], k, &out).unwrap();
+            write_png(draw_versus(&load(a), &load(b), [false, false], k).unwrap(), &out).unwrap();
             println!("SAVED {}", out.display());
         }
     }
