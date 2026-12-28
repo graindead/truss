@@ -3,6 +3,11 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## Unreleased
+
+- **Leaderboards:** a Refresh button on every one, in Browse, Library and Watched. The scores stay up
+  while it checks, and if it can't it says why.
+
 ## v0.1.70
 
 - **Settings: a tab for each section.** Folders, Clone Hero, Downloads, Chart sources, Chart preview,

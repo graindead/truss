@@ -4,6 +4,7 @@
 use crate::api::Chart;
 use crate::leaderboard::{self, Hashes, Track};
 use crate::players::score_card::{self, Optimal};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::{App, Message, style};
@@ -21,6 +22,24 @@ struct Opt {
 impl std::fmt::Display for Opt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.label)
+    }
+}
+
+/// Keeps a board that was read. If reading it again failed, its old scores stay, with why.
+pub fn keep_board(
+    boards: &mut HashMap<leaderboard::Which, Result<leaderboard::Board, String>>,
+    refreshes: &mut HashMap<leaderboard::Which, Option<String>>,
+    which: leaderboard::Which,
+    result: Result<leaderboard::Board, String>,
+) {
+    match (result, boards.get(&which)) {
+        (Err(e), Some(Ok(_))) => {
+            refreshes.insert(which, Some(e));
+        }
+        (result, _) => {
+            refreshes.remove(&which);
+            boards.insert(which, result);
+        }
     }
 }
 
@@ -286,16 +305,33 @@ impl App {
         Task::perform(leaderboard::top(which.clone()), move |r| Message::LeaderboardLoaded(which.clone(), r))
     }
 
-    /// Leaves sped up runs out of the leaderboards, or puts them back.
-    pub fn sped_up_box(&self) -> Element<'_, Message> {
-        iced::widget::checkbox(self.settings.hide_sped_up)
+    /// Reads a leaderboard again, unless that's under way. Its scores stay until then.
+    pub fn refresh_board(&mut self, which: leaderboard::Which) -> Task<Message> {
+        if !self.boards.contains_key(&which) || matches!(self.board_refreshes.get(&which), Some(None)) {
+            return Task::none();
+        }
+        self.board_refreshes.insert(which.clone(), None);
+        Task::perform(leaderboard::top(which.clone()), move |r| Message::LeaderboardLoaded(which.clone(), r))
+    }
+
+    /// Above every leaderboard: whether sped up runs are left out, and Refresh.
+    pub fn board_options(&self, which: leaderboard::Which) -> Element<'_, Message> {
+        let sped_up = iced::widget::checkbox(self.settings.hide_sped_up)
             .label("Hide sped up runs")
             .size(14)
             .spacing(6)
             .text_size(12)
             .style(style::visible_checkbox)
-            .on_toggle(Message::HideSpedUp)
-            .into()
+            .on_toggle(Message::HideSpedUp);
+        let state = self.board_refreshes.get(&which);
+        let busy = matches!(state, Some(None));
+        let ready = !busy && self.boards.contains_key(&which);
+        let refresh = button(text(if busy { "Refreshing…" } else { "Refresh" }).size(12))
+            .padding([3, 10])
+            .style(style::secondary)
+            .on_press_maybe(ready.then_some(Message::RefreshLeaderboard(which)));
+        let failed = state.cloned().flatten().map(|e| text(format!("Couldn't refresh: {e}")).size(12).style(muted));
+        column![row![container(sped_up).width(Length::Fill), refresh].spacing(8).align_y(Alignment::Center)].push(failed).spacing(6).into()
     }
 
     pub fn leaderboard_section(&self, c: &Chart) -> Element<'_, Message> {
@@ -375,21 +411,13 @@ impl App {
             .spacing(6),
         );
 
-        col = col.push(self.sped_up_box());
+        let which = (current, self.settings.hide_sped_up);
+        let board = self.boards.get(&which);
+        col = col.push(self.board_options(which));
 
-        let board = match self.boards.get(&(current.clone(), self.settings.hide_sped_up)) {
+        let board = match board {
             None => return col.push(text("Loading scores…").size(12).style(muted)).into(),
-            Some(Err(e)) => {
-                return col
-                    .push(text(e.clone()).size(12).style(muted))
-                    .push(
-                        button(text("Try again").size(12))
-                            .padding([3, 10])
-                            .style(style::secondary)
-                            .on_press(Message::PickLeaderboard(current.instrument.clone(), current.difficulty.clone())),
-                    )
-                    .into();
-            }
+            Some(Err(e)) => return col.push(text(e.clone()).size(12).style(muted)).into(),
             Some(Ok(b)) => b,
         };
         if board.scores.is_empty() {
@@ -674,6 +702,26 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_refresh_keeps_the_scores() {
+        let which = (Track { instrument: "guitar".into(), difficulty: "expert".into(), hashes: vec!["h".into()] }, false);
+        let (mut boards, mut refreshes) = (HashMap::new(), HashMap::new());
+        let board = |players| leaderboard::Board { players, ..Default::default() };
+        // Nothing to keep yet: the reason takes the scores' place, until it works.
+        keep_board(&mut boards, &mut refreshes, which.clone(), Err("offline".into()));
+        assert!(boards[&which].is_err() && refreshes.is_empty());
+        refreshes.insert(which.clone(), None);
+        keep_board(&mut boards, &mut refreshes, which.clone(), Ok(board(1)));
+        assert_eq!((boards[&which].as_ref().unwrap().players, refreshes.len()), (1, 0));
+        refreshes.insert(which.clone(), None);
+        keep_board(&mut boards, &mut refreshes, which.clone(), Err("offline".into()));
+        assert_eq!((boards[&which].as_ref().unwrap().players, refreshes[&which].as_deref()), (1, Some("offline")));
+        keep_board(&mut boards, &mut refreshes, which.clone(), Ok(board(2)));
+        assert_eq!((boards[&which].as_ref().unwrap().players, refreshes.len()), (2, 0));
+    }
+
     #[test]
     fn thousands() {
         assert_eq!(super::thousands(426378), "426,378");

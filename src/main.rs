@@ -468,6 +468,8 @@ struct App {
     fw: fretwork_filter::FwSearch,
     /// Leaderboards fetched this session, by track.
     boards: HashMap<leaderboard::Which, Result<leaderboard::Board, String>>,
+    /// Leaderboards being read again (None), or whose last try failed (why).
+    board_refreshes: HashMap<leaderboard::Which, Option<String>>,
     /// The leaderboard score whose card is open.
     score_card: Option<leaderboard_ui::ScoreCard>,
     /// The optimal scores worked out so far.
@@ -664,6 +666,8 @@ enum Message {
     /// (instrument, difficulty)
     PickLeaderboard(String, String),
     LeaderboardLoaded(leaderboard::Which, Result<leaderboard::Board, String>),
+    /// Read a leaderboard again.
+    RefreshLeaderboard(leaderboard::Which),
     /// Leave sped up runs out of every leaderboard, or don't.
     HideSpedUp(bool),
     /// Loop a note pattern of the open chart in its preview (or stop looping it).
@@ -1071,6 +1075,7 @@ impl App {
             settings_tab: Default::default(),
             fw: Default::default(),
             boards: HashMap::new(),
+            board_refreshes: HashMap::new(),
             score_card: None,
             optimal_scores: HashMap::new(),
             board_pick: None,
@@ -1931,7 +1936,8 @@ impl App {
             button(text("Open in Browse").size(13)).padding([6, 12]).style(style::secondary).on_press(Message::SearchFor(c.md5.clone()))
         });
         let track = leaderboard::Track { instrument: s.instrument.clone(), difficulty: s.difficulty.clone(), hashes: vec![s.track_hash.clone()] };
-        let board: Element<'_, Message> = match self.boards.get(&(track, self.settings.hide_sped_up)) {
+        let which = (track, self.settings.hide_sped_up);
+        let board: Element<'_, Message> = match self.boards.get(&which) {
             None => text("Loading scores…").size(12).style(muted).into(),
             Some(Err(e)) => text(e.clone()).size(12).style(muted).into(),
             Some(Ok(b)) if b.scores.is_empty() => text("No scores on this board.").size(12).style(muted).into(),
@@ -1950,7 +1956,7 @@ impl App {
                 .push(open)
                 .push(rule::horizontal(1).style(crate::style::rule))
                 .push(heading)
-                .push(self.sped_up_box())
+                .push(self.board_options(which))
                 .push(board)
                 .spacing(10),
         )
@@ -3308,9 +3314,10 @@ impl App {
                 self.load_board()
             }
             Message::LeaderboardLoaded(which, result) => {
-                self.boards.insert(which, result);
+                leaderboard_ui::keep_board(&mut self.boards, &mut self.board_refreshes, which, result);
                 Task::none()
             }
+            Message::RefreshLeaderboard(which) => self.refresh_board(which),
             Message::HideSpedUp(b) => {
                 self.settings.hide_sped_up = b;
                 let watched = self.watch_page.selected().map(players::watch::key).filter(|_| self.screen == Screen::Watched);
