@@ -80,7 +80,7 @@ pub struct Settings {
     pub fretwork_tiers: bool,
     /// Draw the colours and bold/italic tags in song names, artists and charters.
     pub text_colors: bool,
-    /// Window transparency (beta): "off", "mica", "acrylic" or "clear". Applies on start.
+    /// Window transparency: "off", "mica", "acrylic" or "clear". Applies on start.
     pub window_backdrop: String,
     /// How see-through the window is with frosted glass on, 0.1 (barely) to 0.8 (very).
     pub glass_transparency: f32,

@@ -215,6 +215,7 @@ impl App {
                 (Switch::EscapePause, "Escape to pause", "Escape pauses a song, the same as Start."),
                 (Switch::PlayHistory, "Play history", "Keeps each song's results for Missed notes, Weak spots and the squeeze marks in Pathing."),
                 (Switch::LongPaths, "Long paths", "Lets Clone Hero open songs whose paths are longer than 260 characters."),
+                (Switch::FastScans, "Fast scans", "Reads more songs at a time. May cause performance issues during scans."),
             ] {
                 if let Some(on) = o.switch(s) {
                     own.push(setting(label, Some(tip), toggle(s, on)));
@@ -237,9 +238,9 @@ impl App {
                 );
             }
             match &self.fst_options_note {
-                Some(Ok(())) => own.push(text("Restart Clone Hero to apply.").size(12).into()),
+                Some(Ok(())) if !o.live => own.push(text("Restart Clone Hero to apply.").size(12).into()),
                 Some(Err(e)) => own.push(text(e.clone()).size(12).style(text::danger).into()),
-                None => {}
+                _ => {}
             }
             if !own.is_empty() {
                 page = page.push(group(own));
@@ -331,7 +332,7 @@ impl App {
             switch("Colored song names, artists and charters", Some("As charters styled them for Clone Hero."), s.text_colors, Message::ToggleTextColors),
         ]);
 
-        let mut glass = vec![setting("Transparency (beta)", None, pick_list(backdrop::Backdrop::ALL, Some(picked), Message::BackdropPicked).text_size(13))];
+        let mut glass = vec![setting("Transparency", None, pick_list(backdrop::Backdrop::ALL, Some(picked), Message::BackdropPicked).text_size(13))];
         if active_backdrop(s) != self.backdrop {
             glass.push(text("Restart Truss to apply.").size(12).into());
         }

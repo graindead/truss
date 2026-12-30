@@ -1,5 +1,6 @@
-//! FST's own options, in `FST.ini` next to its dll. FST reads them as Clone Hero starts, and F8
-//! in a song writes the highway layouts, so each change here rewrites only its own line.
+//! FST's own options, in `FST.ini` next to its dll. FST reads them as Clone Hero starts (newer ones
+//! also whenever the file changes), and F8 in a song writes the highway layouts, so each change here
+//! rewrites only its own line.
 
 use std::path::{Path, PathBuf};
 
@@ -65,10 +66,12 @@ pub enum Switch {
     EscapePause,
     /// The mouse in the game's other menus. Experimental.
     MenuMouse,
+    /// Reading many files at a time in a scan, however busy the computer is.
+    FastScans,
 }
 
 impl Switch {
-    const ALL: [Switch; 6] = [Switch::Mouse, Switch::PlayHistory, Switch::BackgroundCap, Switch::LongPaths, Switch::EscapePause, Switch::MenuMouse];
+    const ALL: [Switch; 7] = [Switch::Mouse, Switch::PlayHistory, Switch::BackgroundCap, Switch::LongPaths, Switch::EscapePause, Switch::MenuMouse, Switch::FastScans];
 
     fn key(self) -> (&'static str, &'static str) {
         match self {
@@ -78,12 +81,13 @@ impl Switch {
             Switch::LongPaths => ("options", "long_paths"),
             Switch::EscapePause => ("options", "escape_pause"),
             Switch::MenuMouse => ("options", "menu_mouse"),
+            Switch::FastScans => ("options", "fast_scans"),
         }
     }
 
     /// Whether it's on when FST.ini doesn't say.
     fn unless_set(self) -> bool {
-        self != Switch::MenuMouse
+        !matches!(self, Switch::MenuMouse | Switch::FastScans)
     }
 
     /// A name FST's dll only has in it when it reads this option.
@@ -95,6 +99,8 @@ impl Switch {
     }
 }
 
+const LIVE_MARK: &[u8] = b"FST.ini changed: ";
+
 /// What `FST.ini` says (FST's defaults where it says nothing).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
@@ -104,6 +110,8 @@ pub struct Options {
     pub layouts: [u8; 3],
     /// Whether this FST keeps a layout for each number of players.
     pub has_layouts: bool,
+    /// Whether this FST takes changes while Clone Hero runs.
+    pub live: bool,
     /// The switches this FST has, and whether they're on.
     switches: Vec<(Switch, bool)>,
 }
@@ -133,6 +141,8 @@ impl Options {
             folder: folder.to_path_buf(),
             layouts: ["layout2", "layout3", "layout4"].map(|k| layout(k).unwrap_or(all)),
             has_layouts: knows("layout4"),
+            // What it writes in its log when it takes one, which isn't UTF-16.
+            live: dll.windows(LIVE_MARK.len()).any(|w| w == LIVE_MARK),
             switches: Switch::ALL.into_iter().filter(|s| knows(s.mark())).map(|s| (s, int(s.key().0, s.key().1).map_or(s.unless_set(), |v| v != 0))).collect(),
         }
     }
@@ -242,9 +252,12 @@ mod tests {
         dll(&["layout4"]);
         let mut o = Options::read(&dir);
         assert_eq!((o.layouts, o.has_layouts, o.switch(Switch::Mouse), o.switch(Switch::BackgroundCap)), ([0; 3], true, None, None));
-        dll(&["layout4", "serverlist", "background_cap", "play_history", "long_paths", "escape_pause", "menu_mouse"]);
+        assert!(!o.live);
+        std::fs::write(dir.join("winhttp.dll"), [b"..", LIVE_MARK, b"%ls %s\0"].concat()).unwrap();
+        assert!(Options::read(&dir).live);
+        dll(&["layout4", "serverlist", "background_cap", "play_history", "long_paths", "escape_pause", "menu_mouse", "fast_scans"]);
         o = Options::read(&dir);
-        assert!(Switch::ALL.iter().all(|s| o.switch(*s) == Some(*s != Switch::MenuMouse)));
+        assert!(Switch::ALL.iter().all(|s| o.switch(*s) == Some(!matches!(s, Switch::MenuMouse | Switch::FastScans))));
         std::fs::write(dir.join("FST.ini"), "[highways]\r\nlayout=2\r\nlayout3=0\r\nlayout4=9\r\n").unwrap();
         o = Options::read(&dir);
         assert_eq!(o.layouts, [2, 0, 2]);
@@ -254,7 +267,7 @@ mod tests {
         o.save(Change::Switch(Switch::LongPaths, false)).unwrap();
         o.save(Change::Switch(Switch::MenuMouse, true)).unwrap();
         o.save(Change::Layout(Layout { players: 4, value: 3 })).unwrap();
-        assert_eq!((o.layouts, Switch::ALL.map(|s| o.switch(s))), ([2, 0, 3], [Some(false), Some(true), Some(true), Some(false), Some(true), Some(true)]));
+        assert_eq!((o.layouts, Switch::ALL.map(|s| o.switch(s))), ([2, 0, 3], [Some(false), Some(true), Some(true), Some(false), Some(true), Some(true), Some(false)]));
         // Windows' own reader, which is what FST uses, agrees.
         #[cfg(windows)]
         {

@@ -3,6 +3,14 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.72
+
+- **Settings: Fast scans for FST.** With FST v2.8.0 installed, its tab has a switch for reading more songs
+  at a time. Off by default, since it may cause performance issues during scans.
+- **Settings:** FST v2.8.0 applies its settings while Clone Hero runs, so Truss no longer says to
+  restart the game for them.
+- **Settings:** Transparency is out of beta.
+
 ## v0.1.71
 
 - **Leaderboards:** a Refresh button on every one, in Browse, Library and Watched. The scores stay up

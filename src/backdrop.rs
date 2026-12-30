@@ -1,4 +1,4 @@
-//! Window transparency (Settings > Appearance, beta): frosted glass. The window is created
+//! Window transparency (Settings > Appearance): frosted glass. The window is created
 //! transparent with no GDI surface behind its content (vendor/iced_winit) and presented through
 //! a DirectComposition visual (vendor/iced_wgpu); Windows then blurs and tints what's behind it
 //! ("acrylic blur behind"), and the app's own background is drawn half see-through over that.
