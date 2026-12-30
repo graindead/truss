@@ -215,7 +215,7 @@ impl App {
                 (Switch::EscapePause, "Escape to pause", "Escape pauses a song, the same as Start."),
                 (Switch::PlayHistory, "Play history", "Keeps each song's results for Missed notes, Weak spots and the squeeze marks in Pathing."),
                 (Switch::LongPaths, "Long paths", "Lets Clone Hero open songs whose paths are longer than 260 characters."),
-                (Switch::FastScans, "Fast scans", "Reads more songs at a time. May cause performance issues during scans."),
+                (Switch::FastScans, "Full-speed scans", "Reads more songs at a time. May cause performance issues during scans."),
             ] {
                 if let Some(on) = o.switch(s) {
                     own.push(setting(label, Some(tip), toggle(s, on)));

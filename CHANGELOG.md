@@ -5,8 +5,8 @@ Each release's notes on GitHub are taken from its section here (see
 
 ## v0.1.72
 
-- **Settings: Fast scans for FST.** With FST v2.8.0 installed, its tab has a switch for reading more songs
-  at a time. Off by default, since it may cause performance issues during scans.
+- **Settings: Full-speed scans for FST.** With FST v2.8.0 installed, its tab has a switch for reading more
+  songs at a time. Off by default, since it may cause performance issues during scans.
 - **Settings:** FST v2.8.0 applies its settings while Clone Hero runs, so Truss no longer says to
   restart the game for them.
 - **Settings:** Transparency is out of beta.
