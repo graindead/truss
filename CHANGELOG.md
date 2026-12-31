@@ -3,6 +3,10 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## Unreleased
+
+- **Browse:** a new search starts at the top of the list, wherever the last one was scrolled to.
+
 ## v0.1.72
 
 - **Settings: Full-speed scans for FST.** With FST v2.8.0 installed, its tab has a switch for reading more

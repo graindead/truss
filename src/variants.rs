@@ -1,7 +1,7 @@
 //! Alternative browse layouts, chosen in Settings > Appearance.
 
 use crate::api::{Chart, SortKey, strip_tags};
-use crate::{App, Art, BOLD, DlStatus, Message, preview_panel};
+use crate::{App, Art, BOLD, DlStatus, Message, RESULTS_LIST, preview_panel};
 use iced::widget::{
     button, column, container, grid, image, row, rule, scrollable, space, text,
 };
@@ -257,7 +257,7 @@ impl App {
         let results = column![
             self.sort_chips(),
             rule::horizontal(1).style(crate::style::rule),
-            scrollable(container(g).padding([8, 10])).on_scroll(Message::Scrolled).height(Length::Fill),
+            scrollable(container(g).padding([8, 10])).id(RESULTS_LIST).on_scroll(Message::Scrolled).height(Length::Fill),
         ]
         .width(Length::Fill);
         results.into()
@@ -384,7 +384,7 @@ impl App {
         let results = column![
             header,
             rule::horizontal(1).style(crate::style::rule),
-            scrollable(list).on_scroll(Message::Scrolled).height(Length::Fill),
+            scrollable(list).id(RESULTS_LIST).on_scroll(Message::Scrolled).height(Length::Fill),
         ]
         .width(Length::Fill);
         results.into()
@@ -473,7 +473,7 @@ impl App {
         if let Some(st) = self.status_line() {
             list = list.push(container(text(st).size(13)).padding(14).center_x(Length::Fill));
         }
-        column![self.sort_chips(), scrollable(list).on_scroll(Message::Scrolled).height(Length::Fill)]
+        column![self.sort_chips(), scrollable(list).id(RESULTS_LIST).on_scroll(Message::Scrolled).height(Length::Fill)]
             .height(Length::Fill)
             .into()
     }

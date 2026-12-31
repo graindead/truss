@@ -936,7 +936,7 @@ fn score_account(settings: &settings::Settings, log: &[(u64, usize)]) -> Option<
 /// new marked). 1: the Clone Hero folder.
 const SETUP_VERSION: u32 = 1;
 
-/// The Browse results list (scrolled by testing's TRUSS_AUTOSCROLL).
+/// The Browse results list, in every layout (back to the top for a new search).
 const RESULTS_LIST: &str = "results";
 
 /// Results built in full either side of the one on screen (see `built_rows`).
@@ -2307,7 +2307,9 @@ impl App {
         self.anchor = None;
         self.selected = None;
         self.art_center = 0;
-        self.close_preview()
+        // From the top, however far down the last search was scrolled.
+        let top = iced::widget::operation::snap_to(RESULTS_LIST, scrollable::RelativeOffset::START);
+        Task::batch([top, self.close_preview()])
     }
 
     /// Total results across sources (for "N charts").
@@ -5643,6 +5645,53 @@ mod tests {
         let _ = app.update(Message::LibraryPath);
         assert!(app.screen == Screen::Tools);
         assert_eq!(app.tools_page.pathing(), Some(local.path.as_path()));
+    }
+
+    /// A new search's results start at the top, in every Browse layout.
+    #[test]
+    #[ignore]
+    fn new_search_from_the_top() {
+        use iced::advanced::widget::operation::{Operation, Outcome, scrollable as ops};
+        use iced::advanced::{Layout, layout, renderer::Headless, widget::{Id, Tree}};
+        struct Offset(Option<f32>);
+        impl Operation for Offset {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn scrollable(&mut self, id: Option<&Id>, _: iced::Rectangle, _: iced::Rectangle, by: iced::Vector, _: &mut dyn ops::Scrollable) {
+                if id == Some(&Id::new(RESULTS_LIST)) {
+                    assert!(self.0.replace(by.y).is_none(), "two lists with the same id");
+                }
+            }
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in = rt.enter();
+        // Starting clears the preview files, so not with the real folders.
+        assert!(std::env::var_os("TRUSS_CACHE_DIR").is_some() && std::env::var_os("TRUSS_CONFIG_DIR").is_some());
+        let (mut app, _) = App::boot();
+        let chart = Arc::new(library::details(&Arc::new(library::test_chart("Artist", "Song", 0))).0);
+        let r = futures::executor::block_on(<iced::Renderer as Headless>::new(iced::Font::DEFAULT, iced::Pixels(16.0), Some("tiny-skia"))).unwrap();
+        for ui in variants::UiVariant::ALL {
+            app.ui = ui;
+            app.results = vec![chart.clone(); 200];
+            let mut page = app.view_browse();
+            let mut tree = Tree::new(&page);
+            let node = page.as_widget_mut().layout(&mut tree, &r, &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1200.0, 700.0)));
+            let mut run = |op: &mut dyn Operation| page.as_widget_mut().operate(&mut tree, Layout::new(&node), &r, op);
+            run(&mut ops::scroll_to::<()>(Id::new(RESULTS_LIST), scrollable::AbsoluteOffset { x: None, y: Some(1500.0) }));
+            let mut at = Offset(None);
+            run(&mut at);
+            assert_eq!(at.0, Some(1500.0), "{ui:?}");
+            run(&mut ops::snap_to::<()>(Id::new(RESULTS_LIST), scrollable::RelativeOffset::START.into()));
+            let mut at = Offset(None);
+            run(&mut at);
+            assert_eq!(at.0, Some(0.0), "{ui:?}");
+            assert!(matches!(at.finish(), Outcome::None));
+        }
+        // Replacing the results asks for it once; pages added to them don't.
+        app.generation += 1;
+        assert_eq!(app.clear_results_if_new().units(), 1);
+        assert_eq!(app.clear_results_if_new().units(), 0);
     }
 
     #[test]
