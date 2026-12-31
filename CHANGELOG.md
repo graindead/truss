@@ -3,6 +3,10 @@
 Each release's notes on GitHub are taken from its section here (see
 `.github/workflows/release.yml`), so add a `## vX.Y.Z` section before tagging a release.
 
+## v0.1.74
+
+- **Settings:** the credits now name CHOpt's author as GMS.
+
 ## v0.1.73
 
 - **Browse:** a new search starts at the top of the list, wherever the last one was scrolled to.
